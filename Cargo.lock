@@ -165,6 +165,7 @@ dependencies = [
 [[package]]
 name = "acp-client"
 version = "0.1.0"
+source = "git+https://github.com/yitom486/acp-client-rs?rev=29ad5a2b6eb1dfac901339d4d907d4cbbe86e2e4#29ad5a2b6eb1dfac901339d4d907d4cbbe86e2e4"
 dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",

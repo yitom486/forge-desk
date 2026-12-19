@@ -1,15 +1,17 @@
 # ForgeDesk
 
-基于 TurnForge 的原生编程客户端，当前为开发预览版。GPUI Kit 负责界面，TurnForge v0.1.4 管理会话、请求去重和执行状态，同仓 Rust ACP Client 通过 stdio 启动 Codex App Server。应用不依赖 Bun 网关、Node 桥接或常驻的自建后台。
+基于 TurnForge 的原生编程客户端，当前为开发预览版。GPUI Kit 负责界面，[TurnForge v0.1.4](https://github.com/yitom486/turnforge/tree/v0.1.4) 管理会话、请求去重和执行状态，[Rust ACP Client](https://github.com/yitom486/acp-client-rs) 通过 stdio 启动 Codex App Server。应用不依赖 Bun 网关、Node 桥接或常驻的自建后台。
 
 ## 启动
 
 使用带图形桌面的电脑。将可信的 `codex` 可执行程序和 Git 加入 PATH，先在终端确认 Codex 能正常工作。需要登录时运行 `codex login`。模型、服务商与鉴权由 Codex CLI 的配置决定。窗口中的检测提示只表示能找到程序。
 
-在仓库根目录使用稳定版 Rust 执行以下命令。首次构建需要下载依赖，Linux 还需安装[构建工作流](../../.github/workflows/forge-desk.yml)列出的开发库，并提供 X11 或 XWayland、图形驱动和中文字体。
+安装稳定版 Rust 后，在准备存放项目的目录执行以下命令。Cargo 会按锁文件获取两个公开依赖，无需在本机另外检出 TurnForge 或 ACP Client。首次构建需要下载依赖，Linux 还需安装[构建工作流](.github/workflows/forge-desk.yml)列出的开发库，并提供 X11 或 XWayland、图形驱动和中文字体。
 
 ```sh
-cargo run --locked --manifest-path apps/forge-desk/Cargo.toml -- "$PWD"
+git clone https://github.com/yitom486/forge-desk.git
+cd forge-desk
+cargo run --locked -- "$PWD"
 ```
 
 省略路径可在窗口里选择目录。只打开受信任的项目。左侧新建对话或选择已有记录。右下角点发送，也可按 Ctrl+Enter，macOS 可按 ⌘+Enter。三个快捷入口只填入任务草稿。
@@ -28,14 +30,13 @@ cargo run --locked --manifest-path apps/forge-desk/Cargo.toml -- "$PWD"
 
 ## 验证
 
-从仓库根目录执行。测试替身只在临时目录中运行，无需真实登录。
+从 ForgeDesk 仓库根目录执行。脚本使用 Bash（Windows 可用 Git Bash）从锁定的 ACP Client 提交构建测试程序，安装到本项目的 target/test-peer 下。集成测试仅使用临时工作区，无需真实登录。
 
 ```sh
-cargo build --locked --features test-agent,codex --bin codex-test-server
-cd apps/forge-desk
+bash scripts/build-test-peer.sh
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
-FORGEDESK_TEST_CODEX="$PWD/../../target/debug/codex-test-server" cargo test --locked -- --include-ignored
+FORGEDESK_TEST_CODEX="$PWD/target/test-peer/bin/codex-test-server" cargo test --locked -- --include-ignored
 ```
 
-Windows 对应测试程序名为 `codex-test-server.exe`。三端 CI 上传保留 7 天的测试构建。下载后 Windows 可直接运行解压出的 exe，Linux 和 macOS 需继续解压 tar.gz 以保留执行权限。尚未提供签名安装包。发布前需分别在干净桌面验证目录选择、真实模型、中文输入、停止任务和重启恢复。
+Windows 对应测试程序名为 `codex-test-server.exe`。[三端 CI](https://github.com/yitom486/forge-desk/actions/workflows/forge-desk.yml) 上传保留 7 天的测试构建。下载后 Windows 可直接运行解压出的 exe，Linux 和 macOS 需继续解压 tar.gz 以保留执行权限。尚未提供签名安装包。发布前需分别在干净桌面验证目录选择、真实模型、中文输入、停止任务和重启恢复。

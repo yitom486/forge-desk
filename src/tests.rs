@@ -46,7 +46,7 @@ fn wait_for(mut f: impl FnMut() -> bool) {
 }
 
 #[test]
-#[ignore = "requires FORGEDESK_TEST_CODEX pointing to the repository codex-test-server"]
+#[ignore = "requires FORGEDESK_TEST_CODEX from scripts/build-test-peer.sh"]
 fn app_server_resume_replay_cancel_and_crash() {
     let tmp = tempdir().unwrap();
     let db = tmp.path().join("db");
