@@ -254,7 +254,7 @@ impl Desk {
         if self.loading_changes {
             return;
         }
-        self.changes = None;
+        self.close_review(cx);
         self.confirm_commit = None;
         self.input.update(cx, |i, cx| i.focus(w, cx));
         cx.notify();

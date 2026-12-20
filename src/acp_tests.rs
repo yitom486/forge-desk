@@ -26,6 +26,7 @@ fn request(path: &Path, id: &str, input: &str, mode: &str) -> Request {
         attachment: None,
         plan: false,
         write: false,
+        ask: false,
         selection: None,
         input: input.into(),
         id: id.into(),

@@ -14,6 +14,11 @@ pub struct Row<'a> {
 }
 
 impl Drafts {
+    #[cfg(feature = "dev-reload")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn get(&self, root: &Path, id: &str) -> &str {
         self.0
             .get(root)

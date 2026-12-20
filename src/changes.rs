@@ -475,7 +475,8 @@ pub fn apply(root: &Path, action: Action) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, process::Command as Git};
+    use crate::tests::fixture_command;
+    use std::fs;
 
     #[test]
     fn git_lookup_ignores_relative_and_empty_path_entries() {
@@ -491,7 +492,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let git = |args: &[&str]| {
-            let output = Git::new("git")
+            let output = fixture_command("git")
                 .current_dir(&root)
                 .args(args)
                 .output()
@@ -599,7 +600,7 @@ mod tests {
         fs::write(root.join("other"), "b").unwrap();
         for args in [["init", "-q"], ["add", "."]] {
             assert!(
-                Git::new("git")
+                fixture_command("git")
                     .current_dir(&root)
                     .args(args)
                     .status()
@@ -650,7 +651,7 @@ mod tests {
         assert!(read(path).is_err());
         let run = |args: &[&str]| {
             assert!(
-                Git::new("git")
+                fixture_command("git")
                     .args(args)
                     .current_dir(path)
                     .status()

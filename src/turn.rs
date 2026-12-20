@@ -38,8 +38,6 @@ impl Desk {
             || self.data.pending
             || self.picking
             || self.agents.panel.is_some()
-            || self.catalog.is_some()
-            || self.fetching
             || self.changes.is_some()
         {
             return;
@@ -101,10 +99,11 @@ impl Desk {
             cx.notify();
             return;
         };
-        if let Err(message) =
-            cx.global::<view::Tasks>()
-                .check(&ws.root, &self.selected, self.write || !self.native())
-        {
+        if let Err(message) = cx.global::<view::Tasks>().check(
+            &ws.root,
+            &self.selected,
+            self.agent_write || self.agents.ask || !self.native(),
+        ) {
             self.notice = Some(message.to_owned());
             cx.notify();
             return;
@@ -128,8 +127,9 @@ impl Desk {
             request.attachment = self.attachment.clone();
         }
         request.plan = self.agents.plan;
-        request.write = self.write;
-        request.selection = self.selection.clone();
+        request.write = self.agent_write;
+        request.ask = self.native() && self.agents.ask;
+        request.selection = self.model_selection(cx);
         let id = request.id.clone();
         let direct_text = queued.is_none() && request.attachment.is_none();
         let question = request
@@ -236,7 +236,16 @@ impl Desk {
             || update.form.is_some()
             || update.approval.is_some()
         {
-            self.remeasure_header(self.data.turns.len());
+            let ix = self.data.turns.len();
+            self.remeasure_header(ix);
+            // A late usage snapshot or approval can update the footer
+            // without producing another text delta.
+            if update.text.is_empty()
+                && let Some(last) = self.transcript_list.item_count().checked_sub(1)
+                && last > self.reading.rows.first(ix)
+            {
+                self.transcript_list.remeasure_items(last..last + 1);
+            }
         }
         if let Some(input) = update.claimed {
             self.question = input;

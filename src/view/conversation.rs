@@ -1,6 +1,6 @@
 mod parts;
 mod scroll;
-use super::{tasks::PhaseDisplay, *};
+use super::*;
 use gpui_kit::component::{
     bubble::{Bubble, BubbleContent, BubbleVariant},
     clipboard::Clipboard,
@@ -158,9 +158,6 @@ fn matches(turns: &[turnforge::Turn], query: &str) -> Vec<Hit> {
 }
 
 impl Find {
-    pub(super) fn focused(&self, w: &Window, cx: &App) -> bool {
-        self.input.read(cx).focus_handle(cx).is_focused(w)
-    }
     fn current(&self) -> Option<usize> {
         self.matches.get(self.cursor).map(|hit| hit.turn)
     }
@@ -201,11 +198,10 @@ impl Desk {
         !self.data.turns.is_empty() && self.transcript_visible()
     }
 
-    pub(super) fn transcript_visible(&self) -> bool {
+    pub(crate) fn transcript_visible(&self) -> bool {
         !self.workspace_panel
             && self.form.is_none()
             && self.changes.is_none()
-            && self.catalog.is_none()
             && self.agents.panel.is_none()
     }
 
@@ -434,29 +430,51 @@ impl Desk {
                 let reply = state.reply.entity_id();
                 window.on_next_frame(move |_, cx| cx.notify(reply));
             }
-            if start == 0 {
-                return state.turn_row(ix, end, desk.clone(), cx).into_any_element();
-            }
-            if let Some(turn) = state.data.turns.get(ix)
+            let folded = state
+                .data
+                .turns
+                .get(ix)
+                .is_some_and(|t| state.reading.folded.contains(&t.request));
+            let tail = folded || end.is_none();
+            let body = if start == 0 {
+                state.turn_row(ix, end, desk.clone(), cx).into_any_element()
+            } else if let Some(turn) = state.data.turns.get(ix)
                 && state.reading.raw_answers.contains(&turn.request)
             {
-                return div()
+                div()
                     .w_full()
                     .min_w_0()
                     .px_2()
-                    .when(end.is_none(), |el| el.pb_3())
                     .child(state.source_page(ix, start, end, cx))
-                    .into_any_element();
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px_2()
+                    .when(
+                        !tail && !state.reading.rows.parts(ix).code_page(start, end).1,
+                        |el| el.pb_3(),
+                    )
+                    .child(state.answer_bubble(ix, start, end, &desk))
+                    .into_any_element()
+            };
+            if !tail {
+                return body;
             }
-            div()
+            // Folded messages have only a header row, even when the underlying
+            // document has more cuts. Emit exactly one footer in all modes.
+            let animate = following
+                && window.is_visible()
+                && window.is_window_active()
+                && !cx.reduce_motion();
+            v_flex()
                 .w_full()
                 .min_w_0()
-                .px_2()
-                .when(
-                    !state.reading.rows.parts(ix).code_page(start, end).1,
-                    |el| el.pb_3(),
-                )
-                .child(state.answer_bubble(ix, start, end, &desk))
+                .pb_3()
+                .gap_1()
+                .child(body)
+                .child(state.answer_footer(ix, desk.clone(), following, animate))
                 .into_any_element()
         })
         .size_full()
@@ -588,25 +606,149 @@ impl Desk {
             )
     }
 
-    fn reply_status(&self) -> (&'static str, bool) {
-        if self.cancelling {
-            ("正在停止…", false)
-        } else if self.job.is_none() {
-            (
-                self.turn_bar.phase.map_or("未完成", PhaseDisplay::label),
-                false,
+    fn answer_footer(
+        &self,
+        ix: usize,
+        desk: Entity<Self>,
+        following: bool,
+        animate: bool,
+    ) -> impl IntoElement {
+        let saved = self.data.turns.get(ix);
+        let live = saved.is_none() && self.job.is_some();
+        let has_answer = !saved.map_or(&self.partial, |turn| &turn.output).is_empty();
+        let current = saved.is_none_or(|turn| turn.request == self.report_id);
+        let copy = desk.clone();
+        let expanded = saved.filter(|t| has_answer && !self.reading.folded.contains(&t.request));
+        h_flex()
+            .w_full()
+            .px_2()
+            .gap_2()
+            .flex_wrap()
+            .text_size(px(12.))
+            .text_color(rgb(DIM))
+            .when(has_answer, |el| {
+                el.child(
+                    Clipboard::new(("copy", ix))
+                        .small()
+                        .tooltip(if live {
+                            "复制已收到的 Markdown"
+                        } else {
+                            "复制完整回复"
+                        })
+                        .accessibility_label("复制回复")
+                        .value_fn(move |_, cx| {
+                            let source = copy.read(cx);
+                            source
+                                .data
+                                .turns
+                                .get(ix)
+                                .map_or(&source.partial, |t| &t.output)
+                                .clone()
+                                .into()
+                        }),
+                )
+            })
+            .when_some(expanded, |el, turn| {
+                let raw = self.reading.raw_answers.contains(&turn.request);
+                let id = turn.request.clone();
+                let source = desk.clone();
+                el.child(
+                    Button::new(("toggle-source", ix))
+                        .small()
+                        .ghost()
+                        .icon(if raw { I::Eye } else { I::FileText })
+                        .text_color(rgb(DIM))
+                        .tooltip(if raw {
+                            "预览 Markdown"
+                        } else {
+                            "查看 Markdown 原文"
+                        })
+                        .on_click(move |_, _, cx| {
+                            source.update(cx, |s, cx| {
+                                let at_tail = s.transcript_list.is_following_tail()
+                                    && ix + 1 == s.data.turns.len()
+                                    && s.question.is_empty();
+                                if !s.reading.raw_answers.remove(&id) {
+                                    s.reading.raw_answers.insert(id.clone());
+                                }
+                                s.resize_answer(ix);
+                                if at_tail {
+                                    s.transcript_list.set_follow_mode(FollowMode::Tail);
+                                } else {
+                                    s.show_row(s.reading.rows.first(ix));
+                                }
+                                cx.notify();
+                            })
+                        }),
+                )
+                .when(long_answer(&turn.output), |el| {
+                    el.child(Self::fold_button(ix, desk.clone(), &turn.request, false))
+                })
+            })
+            .when(
+                live && following && self.agents.approval.is_none() && self.form.is_none(),
+                |el| {
+                    let label = self.progress_label();
+                    let handle = desk.clone();
+                    el.child(div().flex_1().min_w_0().truncate().map(|slot| {
+                        if animate && !self.cancelling {
+                            slot.child(
+                                ShimmerText::new(label)
+                                    .id(("reply-pulse", ix))
+                                    .duration(Duration::from_millis(1450))
+                                    .highlight_color(rgb(PEACH))
+                                    .text_color(rgb(DIM)),
+                            )
+                        } else {
+                            slot.child(label)
+                        }
+                    }))
+                    .when(!self.cancelling, |el| {
+                        el.child(
+                            Button::new("stream-follow")
+                                .small()
+                                .ghost()
+                                .label("暂停跟随")
+                                .tooltip("仅暂停自动滚动，智能体会继续执行")
+                                .on_click(move |_, _, cx| {
+                                    handle.update(cx, |s, cx| {
+                                        s.transcript_list.set_follow_mode(FollowMode::Normal);
+                                        cx.notify();
+                                    })
+                                }),
+                        )
+                    })
+                },
             )
-        } else if self.agents.approval.is_some() {
-            ("等待审批", false)
-        } else if self.form.is_some() {
-            ("等待回答", false)
-        } else if self.report.running_tools().is_some() {
-            ("正在调用工具", false)
-        } else if self.partial.is_empty() {
-            ("等待回复…", true)
-        } else {
-            ("正在回复", false)
-        }
+            .when(current, |el| {
+                el.when(!live || !following, |el| el.child(div().flex_1()))
+                    .when_some(self.usage_link(desk, live), |el, link| el.child(link))
+            })
+    }
+
+    fn fold_button(ix: usize, desk: Entity<Self>, request: &str, folded: bool) -> Button {
+        let id = request.to_owned();
+        Button::new(("fold-answer", ix))
+            .small()
+            .ghost()
+            .text_color(rgb(DIM))
+            .icon(if folded { I::ChevronDown } else { I::ChevronUp })
+            .when(folded, |b| b.label("展开回复"))
+            .tooltip(if folded {
+                "展开回复"
+            } else {
+                "收起回复"
+            })
+            .on_click(move |_, _, cx| {
+                desk.update(cx, |s, cx| {
+                    if !s.reading.folded.remove(&id) {
+                        s.reading.folded.insert(id.clone());
+                    }
+                    s.resize_answer(ix);
+                    s.show_row(s.reading.rows.first(ix));
+                    cx.notify();
+                })
+            })
     }
 
     fn answer_bubble(
@@ -729,17 +871,12 @@ impl Desk {
         cx: &App,
     ) -> impl IntoElement {
         let active = ix == self.data.turns.len();
-        let show_report = (!self.report.model.is_empty()
-            || !self.report.steps.is_empty()
-            || self.report.usage.is_some()
-            || self.report.context.is_some())
-            && (active
-                || self
-                    .data
-                    .turns
-                    .get(ix)
-                    .is_some_and(|turn| turn.request == self.report_id));
-        let activity_desk = desk.clone();
+        let show_report = active
+            || self
+                .data
+                .turns
+                .get(ix)
+                .is_some_and(|turn| turn.request == self.report_id);
         let answer_desk = desk.clone();
         let ref_desk = desk.clone();
         let (request, question, answer) = match self.data.turns.get(ix) {
@@ -754,9 +891,9 @@ impl Desk {
         let long = !active && long_answer(answer);
         let folded = long && self.reading.folded.contains(request);
         let raw = !active && self.reading.raw_answers.contains(request);
-        let live = active && self.job.is_some();
         let header = MessageHeader::new()
             .w_full()
+            .flex_wrap()
             .gap_2()
             .content_inset(false)
             .child(icon(I::SquareTerminal, PEACH, 18.))
@@ -767,93 +904,19 @@ impl Desk {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.agent_name()),
             )
-            .when(active, |el| {
-                let (status, waiting) = self.reply_status();
-                if waiting {
-                    el.child(
-                        ShimmerText::new(status)
-                            .id(("waiting", ix))
-                            .text_color(rgb(DIM)),
-                    )
-                } else {
-                    el.child(div().text_color(rgb(DIM)).child(status))
-                }
+            .when(show_report && !self.report.steps.is_empty(), |el| {
+                el.child(self.activity(ix, desk.clone()))
             })
-            .child(div().flex_1())
-            .when(long, |el| {
-                let handle = desk.clone();
-                let id = request.clone();
-                el.child(
-                    Button::new(("fold-answer", ix))
-                        .small()
-                        .ghost()
-                        .label(if folded {
-                            "展开回复"
-                        } else {
-                            "收起回复"
-                        })
-                        .on_click(move |_, _, cx| {
-                            handle.update(cx, |s, cx| {
-                                if !s.reading.folded.remove(&id) {
-                                    s.reading.folded.insert(id.clone());
-                                }
-                                s.resize_answer(ix);
-                                s.show_row(s.reading.rows.first(ix));
-                                cx.notify();
-                            })
-                        }),
-                )
-            })
-            .when(!active && !folded && !answer.is_empty(), |el| {
-                let handle = desk.clone();
-                let id = request.clone();
-                el.child(
-                    Button::new(("toggle-source", ix))
-                        .small()
-                        .ghost()
-                        .label(if raw { "预览" } else { "原文" })
-                        .tooltip(if raw {
-                            "渲染 Markdown"
-                        } else {
-                            "查看 Markdown 原文"
-                        })
-                        .on_click(move |_, _, cx| {
-                            handle.update(cx, |s, cx| {
-                                if !s.reading.raw_answers.remove(&id) {
-                                    s.reading.raw_answers.insert(id.clone());
-                                }
-                                s.resize_answer(ix);
-                                s.show_row(s.reading.rows.first(ix));
-                                cx.notify();
-                            })
-                        }),
-                )
-            })
-            .when(!answer.is_empty(), |el| {
-                el.child(
-                    Clipboard::new(("copy", ix))
-                        .tooltip(if live {
-                            "复制已收到的 Markdown"
-                        } else {
-                            "复制回复"
-                        })
-                        .accessibility_label("复制回复")
-                        .value_fn(move |_, cx| {
-                            let source = desk.read(cx);
-                            source
-                                .data
-                                .turns
-                                .get(ix)
-                                .map(|t| &t.output)
-                                .unwrap_or(&source.partial)
-                                .clone()
-                                .into()
-                        }),
-                )
+            .when(folded, |el| {
+                el.child(Self::fold_button(ix, desk.clone(), request, true))
             });
         let content = MessageContent::new()
             .items_stretch()
             .gap_2()
+            .when(
+                show_report && self.tool_view.expanded && !self.report.steps.is_empty(),
+                |el| el.child(self.inline_tools(desk.clone())),
+            )
             .when(
                 !active
                     && self
@@ -863,7 +926,14 @@ impl Desk {
                         .is_some_and(|r| !r.is_empty()),
                 |el| el.child(self.reference_rows(ix, ref_desk)),
             )
-            .when(show_report, |el| el.child(self.activity(ix, activity_desk)))
+            .when(show_report && self.report.verification_failed, |el| {
+                el.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(PEACH))
+                        .child("未能核实服务端实际使用的模型或推理强度。"),
+                )
+            })
             .when(folded, |el| {
                 let excerpt = answer.trim_start().chars().take(100).collect::<String>();
                 let excerpt = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -883,12 +953,10 @@ impl Desk {
         v_flex()
             .pt_3()
             .when(
-                folded
-                    || if raw {
-                        end.is_none()
-                    } else {
-                        !self.reading.rows.parts(ix).code_page(0, end).1
-                    },
+                !folded
+                    && end.is_some()
+                    && !raw
+                    && !self.reading.rows.parts(ix).code_page(0, end).1,
                 |el| el.pb_3(),
             )
             .px_2()

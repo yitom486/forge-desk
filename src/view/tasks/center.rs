@@ -75,6 +75,7 @@ fn age(d: Duration) -> String {
 
 fn advice(phase: Phase) -> &'static str {
     match phase {
+        Phase::SetupFailed => "会话初始化失败，未发送提问。请在原窗口检查智能体、模型和权限设置。",
         Phase::CheckReceipt => "结果未确认，请先核对回执和工作区，避免重复执行。",
         Phase::WaitingForApproval => "请在发起窗口核对工具请求并决定是否授权。",
         Phase::WaitingForInput => "请回到发起窗口回答问题。",
@@ -344,11 +345,11 @@ impl Center {
                                     .truncate()
                                     .text_size(px(12.))
                                     .text_color(rgb(DIM))
-                                    .child(info.root.display().to_string()),
+                                    .child(dunce::simplified(&info.root).display().to_string()),
                             ),
                     )
                     .child(div().text_color(rgb(DIM)).text_size(px(12.)).child(time))
-                    .when(!live, |el| {
+                    .when(!live && phase != Phase::SetupFailed, |el| {
                         el.child(
                             Button::new(("receipt", id))
                                 .small()
@@ -370,6 +371,7 @@ impl Center {
                     })
                     .child(
                         Button::new(("visit", id))
+                            .disabled(phase == Phase::SetupFailed)
                             .small()
                             .outline()
                             .label(action)
@@ -534,6 +536,7 @@ mod tests {
                 topic: "shared".into(),
                 request: "same-request".into(),
                 write: false,
+                ask: false,
                 started: now,
                 agent: "Codex".into(),
             },

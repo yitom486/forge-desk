@@ -111,7 +111,7 @@ fn nodes<'a>(
     result
 }
 
-fn visible_items(entries: &[Entry], query: &str) -> Vec<TreeItem> {
+pub(super) fn visible_items(entries: &[Entry], query: &str) -> Vec<TreeItem> {
     let query = query.trim().to_lowercase().replace('\\', "/");
     if query.is_empty() {
         return nodes(&mut entries.iter().peekable(), 0);
@@ -632,6 +632,44 @@ impl Project {
             }))
     }
 }
+pub(super) fn file_tree(
+    state: &Entity<TreeState>,
+    open: impl Fn(PathBuf, &mut Window, &mut App) + Clone + 'static,
+) -> impl IntoElement {
+    tree(state, move |ix, entry, _, _, _| {
+        let item = entry.item();
+        let id = item.id.clone();
+        let open = open.clone();
+        let glyph = if entry.is_folder() {
+            if entry.is_expanded() {
+                I::FolderOpen
+            } else {
+                I::Folder
+            }
+        } else {
+            I::FileText
+        };
+        ListItem::new(("path", ix))
+            .child(
+                h_flex()
+                    .pl(px(8. + entry.depth() as f32 * 14.))
+                    .h(px(29.))
+                    .gap_2()
+                    .child(icon(
+                        glyph,
+                        if entry.is_folder() { PEACH } else { DIM },
+                        15.,
+                    ))
+                    .child(div().truncate().child(item.label.clone())),
+            )
+            .when(!entry.is_folder(), |row| {
+                row.on_click(move |_, w, cx| {
+                    open(PathBuf::from(id.as_ref()), w, cx);
+                })
+            })
+    })
+}
+
 impl Render for Project {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.align_comparison(w, cx);
@@ -641,39 +679,8 @@ impl Render for Project {
         let name = current
             .map(|b| b.file.path.display().to_string())
             .unwrap_or_else(|| "项目文件".into());
-        let browser = tree(&self.tree, move |ix, entry, _, _, _| {
-            let item = entry.item();
-            let id = item.id.clone();
-            let parent = owner.clone();
-            let glyph = if entry.is_folder() {
-                if entry.is_expanded() {
-                    I::FolderOpen
-                } else {
-                    I::Folder
-                }
-            } else {
-                I::FileText
-            };
-            ListItem::new(("path", ix))
-                .child(
-                    h_flex()
-                        .pl(px(8. + entry.depth() as f32 * 14.))
-                        .h(px(29.))
-                        .gap_2()
-                        .child(icon(
-                            glyph,
-                            if entry.is_folder() { PEACH } else { DIM },
-                            15.,
-                        ))
-                        .child(div().truncate().child(item.label.clone())),
-                )
-                .when(!entry.is_folder(), |row| {
-                    row.on_click(move |_, w, cx| {
-                        let _ = parent.update(cx, |s, cx| {
-                            s.load_location((PathBuf::from(id.as_ref()), None), w, cx)
-                        });
-                    })
-                })
+        let browser = file_tree(&self.tree, move |path, w, cx| {
+            let _ = owner.update(cx, |s, cx| s.load_location((path, None), w, cx));
         });
         h_flex()
             .size_full()

@@ -778,7 +778,7 @@ impl Desk {
             panel = panel.child(
                 div()
                     .text_color(rgb(DIM))
-                    .child("只读预览 · 在对话中切换为可写后可管理暂存和提交"),
+                    .child("只读预览 · 在对话权限菜单中开启“允许本地写入”后可暂存和提交"),
             );
         } else if self.write
             && !tab.truncated

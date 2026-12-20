@@ -21,7 +21,7 @@ impl TurnBar {
 
     fn can_restore(&self, data: &Snapshot) -> bool {
         self.direct_text
-            && self.phase == Some(Phase::Cancelled)
+            && matches!(self.phase, Some(Phase::Cancelled | Phase::SetupFailed))
             && !data.pending
             && data.queued.is_empty()
     }
@@ -66,36 +66,40 @@ impl Desk {
         cx.notify();
     }
 
-    pub(super) fn turn_status(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+    pub(crate) fn progress_label(&self) -> String {
         let live = self.job.is_some();
-        let following = self.transcript_list.is_following_tail();
-        let checking = self.turn_bar.lookup.is_some() && self.turn_bar.receipt.is_none();
-        let running = self.report.running_tools();
-        let animate_tool = running.is_some()
-            && live
-            && !self.cancelling
-            && following
-            && window.is_visible()
-            && window.is_window_active()
-            && !cx.reduce_motion();
-        let status = if !live {
+        if !live {
             self.turn_bar
                 .phase
                 .map_or("未完成", PhaseDisplay::label)
                 .to_owned()
         } else if self.cancelling {
             "正在等待停止确认…".into()
-        } else if let Some((count, name)) = running {
+        } else if self.agents.approval.is_some() {
+            "等待审批".into()
+        } else if self.form.is_some() {
+            "等待回答".into()
+        } else if let Some((count, name)) = self.report.running_tools() {
             if self.report.omitted == 0 {
                 format!("{count} 个工具进行中 · {name}")
             } else {
                 format!("工具进行中 · {name}")
             }
         } else if self.partial.is_empty() {
-            self.status.clone()
+            if self.status.is_empty() {
+                "等待回复".into()
+            } else {
+                self.status.clone()
+            }
         } else {
             "正在回复".into()
-        };
+        }
+    }
+
+    pub(super) fn turn_status(&self, cx: &Context<Self>) -> impl IntoElement {
+        let live = self.job.is_some();
+        let checking = self.turn_bar.lookup.is_some() && self.turn_bar.receipt.is_none();
+        let status = self.progress_label();
         v_flex()
             .gap_1()
             .text_size(px(12.))
@@ -103,23 +107,16 @@ impl Desk {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(h_flex().size(px(14.)).justify_center().map(|slot| {
-                        if animate_tool {
-                            slot.child(
-                                gpui_kit::component::spinner::Spinner::new()
-                                    .with_size(px(14.))
-                                    .color(rgb(GREEN).into()),
-                            )
-                        } else {
-                            slot.child(div().size(px(6.)).rounded_full().bg(rgb(
-                                if live && !self.cancelling {
-                                    GREEN
-                                } else {
-                                    PEACH
-                                },
-                            )))
-                        }
-                    }))
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(rgb(if live && !self.cancelling {
+                                GREEN
+                            } else {
+                                PEACH
+                            })),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(status))
                     .child(
                         Button::new("turn-start")
@@ -134,50 +131,40 @@ impl Desk {
                     )
                     .when(live, |el| {
                         el.child(
-                            Button::new("stream-follow")
+                            Button::new("stream-resume")
                                 .small()
                                 .outline()
-                                .label(if following {
-                                    "暂停跟随"
-                                } else {
-                                    "继续跟随"
-                                })
-                                .tooltip("仅控制阅读位置，智能体会继续执行")
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    if s.transcript_list.is_following_tail() {
-                                        // A paused Tail automatically resumes when the reply still fits.
-                                        s.transcript_list.set_follow_mode(FollowMode::Normal);
-                                    } else {
-                                        s.latest(w, cx);
-                                        return;
-                                    }
-                                    cx.notify();
-                                })),
+                                .label("继续跟随")
+                                .tooltip("回到最新输出")
+                                .on_click(cx.listener(|s, _, w, cx| s.latest(w, cx))),
                         )
                     })
-                    .when(!live, |el| {
-                        el.child(
-                            Button::new("turn-receipt")
-                                .small()
-                                .ghost()
-                                .disabled(checking)
-                                .label(if checking {
-                                    "正在读取…"
-                                } else if self.turn_bar.receipt.is_some() {
-                                    "收起回执"
-                                } else {
-                                    "查看回执"
-                                })
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    if s.turn_bar.receipt.take().is_some() {
-                                        s.turn_bar.lookup = None;
-                                        cx.notify();
+                    .when(
+                        !live && self.turn_bar.phase != Some(Phase::SetupFailed),
+                        |el| {
+                            el.child(
+                                Button::new("turn-receipt")
+                                    .small()
+                                    .ghost()
+                                    .disabled(checking)
+                                    .label(if checking {
+                                        "正在读取…"
+                                    } else if self.turn_bar.receipt.is_some() {
+                                        "收起回执"
                                     } else {
-                                        s.check_current_receipt(cx);
-                                    }
-                                })),
-                        )
-                    })
+                                        "查看回执"
+                                    })
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        if s.turn_bar.receipt.take().is_some() {
+                                            s.turn_bar.lookup = None;
+                                            cx.notify();
+                                        } else {
+                                            s.check_current_receipt(cx);
+                                        }
+                                    })),
+                            )
+                        },
+                    )
                     .when(!live && self.turn_bar.can_restore(&self.data), |el| {
                         el.child(
                             Button::new("restore-cancelled")
@@ -218,6 +205,8 @@ mod tests {
             bar.phase = Some(phase);
             assert!(!bar.can_restore(&data));
         }
+        bar.phase = Some(Phase::SetupFailed);
+        assert!(bar.can_restore(&data));
         bar.phase = Some(Phase::Cancelled);
         assert!(bar.can_restore(&data));
         data.pending = true;

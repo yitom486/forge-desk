@@ -120,7 +120,8 @@ impl Baseline {
 mod tests {
     use super::*;
     use crate::changes::{Output, push_patch, read};
-    use std::{fs, process::Command};
+    use crate::tests::fixture_command;
+    use std::fs;
 
     #[test]
     fn comparison_rejects_incomplete_or_unverified_patches() {
@@ -173,7 +174,7 @@ mod tests {
         let root = dir.path();
         let git = |args: &[&str]| {
             assert!(
-                Command::new("git")
+                fixture_command("git")
                     .current_dir(root)
                     .args(args)
                     .status()

@@ -71,6 +71,7 @@ pub struct Request {
     pub acp: Option<acp::Launch>,
     pub servers: Vec<McpServer>,
     pub write: bool,
+    pub ask: bool,
     pub plan: bool,
     pub selection: Option<Selection>,
     pub input: String,
@@ -104,6 +105,7 @@ impl Request {
             attachment: None,
             plan: false,
             write: false,
+            ask: false,
             selection: None,
         }
     }
@@ -148,6 +150,9 @@ fn explain(e: Error) -> String {
         }
         Error::Client(ClientError::UnsupportedBlock(_) | ClientError::UnconfirmedBlock(_)) => {
             "当前智能体或模型未确认支持该附件，已停止发送。".into()
+        }
+        Error::Client(ClientError::SessionMismatch) => {
+            "智能体返回的工作区或会话与请求不符，已停止连接。".into()
         }
         Error::Client(ClientError::Configuration) => {
             "智能体未接受配置，请检查模型、会话设置与权限。".into()
@@ -217,8 +222,13 @@ impl Job {
             .with_stop_note(note)
             .with_queue_claim(move |input| claim.update(|p| p.claimed = Some(input.into())))
             .with_context(move |used, cap| context.observe(|r| r.context = Some((used, cap))))
-            .with_tool_events(move |event| tools.observe(|r| r.record(event)))
-            .with_interactions(move |card| forms::present(&interactions, card));
+            .with_tool_events(move |event| tools.observe(|r| r.record(event)));
+        let present = move |card| forms::present(&interactions, card);
+        let agent = if request.ask && request.acp.is_none() {
+            agent.with_reviewed_interactions(present)
+        } else {
+            agent.with_interactions(present)
+        };
         let submission = if next {
             Submission::QueueHead
         } else if let Some(media) = request.attachment {
@@ -270,7 +280,7 @@ impl Job {
                             feed.observe(|r| {
                                 r.model = reply.model.unwrap_or(label);
                                 r.verification_failed = reply.verification_failed;
-                                r.usage = reply.usage.and_then(events::usage);
+                                r.usage = reply.usage;
                                 r.finish();
                             });
                             feed.update(|p| {
@@ -282,7 +292,21 @@ impl Job {
                         }
                         reply.output
                     })
-                    .map_err(explain),
+                    .map_err(|error| {
+                        if phases.snapshot() == Phase::SetupFailed {
+                            match error {
+                                Error::Client(ClientError::Disconnected) => {
+                                    return "未发送 · 连接失败，请检查智能体程序路径与登录状态。"
+                                        .into();
+                                }
+                                Error::Client(
+                                    ClientError::TimedOut | ClientError::IdleTimedOut,
+                                ) => return "未发送 · 建立会话超时。".into(),
+                                _ => return format!("未发送 · {}", explain(error)),
+                            }
+                        }
+                        explain(error)
+                    }),
             );
         }));
         Ok((job, events))

@@ -13,8 +13,11 @@ pub(crate) struct Shell {
     pub(crate) keys: SyncSender<Vec<u8>>,
 }
 impl Shell {
-    pub(crate) fn start(root: &Path) -> anyhow::Result<(Self, Receiver<Vec<u8>>)> {
-        let pair = native_pty_system().openpty(PtySize::default())?;
+    pub(crate) fn start(root: &Path, cols: u16) -> anyhow::Result<(Self, Receiver<Vec<u8>>)> {
+        let pair = native_pty_system().openpty(PtySize {
+            cols,
+            ..PtySize::default()
+        })?;
         let mut cmd = CommandBuilder::new_default_prog();
         cmd.cwd(dunce::simplified(root));
         cmd.env("TERM", "xterm");
@@ -142,7 +145,7 @@ mod tests {
     #[test]
     fn interactive_shell_accepts_input_and_is_reaped() {
         let tmp = tempfile::tempdir().unwrap();
-        let (shell, mut output) = Shell::start(&tmp.path().canonicalize().unwrap()).unwrap();
+        let (shell, mut output) = Shell::start(&tmp.path().canonicalize().unwrap(), 80).unwrap();
         let command = if cfg!(windows) {
             "echo FORGE_CHECK > shell-check.txt\r"
         } else {

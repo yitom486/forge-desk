@@ -21,7 +21,11 @@ pub(super) fn agent(request: &Request) -> Result<Agent, Error> {
     } else {
         codex::Sandbox::ReadOnly
     };
-    config.approval = codex::ApprovalPolicy::Never;
+    config.approval = if request.ask {
+        codex::ApprovalPolicy::OnRequest
+    } else {
+        codex::ApprovalPolicy::Never
+    };
     Agent::codex(request.scope(), config)
 }
 
@@ -46,6 +50,7 @@ pub(crate) fn discover(
             model: m.model,
             display_name: m.display_name,
             efforts: m.efforts,
+            default_effort: m.default_effort,
         })
         .collect())
 }

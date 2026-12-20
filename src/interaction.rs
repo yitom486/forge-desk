@@ -94,10 +94,12 @@ pub struct Approval {
     pub respond: DecisionPort,
 }
 
+#[derive(Clone)]
 pub struct Model {
     pub model: String,
     pub display_name: String,
     pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
 }
 
 #[cfg(test)]

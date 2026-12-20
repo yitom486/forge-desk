@@ -1,8 +1,10 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 extern crate gpui_kit as gpui;
 mod agent;
 mod attachment;
 mod changes;
+#[cfg(feature = "dev-reload")]
+mod dev;
 mod drafts;
 mod files;
 mod interaction;
@@ -44,11 +46,14 @@ struct Desk {
     window: AnyWindowHandle,
     workspace: Option<Workspace>,
     workspace_panel: bool,
+    dock: view::Dock,
     restoring: bool,
     window_note: Option<String>,
     selected: String,
     drafts: drafts::Drafts,
     draft_base: String,
+    // Conflict baselines stay window-local, including across topic switches.
+    stashed_bases: drafts::Drafts,
     backup: Option<Task<()>>,
     rename: Option<Entity<InputState>>,
     session_filter: Entity<InputState>,
@@ -69,12 +74,12 @@ struct Desk {
     partial: String,
     status: String,
     turn_bar: view::TurnBar,
-    selection: Option<report::Selection>,
+    models: Option<Entity<view::Models>>,
+    session_models: std::collections::HashMap<(PathBuf, String), view::Catalog>,
+    agent_write: bool,
     report: report::Report,
     report_id: String,
     tool_view: view::ToolView,
-    catalog: Option<Result<Vec<interaction::Model>, String>>,
-    fetching: bool,
     notice: Option<String>,
     loading: bool,
     picking: bool,
@@ -100,6 +105,7 @@ impl Desk {
         cx.observe_global::<Library>(|s, cx| {
             if cx.global::<Library>().drafts.is_none() {
                 s.draft_base.clear();
+                s.stashed_bases = Default::default();
             }
             cx.notify();
         })
@@ -110,16 +116,16 @@ impl Desk {
             .detach();
         cx.observe_global::<view::Finished>(|s, cx| {
             let finished = cx.global::<view::Finished>();
-            if s.job.is_none()
-                && !s.loading
-                && !s.queue.editing
-                && s.window != finished.window
-                && s.workspace
-                    .as_ref()
-                    .is_some_and(|ws| ws.root == finished.root)
+            if s.workspace
+                .as_ref()
+                .is_none_or(|ws| ws.root != finished.root)
             {
+                return;
+            }
+            if s.job.is_none() && !s.loading && !s.queue.editing && s.window != finished.window {
                 s.reload(false, cx);
             }
+            s.dock.task_finished(cx);
             cx.notify();
         })
         .detach();
@@ -132,8 +138,24 @@ impl Desk {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("描述任务，输入 @ 引用项目文件…")
-                .rows(3)
+                .auto_grow(2, 6)
+                .submit_on_enter(true)
         });
+        cx.subscribe_in(
+            &input,
+            window,
+            |s: &mut Self, src, event: &InputEvent, w, cx| {
+                use gpui_kit::component::WindowExt as _;
+                if matches!(event, InputEvent::PressEnter { shift: false, .. })
+                    && !src.read(cx).is_composing()
+                    && s.transcript_visible()
+                    && !w.has_active_dialog(cx)
+                {
+                    s.send(w, cx);
+                }
+            },
+        )
+        .detach();
         cx.observe(&input, |s, _, cx| {
             s.suggestions_changed(cx);
             if cx.global::<Library>().drafts.is_some()
@@ -174,6 +196,7 @@ impl Desk {
             git_notice: None,
             drafts: Default::default(),
             draft_base: String::new(),
+            stashed_bases: Default::default(),
             backup: None,
             rename: None,
             session_filter,
@@ -188,6 +211,7 @@ impl Desk {
             window: window.window_handle(),
             workspace: None,
             workspace_panel: false,
+            dock: Default::default(),
             restoring: false,
             window_note: None,
             selected: profiles::default_topic(),
@@ -206,12 +230,12 @@ impl Desk {
             partial: String::new(),
             status: String::new(),
             turn_bar: Default::default(),
-            selection: None,
+            models: None,
+            session_models: Default::default(),
+            agent_write: false,
             report: Default::default(),
             report_id: String::new(),
             tool_view: Default::default(),
-            catalog: None,
-            fetching: false,
             notice: None,
             loading: false,
             picking: false,
@@ -228,49 +252,79 @@ impl Desk {
     }
 
     fn set_workspace(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_workspace(path, None, window, cx);
+    }
+
+    fn open_workspace(
+        &mut self,
+        path: &Path,
+        topic: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.job.is_some() {
             return;
         }
         match Workspace::open(path) {
-            Ok(ws) => {
-                cx.update_global::<Preferences, _>(|prefs, _| prefs.opened(&ws.root, &self.db));
-                self.stash_draft(cx);
-                if let Some(old) = &self.workspace {
-                    self.last_topics
-                        .insert(old.root.clone(), self.selected.clone());
-                }
-                let topic = self
-                    .last_topics
-                    .get(&ws.root)
-                    .filter(|id| !cx.global::<Library>().archived(&ws.root, id))
-                    .filter(|id| cx.global::<view::Tasks>().active(&ws.root, id).is_none())
-                    .cloned()
-                    .unwrap_or_else(|| self.next_topic());
-                if self
-                    .workspace
-                    .as_ref()
-                    .is_none_or(|old| old.root != ws.root)
-                {
-                    self.review_base = None;
-                }
-                self.workspace = Some(ws);
-                self.window_note = None;
-                self.history = Default::default();
-                self.session_filter.update(cx, |i, cx| {
-                    i.set_placeholder("筛选标题或智能体", window, cx);
-                    i.set_value("", window, cx);
-                });
-                self.show_topic(topic, window, cx);
-            }
+            Ok(ws) => self.enter_workspace(ws, topic, window, cx),
             Err(e) => {
-                self.workspace_panel = false;
                 self.notice = Some(e.to_string());
+                self.workspace_panel = false;
+                cx.notify();
             }
         }
-        cx.notify();
+    }
+
+    fn enter_workspace(
+        &mut self,
+        ws: Workspace,
+        initial: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.update_global::<Preferences, _>(|prefs, _| prefs.opened(&ws.root, &self.db));
+        self.stash_draft(cx);
+        if let Some(old) = &self.workspace {
+            self.last_topics
+                .insert(old.root.clone(), self.selected.clone());
+        }
+        let topic = initial.unwrap_or_else(|| {
+            self.last_topics
+                .get(&ws.root)
+                .filter(|id| !cx.global::<Library>().archived(&ws.root, id))
+                .filter(|id| cx.global::<view::Tasks>().active(&ws.root, id).is_none())
+                .cloned()
+                .unwrap_or_else(|| self.next_topic())
+        });
+        if self
+            .workspace
+            .as_ref()
+            .is_none_or(|old| old.root != ws.root)
+        {
+            self.review_base = None;
+            self.dock.change_workspace(cx);
+        }
+        self.workspace = Some(ws);
+        self.window_note = None;
+        self.history = Default::default();
+        self.session_filter.update(cx, |i, cx| {
+            i.set_placeholder("筛选标题或智能体", window, cx);
+            i.set_value("", window, cx);
+        });
+        self.show_topic(topic, window, cx);
     }
 
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_for_session(None, false, window, cx);
+    }
+
+    fn choose_for_session(
+        &mut self,
+        agent: Option<String>,
+        separate: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.job.is_some() || self.picking || self.loading {
             return;
         }
@@ -288,7 +342,10 @@ impl Desk {
                 match result {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.first() {
-                            s.set_workspace(path, w, cx);
+                            match Workspace::open(path) {
+                                Ok(ws) => s.new_session(ws.root, agent, separate, w, cx),
+                                Err(e) => s.notice = Some(e.to_string()),
+                            }
                         }
                     }
                     Ok(Ok(None)) => {}
@@ -334,6 +391,12 @@ impl Desk {
     }
 
     fn stash_draft(&mut self, cx: &mut App) {
+        if let (Some(ws), Some(models)) = (&self.workspace, &self.models) {
+            self.session_models.insert(
+                (ws.root.clone(), self.selected.clone()),
+                models.read(cx).catalog.clone(),
+            );
+        }
         self.flush_draft(cx);
         if cx.global::<Library>().drafts.is_some()
             && self.input.read(cx).value().as_ref() == self.draft_base
@@ -341,11 +404,12 @@ impl Desk {
             return;
         }
         if let Some(ws) = &self.workspace {
-            self.drafts.put(
-                &ws.root,
-                &self.selected,
-                self.input.read(cx).value().to_string(),
-            );
+            let text = self.input.read(cx).value().to_string();
+            if !text.is_empty() {
+                self.stashed_bases
+                    .put(&ws.root, &self.selected, self.draft_base.clone());
+            }
+            self.drafts.put(&ws.root, &self.selected, text);
         }
     }
 
@@ -355,8 +419,7 @@ impl Desk {
         }
         if self.selected == id {
             self.workspace_panel = false;
-            self.changes = None;
-            self.catalog = None;
+            self.close_review(cx);
             self.agents.panel = None;
             cx.notify();
             return;
@@ -369,28 +432,34 @@ impl Desk {
         self.backup = None;
         self.rename = None;
         self.commit.update(cx, |i, cx| i.set_value("", window, cx));
-        self.draft_base = self
-            .workspace
-            .as_ref()
-            .and_then(|ws| {
-                cx.global::<Library>()
-                    .drafts
-                    .as_ref()
-                    .map(|d| d.get(&ws.root, &id).to_owned())
-            })
-            .unwrap_or_default();
-        let draft = self
-            .workspace
-            .as_ref()
-            .and_then(|ws| self.drafts.take(&ws.root, &id))
-            .unwrap_or_else(|| self.draft_base.clone());
+        let mut draft = String::new();
+        self.draft_base.clear();
+        let mut conflict = false;
+        if let Some(ws) = &self.workspace {
+            let saved = cx
+                .global::<Library>()
+                .drafts
+                .as_ref()
+                .map_or("", |d| d.get(&ws.root, &id));
+            let base = self.stashed_bases.take(&ws.root, &id).unwrap_or_default();
+            if let Some(local) = self.drafts.take(&ws.root, &id) {
+                // The shared backup may have advanced since this window edited
+                // the text. Never treat that newer text as the edit's origin.
+                self.draft_base = if local == saved { local.clone() } else { base };
+                conflict = saved != self.draft_base;
+                draft = local;
+            } else {
+                self.draft_base = saved.to_owned();
+                draft = self.draft_base.clone();
+            }
+        }
         let had_attachment = self.attachment.is_some();
         self.workspace_panel = false;
         self.attachment = None;
         self.mentions = Default::default();
         self.queue = Default::default();
         self.agents.reset();
-        self.changes = None;
+        self.close_review(cx);
         self.write = false;
         self.history.locate = false;
         self.history.archived = self
@@ -400,12 +469,16 @@ impl Desk {
         self.selected = id;
         self.report = report::Report::default();
         self.tool_view = Default::default();
-        self.selection = None;
-        self.catalog = None;
+        self.agent_write = false;
+        self.reset_models(window, cx);
         self.turn_bar = Default::default();
         self.question = String::new();
         self.partial = String::new();
-        self.notice = had_attachment.then(|| "切换后，请重新选择需要发送的附件。".into());
+        self.notice = if conflict {
+            Some("其他窗口已修改这份草稿，当前文字仅保留在本窗口。".into())
+        } else {
+            had_attachment.then(|| "切换后，请重新选择需要发送的附件。".into())
+        };
         self.data = Snapshot::default();
         self.find = None;
         self.reading = Default::default();
@@ -491,6 +564,13 @@ impl Desk {
         .detach();
     }
 
+    fn close_review(&mut self, cx: &mut Context<Self>) {
+        if self.changes.take().is_some() {
+            self.input
+                .update(cx, |i, cx| i.set_submit_on_enter(true, cx));
+        }
+    }
+
     fn preview(&mut self, cx: &mut Context<Self>) {
         self.preview_target(None, cx);
     }
@@ -510,6 +590,9 @@ impl Desk {
             .changes
             .as_ref()
             .and_then(view::Review::comparison_filter);
+        // The review draft shares the composer but Enter edits it without sending.
+        self.input
+            .update(cx, |i, cx| i.set_submit_on_enter(false, cx));
         self.changes = Some(view::Review::message("正在读取本地变更…".into()));
         let task = cx.background_spawn(async move {
             changes::read(&root).map(|sections| {
@@ -544,7 +627,17 @@ impl Desk {
 
 fn main() -> anyhow::Result<()> {
     let db = store::database()?;
-    let path = std::env::args_os().nth(1).map(PathBuf::from);
+    let mut args = std::env::args_os().skip(1).peekable();
+    #[cfg(feature = "dev-reload")]
+    let watching = args.next_if(|s| s == "--dev-watch").is_some();
+    let path = args.next().map(PathBuf::from);
+    #[cfg(feature = "dev-reload")]
+    let resume = watching
+        .then(|| args.next())
+        .flatten()
+        .and_then(|s| s.into_string().ok());
+    #[cfg(not(feature = "dev-reload"))]
+    let resume: Option<String> = None;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -560,7 +653,11 @@ fn main() -> anyhow::Result<()> {
             cx.set_global(Library::load(&db));
             cx.set_global(Preferences::load(&db));
             cx.set_global(view::Tasks::default());
-            open_desk(db, path, cx);
+            open_desk(db, path, resume, cx);
+            #[cfg(feature = "dev-reload")]
+            if watching {
+                dev::watch(cx);
+            }
         });
     Ok(())
 }
@@ -579,10 +676,16 @@ fn window_options(title: &'static str, cx: &App) -> WindowOptions {
         ..Default::default()
     }
 }
-fn open_desk(db: PathBuf, path: Option<PathBuf>, cx: &mut App) {
+fn open_desk(db: PathBuf, path: Option<PathBuf>, resume: Option<String>, cx: &mut App) {
     let options = window_options("ForgeDesk", cx);
     gpui_kit::open_window(options, cx, move |w, cx| {
-        cx.new(|cx| Desk::new(db, path, w, cx))
+        cx.new(|cx| {
+            let mut desk = Desk::new(db, None, w, cx);
+            if let Some(path) = path {
+                desk.open_workspace(&path, resume, w, cx);
+            }
+            desk
+        })
     })
     .detach_and_log_err(cx);
 }

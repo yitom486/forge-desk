@@ -16,27 +16,49 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: forge-desk
     steps:
       - uses: actions/checkout@v7
         with:
+          path: forge-desk
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: yitom486/turnforge
+          ref: ${{ vars.TURNFORGE_REF || 'master' }}
+          path: turnforge
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: yitom486/acp-client-rs
+          ref: ${{ vars.ACP_CLIENT_REF || 'main' }}
+          path: acp-client-rs
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.100.1
           components: rustfmt, clippy
+      - name: Record local integration revisions
+        run: |
+          git -C ../turnforge rev-parse HEAD
+          git -C ../acp-client-rs rev-parse HEAD
+          cargo metadata --locked --format-version 1 --no-deps
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libfontconfig1-dev libvulkan-dev libwayland-dev libasound2-dev libssl-dev
       - run: cargo fmt --package forge-desk --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --all-targets --features ui-tests,dev-reload --locked -- -D warnings
       - name: Build local ACP and Codex App Server test peers
         run: bash scripts/build-test-peer.sh
       - name: Test the desktop adapter without model credentials
         env:
-          FORGEDESK_TEST_CODEX: ${{ github.workspace }}/target/test-peer/bin/codex-test-server${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: cargo test --locked --release -- --include-ignored
+          FORGEDESK_TEST_CODEX: ${{ github.workspace }}/forge-desk/target/test-peer/bin/codex-test-server${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: cargo test --locked --features ui-tests,dev-reload -- --include-ignored --test-threads=1
       - run: cargo build --locked --release
       - name: Preserve executable permissions
         if: runner.os != 'Windows'
@@ -44,6 +66,6 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: forge-desk-${{ runner.os }}-${{ runner.arch }}
-          path: ${{ runner.os == 'Windows' && 'target/release/forge-desk.exe' || 'forge-desk.tar.gz' }}
+          path: ${{ runner.os == 'Windows' && 'forge-desk/target/release/forge-desk.exe' || 'forge-desk/forge-desk.tar.gz' }}
           if-no-files-found: error
           retention-days: 7

@@ -197,6 +197,15 @@ impl Desk {
     pub(crate) fn start_reply(&mut self, queued: bool) {
         let rows = &mut self.reading.rows;
         let start = rows.live.first_row;
+        // The tool summary and usage link move to the new turn. Only the
+        // first and last rows of the previous answer can change height.
+        if let Some(previous) = rows.saved.last() {
+            self.transcript_list
+                .remeasure_items(previous.first_row..previous.first_row + 1);
+            if start > previous.first_row + 1 {
+                self.transcript_list.remeasure_items(start - 1..start);
+            }
+        }
         rows.live = AnswerParts {
             first_row: start,
             ..Default::default()

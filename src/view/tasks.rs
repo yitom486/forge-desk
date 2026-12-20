@@ -33,6 +33,7 @@ impl PhaseDisplay for Phase {
             Self::WaitingForInput => "待回答",
             Self::Stopping => "停止中",
             Self::Cancelled => "已取消",
+            Self::SetupFailed => "未发送",
             Self::Completed => "已结束",
             Self::Replayed => "已回放",
             Self::CheckReceipt => "核对回执",
@@ -69,6 +70,7 @@ struct Info {
     topic: String,
     request: String,
     write: bool,
+    ask: bool,
     started: Instant,
 }
 impl Info {
@@ -80,7 +82,12 @@ impl Info {
             .into_owned()
     }
     fn access(&self) -> &'static str {
-        if self.write { "可写" } else { "只读" }
+        match (self.write, self.ask) {
+            (true, true) => "可写 · 按需询问",
+            (false, true) => "只读 · 按需询问",
+            (true, false) => "可写",
+            (false, false) => "只读",
+        }
     }
 }
 struct Running {
@@ -95,12 +102,17 @@ struct Record {
 }
 
 impl Tasks {
+    #[cfg(feature = "dev-reload")]
+    pub(crate) fn any_running(&self) -> bool {
+        !self.running.is_empty()
+    }
+
     pub fn check(&self, root: &Path, topic: &str, write: bool) -> Result<(), &'static str> {
         for running in &self.running {
             compatible(
                 &running.info.root,
                 &running.info.topic,
-                running.info.write,
+                running.info.write || running.info.ask,
                 root,
                 topic,
                 write,
@@ -156,7 +168,7 @@ impl Desk {
             return;
         };
         let agent = self.agent_name();
-        let write = self.write || !self.native();
+        let write = self.agent_write || !self.native();
         cx.update_global::<Tasks, _>(|tasks, _| {
             tasks.serial += 1;
             tasks.running.push(Running {
@@ -164,6 +176,7 @@ impl Desk {
                     number: tasks.serial,
                     agent,
                     write,
+                    ask: self.agents.ask,
                     root: ws.root.clone(),
                     topic: self.selected.clone(),
                     request: self.report_id.clone(),
@@ -181,18 +194,6 @@ impl Desk {
     }
 
     pub(super) fn parallel(&self, cx: &Context<Self>) -> impl IntoElement {
-        let new = Button::new("parallel")
-            .ghost()
-            .w_full()
-            .icon(icon(I::WindowMaximize, PEACH, 16.))
-            .child(div().flex_1().child("新建智能体窗口"))
-            .on_click(cx.listener(|s, _, _, cx| {
-                open_desk(
-                    s.db.clone(),
-                    s.workspace.as_ref().map(|ws| ws.root.clone()),
-                    cx,
-                )
-            }));
         let registry = cx.global::<Tasks>();
         let tasks = &registry.running;
         let mut waiting = 0;
@@ -227,7 +228,6 @@ impl Desk {
         v_flex()
             .gap_1()
             .px_3()
-            .child(new)
             .child(
                 Button::new("task-center")
                     .ghost()

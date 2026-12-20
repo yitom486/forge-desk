@@ -1,8 +1,12 @@
 use super::*;
 use crate::shell::Shell;
 
+pub(super) struct ShellChanged;
+impl EventEmitter<ShellChanged> for Terminal {}
+
 pub(super) struct Terminal {
     focus: FocusHandle,
+    cols: u16,
     shell: Option<Shell>,
     parser: vt100::Parser,
     root: PathBuf,
@@ -12,31 +16,37 @@ pub(super) struct Terminal {
 impl Terminal {
     pub fn open(root: PathBuf, cx: &mut App) {
         let options = window_options("ForgeDesk · 本机终端", cx);
-        gpui_kit::open_window(options, cx, move |_, cx| {
-            cx.new(|cx| Self {
-                focus: cx.focus_handle(),
-                shell: None,
-                root,
-                parser: vt100::Parser::default(),
-                notice: String::new(),
-                output: None,
-            })
+        gpui_kit::open_window(options, cx, move |_, cx| Self::new(root, 80, cx))
+            .detach_and_log_err(cx);
+    }
+    pub(super) fn new(root: PathBuf, cols: u16, cx: &mut App) -> Entity<Self> {
+        cx.new(|cx| Self {
+            focus: cx.focus_handle(),
+            shell: None,
+            root,
+            cols,
+            parser: vt100::Parser::new(vt100::Parser::DEFAULT_ROWS, cols.try_into().unwrap(), 2000),
+            notice: String::new(),
+            output: None,
         })
-        .detach_and_log_err(cx);
+    }
+    pub(super) fn running(&self) -> bool {
+        self.shell.is_some()
     }
     fn launch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.shell.is_some() {
             return;
         }
         self.notice.clear();
-        match Shell::start(&self.root) {
+        match Shell::start(&self.root, self.cols) {
             Ok((shell, mut rx)) => {
                 self.parser = vt100::Parser::new(
                     vt100::Parser::DEFAULT_ROWS,
-                    vt100::Parser::DEFAULT_COLS,
+                    self.cols.try_into().unwrap(),
                     2000,
                 );
                 self.shell = Some(shell);
+                cx.emit(ShellChanged);
                 self.focus.focus(w, cx);
                 self.output = Some(cx.spawn(async move |this, cx| {
                     while let Some(chunk) = rx.recv().await {
@@ -59,6 +69,7 @@ impl Terminal {
                     }
                     let _ = this.update(cx, |s, cx| {
                         s.shell = None;
+                        cx.emit(ShellChanged);
                         s.notice = "终端连接已结束".into();
                         cx.notify();
                     });
@@ -143,39 +154,153 @@ impl Render for Terminal {
         let live = self.shell.is_some();
         let screen = self.parser.screen();
         let (y, x) = screen.cursor_position();
-        v_flex().size_full().bg(rgb(SIDE)).text_color(rgb(FG)).p_5().gap_3()
-            .track_focus(&self.focus).on_key_down(cx.listener(Self::input))
-            .child(h_flex().gap_2().child(icon(I::SquareTerminal,PEACH,19.))
-                .child(div().flex_1().truncate().child(self.root.display().to_string()))
-                .when(live || !screen.contents().is_empty(), |el| el.child(
-                    Button::new("copy-screen").outline().icon(I::Copy).label("复制当前屏")
-                        .tooltip("仅复制可见的终端文本，粘贴前请检查敏感信息")
-                        .on_click(cx.listener(|s,_,w,cx|{
-                            let text = s.parser.screen().rows(0,80).collect::<Vec<_>>().join("\n");
-                            cx.write_to_clipboard(ClipboardItem::new_string(text.trim_end().to_owned()));
-                            s.notice = "已复制可见内容，粘贴前请检查敏感信息。".into();
-                            s.focus.focus(w,cx);
-                            cx.notify();
-                        }))))
-                .when(live,|el|el.child(Button::new("interrupt").outline().label("中断 Ctrl+C")
-                    .on_click(cx.listener(|s,_,w,cx|{s.send(vec![3],cx);s.focus.focus(w,cx);})))
-                    .child(Button::new("quit-shell").outline().label("结束终端").on_click(cx.listener(|s,_,_,cx|{
-                        s.output=None;s.shell=None;s.notice="已结束终端".into();cx.notify();
-                    }))))
-                .when(!live,|el|el.child(Button::new("launch").outline().icon(I::Play).label("启动本机 Shell")
-                    .on_click(cx.listener(|s,_,w,cx|s.launch(w,cx))))))
-            .child(div().text_color(rgb(PEACH)).text_size(px(13.)).child("本机账户权限 · 终端不受 Codex 沙箱限制。请只在受信任的目录中运行命令。"))
-            .child(v_flex().flex_1().min_h_0().bg(rgb(INK)).rounded_lg().p_3()
-                .on_mouse_down(MouseButton::Left,cx.listener(|s,_,w,cx|s.focus.focus(w,cx)))
-                .font_family(if cfg!(target_os="windows"){"Consolas"}else if cfg!(target_os="macos"){"Menlo"}else{"DejaVu Sans Mono"})
-                .text_size(px(14.)).line_height(px(19.))
-                .children(screen.rows(0,80).enumerate().map(|(row,text)|{
-                    let cursor=live&&!screen.hide_cursor()&&screen.scrollback()==0&&row==y as usize;
-                    div().h(px(19.)).flex_shrink_0().whitespace_nowrap().relative().child(text)
-                        .when(cursor,|el|el.child(div().absolute().left(px(x as f32*8.43)).bottom_0().h(px(2.)).w(px(8.)).bg(rgb(PEACH))))
-                })))
-            .child(div().text_size(px(12.)).text_color(rgb(DIM)).child(if self.notice.is_empty(){
-                format!("80 × 24   ·   Page Up / Page Down 浏览历史   ·   回滚 {} 行   ·   Ctrl+Shift+V 粘贴",screen.scrollback())
-            }else{self.notice.clone()}))
+        let compact = self.cols < 80;
+        v_flex()
+            .size_full()
+            .bg(rgb(SIDE))
+            .text_color(rgb(FG))
+            .p_2()
+            .gap_2()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::input))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(icon(I::SquareTerminal, PEACH, 16.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(dunce::simplified(&self.root).display().to_string()),
+                    )
+                    .when(live || !screen.contents().is_empty(), |el| {
+                        el.child(
+                            Button::new("copy-screen")
+                                .small()
+                                .ghost()
+                                .icon(I::Copy)
+                                .when(!compact, |b| b.label("复制当前屏"))
+                                .tooltip("仅复制可见的终端文本，粘贴前请检查敏感信息")
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    let text = s
+                                        .parser
+                                        .screen()
+                                        .rows(0, s.cols)
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        text.trim_end().to_owned(),
+                                    ));
+                                    s.notice = "已复制可见内容，粘贴前请检查敏感信息。".into();
+                                    s.focus.focus(w, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(live, |el| {
+                        el.child(
+                            Button::new("interrupt")
+                                .small()
+                                .outline()
+                                .label("中断")
+                                .tooltip("发送 Ctrl+C")
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    s.send(vec![3], cx);
+                                    s.focus.focus(w, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("quit-shell")
+                                .small()
+                                .outline()
+                                .label("结束终端")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.output = None;
+                                    s.shell = None;
+                                    cx.emit(ShellChanged);
+                                    s.notice = "已结束终端".into();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(!live, |el| {
+                        el.child(
+                            Button::new("launch")
+                                .small()
+                                .outline()
+                                .icon(I::Play)
+                                .label("启动本机 Shell")
+                                .on_click(cx.listener(|s, _, w, cx| s.launch(w, cx))),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_color(rgb(PEACH))
+                    .text_size(px(13.))
+                    .child("本机权限 · 不受智能体沙箱限制。隐藏面板不会结束终端。"),
+            )
+            .child(
+                v_flex()
+                    .id("shell-screen")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll()
+                    .bg(rgb(INK))
+                    .rounded_lg()
+                    .p_2()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
+                    )
+                    .font_family(if cfg!(target_os = "windows") {
+                        "Consolas"
+                    } else if cfg!(target_os = "macos") {
+                        "Menlo"
+                    } else {
+                        "DejaVu Sans Mono"
+                    })
+                    .text_size(px(if compact { 12. } else { 14. }))
+                    .line_height(px(19.))
+                    .children(screen.rows(0, self.cols).enumerate().map(|(row, text)| {
+                        let cursor = live
+                            && !screen.hide_cursor()
+                            && screen.scrollback() == 0
+                            && row == y as usize;
+                        div()
+                            .h(px(19.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .relative()
+                            .child(text)
+                            .when(cursor, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(x as f32 * if compact { 7.23 } else { 8.43 }))
+                                        .bottom_0()
+                                        .h(px(2.))
+                                        .w(px(8.))
+                                        .bg(rgb(PEACH)),
+                                )
+                            })
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(DIM))
+                    .child(if self.notice.is_empty() {
+                        format!(
+                            "{} × 24 · PgUp / PgDn · 回滚 {} 行 · Ctrl+Shift+V 粘贴",
+                            self.cols,
+                            screen.scrollback()
+                        )
+                    } else {
+                        self.notice.clone()
+                    }),
+            )
     }
 }

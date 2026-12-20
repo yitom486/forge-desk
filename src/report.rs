@@ -25,7 +25,7 @@ pub struct Step {
 #[derive(Clone, Default)]
 pub struct Report {
     pub model: String,
-    pub usage: Option<String>,
+    pub usage: Option<(turnforge::UsageScope, turnforge::UsageSnapshot)>,
     pub context: Option<(u64, u64)>,
     pub steps: VecDeque<Step>,
     pub omitted: usize,

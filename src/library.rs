@@ -7,6 +7,9 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Label {
+    // A confirmed session exists locally before TurnForge has a first turn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool,
     pub title: String,
     pub pinned: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -111,7 +114,7 @@ impl Library {
         let labels = self.labels.entry(scope(root)).or_default();
         let label = labels.entry(id.into()).or_default();
         edit(label);
-        if label.title.is_empty() && !label.pinned && !label.archived {
+        if !label.created && label.title.is_empty() && !label.pinned && !label.archived {
             labels.remove(id);
         }
     }

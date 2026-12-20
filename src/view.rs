@@ -1,4 +1,6 @@
 mod agents;
+mod dock;
+pub(crate) use dock::Dock;
 mod approval;
 mod form;
 pub(crate) mod syntax;
@@ -28,6 +30,8 @@ mod composer;
 mod turn_bar;
 pub(crate) use turn_bar::TurnBar;
 mod controls;
+mod new_session;
+pub(crate) use controls::{Catalog, Models};
 mod conversation;
 mod media;
 mod navigation;
@@ -68,36 +72,53 @@ impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.align_review(window, cx);
         self.update_navigation(window, cx);
+        let panel = self.active_pane();
+        let narrow = window.viewport_size().width < px(1110.);
+        let compact = window.viewport_size().width < px(1080.);
         let title = self
             .data
             .sessions
             .iter()
             .find(|(id, _)| id == &self.selected)
             .map(|(_, t)| t.clone());
-        let saved = title.is_some();
+        let saved = title.is_some() || self.session_note(cx).is_some_and(|n| n.created);
         let title = self
             .session_note(cx)
             .filter(|n| !n.title.is_empty())
             .map(|n| n.title.clone())
             .or(title)
-            .unwrap_or_else(|| "新对话".into());
+            .or_else(|| {
+                self.question
+                    .trim()
+                    .lines()
+                    .next()
+                    .map(|s| s.chars().take(60).collect())
+            })
+            .unwrap_or_else(|| "新会话".into());
         h_flex()
             .size_full()
             .bg(rgb(INK))
             .text_color(rgb(FG))
             .text_size(px(14.))
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                use gpui_kit::component::WindowExt as _;
+                if w.has_active_dialog(cx) || s.panel_focused(w, cx) {
+                    return;
+                }
                 let key = &e.keystroke;
                 let command = key.modifiers.control || key.modifiers.platform;
                 let filtering = s.session_filter.read(cx).focus_handle(cx).is_focused(w);
-                if key.key == "escape" && s.rename.is_some() {
+                if key.key == "n" && command {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    s.start_session(key.modifiers.shift, w, cx);
+                } else if key.key == "escape" && s.rename.is_some() {
                     s.rename = None;
                     cx.stop_propagation();
                     w.prevent_default();
                     cx.notify();
                 } else if key.key == "escape" && filtering {
-                    s.session_filter.update(cx, |i, cx| i.set_value("", w, cx));
-                    s.input.update(cx, |i, cx| i.focus(w, cx));
+                    s.close_history_search(w, cx);
                     cx.stop_propagation();
                     w.prevent_default();
                 } else if key.key == "p" && command && !key.modifiers.shift && s.workspace.is_some()
@@ -108,6 +129,9 @@ impl Render for Desk {
                 } else if key.key == "k" && command && s.workspace.is_some() {
                     cx.stop_propagation();
                     w.prevent_default();
+                    if w.viewport_size().width < px(1110.) {
+                        s.dock.hide();
+                    }
                     s.history_mode(true, w, cx);
                 } else if key.key == "f" && command && key.modifiers.shift && s.workspace.is_some()
                 {
@@ -127,15 +151,11 @@ impl Render for Desk {
                     cx.stop_propagation();
                     w.prevent_default();
                     cx.notify();
-                } else if key.key == "enter" && (key.modifiers.control || key.modifiers.platform) {
-                    cx.stop_propagation();
-                    w.prevent_default();
-                    if !filtering && !s.find.as_ref().is_some_and(|find| find.focused(w, cx)) {
-                        s.send(w, cx);
-                    }
                 }
             }))
-            .child(self.sidebar(cx))
+            .when(!narrow || panel.is_none(), |row| {
+                row.child(self.sidebar(cx))
+            })
             .child(
                 v_flex()
                     .h_full()
@@ -145,14 +165,26 @@ impl Render for Desk {
                     .child(
                         h_flex()
                             .w_full()
-                            .h(px(58.))
+                            .h(px(52.))
                             .flex_shrink_0()
-                            .px_6()
-                            .gap_3()
+                            .px_4()
+                            .gap_1()
                             .border_b_1()
                             .border_color(rgb(LINE))
-                            .child(icon(I::GalleryVerticalEnd, DIM, 16.))
-                            .child(div().min_w_0().truncate().child(title.clone()))
+                            .child(self.agent_button(
+                                self.job.is_some()
+                                    || self.picking
+                                    || self.loading
+                                    || self.queue.editing
+                                    || self.queue.steering,
+                                cx,
+                            ))
+                            .child(div().min_w_0().pl_2().truncate().child(title.clone()))
+                            .when(
+                                self.transcript_visible()
+                                    && (!self.data.turns.is_empty() || !self.question.is_empty()),
+                                |el| el.child(self.copy_conversation(cx)),
+                            )
                             .when(saved && self.transcript_visible(), |el| {
                                 el.child(self.session_tools(title, cx))
                             })
@@ -169,12 +201,16 @@ impl Render for Desk {
                             })
                             .when(
                                 self.transcript_visible()
-                                    && self.question.is_empty()
-                                    && self
-                                        .data
-                                        .turns
-                                        .last()
-                                        .is_some_and(|t| conversation::long_answer(&t.output)),
+                                    && if self.question.is_empty() {
+                                        self.data
+                                            .turns
+                                            .last()
+                                            .is_some_and(|t| conversation::long_answer(&t.output))
+                                    } else {
+                                        self.job.is_some()
+                                            && self.transcript_list.is_following_tail()
+                                            && conversation::long_answer(&self.partial)
+                                    },
                                 |el| {
                                     el.child(
                                         Button::new("last-turn-start")
@@ -186,11 +222,11 @@ impl Render for Desk {
                                                 if s.find.is_some() {
                                                     s.close_find(w, cx);
                                                 }
-                                                if let Some(ix) = s.data.turns.len().checked_sub(1)
-                                                {
-                                                    s.show_row(s.reading.rows.first(ix));
-                                                    cx.notify();
-                                                }
+                                                let ix = s.data.turns.len().saturating_sub(
+                                                    usize::from(s.question.is_empty()),
+                                                );
+                                                s.show_row(s.reading.rows.first(ix));
+                                                cx.notify();
                                             })),
                                     )
                                 },
@@ -216,47 +252,8 @@ impl Render for Desk {
                                     )
                                 },
                             )
-                            .when_some(self.workspace.as_ref(), |el, ws| {
-                                el.child(
-                                    Button::new("files")
-                                        .outline()
-                                        .small()
-                                        .icon(I::FolderOpen)
-                                        .label("文件")
-                                        .tooltip(if self.write {
-                                            "打开项目编辑器"
-                                        } else {
-                                            "只读浏览文件。切换工作区可写后可打开编辑器"
-                                        })
-                                        .on_click(cx.listener(|s, _, _, cx| {
-                                            s.open_project(None, cx);
-                                        })),
-                                )
-                                .child(div().truncate().text_color(rgb(DIM)).child(ws.name()))
-                                .child(
-                                    Button::new("changes")
-                                        .outline()
-                                        .small()
-                                        .disabled(
-                                            self.job.is_some()
-                                                || self.loading_changes
-                                                || self.catalog.is_some()
-                                                || self.agents.panel.is_some(),
-                                        )
-                                        .icon(if self.changes.is_some() {
-                                            I::RefreshCw
-                                        } else {
-                                            I::FileText
-                                        })
-                                        .label(if self.changes.is_some() {
-                                            "刷新"
-                                        } else if self.review_base.is_some() {
-                                            "核对变更"
-                                        } else {
-                                            "查看变更"
-                                        })
-                                        .on_click(cx.listener(|s, _, _, cx| s.preview(cx))),
-                                )
+                            .when(self.workspace.is_some(), |el| {
+                                el.child(self.tool_buttons(compact, cx))
                             }),
                     )
                     .when(self.workspace_panel, |el| {
@@ -265,7 +262,6 @@ impl Render for Desk {
                     .when_some(self.changes.as_ref(), |el, diff| {
                         el.child(self.diff_view(diff, cx))
                     })
-                    .when(self.catalog.is_some(), |el| el.child(self.model_view(cx)))
                     .when(self.agents.panel.is_some(), |el| {
                         el.child(self.agent_panel(cx))
                     })
@@ -274,29 +270,48 @@ impl Render for Desk {
                     })
                     .when(self.transcript_visible(), |el| {
                         el.child(
-                            v_flex()
+                            h_flex()
                                 .w_full()
-                                .max_w(px(880.))
                                 .flex_1()
                                 .min_h_0()
-                                .px_6()
-                                .when_some(cx.global::<Library>().error.clone(), |el, e| {
-                                    el.child(div().text_color(rgb(PEACH)).child(e))
-                                })
-                                .when_some(self.rename.as_ref(), |el, input| {
-                                    el.child(self.rename_row(input, cx))
-                                })
-                                .when_some(self.find.as_ref(), |el, find| {
-                                    el.child(self.find_bar(find, cx))
-                                })
-                                .map(|el| {
-                                    if self.data.turns.is_empty() && self.question.is_empty() {
-                                        el.child(self.welcome(cx))
-                                    } else {
-                                        el.child(self.transcript(cx))
-                                    }
-                                })
-                                .child(self.composer(window, cx)),
+                                .child(
+                                    v_flex().flex_1().min_w_0().h_full().items_center().child(
+                                        v_flex()
+                                            .id("chat-pane")
+                                            .test_support()
+                                            .w_full()
+                                            .max_w(px(880.))
+                                            .h_full()
+                                            .min_h_0()
+                                            .when(panel.is_some(), |col| col.px_3())
+                                            .when(panel.is_none(), |col| col.px_6())
+                                            .when_some(
+                                                cx.global::<Library>().error.clone(),
+                                                |el, e| {
+                                                    el.child(div().text_color(rgb(PEACH)).child(e))
+                                                },
+                                            )
+                                            .when_some(self.rename.as_ref(), |el, input| {
+                                                el.child(self.rename_row(input, cx))
+                                            })
+                                            .when_some(self.find.as_ref(), |el, find| {
+                                                el.child(self.find_bar(find, cx))
+                                            })
+                                            .map(|el| {
+                                                if self.data.turns.is_empty()
+                                                    && self.question.is_empty()
+                                                {
+                                                    el.child(self.welcome(cx))
+                                                } else {
+                                                    el.child(self.transcript(cx))
+                                                }
+                                            })
+                                            .child(self.composer(window, cx)),
+                                    ),
+                                )
+                                .when_some(panel, |row, pane| {
+                                    row.child(self.side_panel(pane, window, cx))
+                                }),
                         )
                     }),
             )
@@ -305,7 +320,7 @@ impl Render for Desk {
 
 // GPUI Kit wraps each view in a Root. Resolve only live windows at click time.
 // No task entry retains a Desk, the active job, or a reply channel.
-fn windows<T: 'static>(cx: &App) -> impl Iterator<Item = (AnyWindowHandle, Entity<T>)> {
+pub(crate) fn windows<T: 'static>(cx: &App) -> impl Iterator<Item = (AnyWindowHandle, Entity<T>)> {
     cx.windows().into_iter().filter_map(move |handle| {
         let view = handle
             .read::<gpui_kit::base::Root, _, _>(cx, |root, cx| root.read(cx).view().clone())

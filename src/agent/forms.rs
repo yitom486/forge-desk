@@ -87,10 +87,11 @@ pub(super) fn present(feed: &Feed, request: Interaction) {
         } => {
             feed.card(Card::Approval(Approval {
                 id,
-                title: if title.is_empty() {
-                    "未命名工具".into()
-                } else {
-                    title
+                title: match title.as_str() {
+                    "" => "未命名工具".into(),
+                    "commandExecution" => "执行命令".into(),
+                    "fileChange" => "修改文件".into(),
+                    _ => title,
                 },
                 allow: (can_allow && details.is_some()).then_some(true),
                 deny: can_reject.then_some(false),

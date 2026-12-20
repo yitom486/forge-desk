@@ -57,33 +57,19 @@ impl Workspace {
     }
     pub fn load(&self, db: &Path, selected: &str) -> Result<Snapshot> {
         let store = Harness::open(db)?;
-        let mut names = store.list(&self.scope, "local", Channel::Topic)?;
+        let mut titles = store
+            .summaries(&self.scope, "local", Channel::Topic)?
+            .into_iter()
+            .map(|row| (row.name, row.title.chars().take(45).collect::<String>()))
+            .collect::<std::collections::BTreeMap<_, _>>();
         let pending = store.unfinished(&self.scope, "local", Channel::Topic)?;
-        names.extend(pending.iter().map(|item| item.name.clone()));
-        names.sort_unstable_by(|a, b| b.cmp(a));
-        names.dedup();
-        let mut sessions = Vec::new();
-        let mut turns = Vec::new();
-        for id in names {
-            let history = store.history(&self.key(&id))?;
-            let title = history
-                .first()
-                .map(|t| {
-                    t.input
-                        .trim()
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(45)
-                        .collect()
-                })
-                .unwrap_or_else(|| "未完成的任务".to_owned());
-            if id == selected {
-                turns = history;
-            }
-            sessions.push((id, title));
+        for item in &pending {
+            titles
+                .entry(item.name.clone())
+                .or_insert_with(|| "未完成的任务".to_owned());
         }
+        let sessions = titles.into_iter().rev().collect();
+        let turns = store.history(&self.key(selected))?;
         Ok(Snapshot {
             sessions,
             turns: std::sync::Arc::new(turns),

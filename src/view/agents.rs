@@ -17,6 +17,7 @@ pub(crate) struct Agents {
     pub controls: Controls,
     pub choices: Vec<Choice>,
     pub auto: bool,
+    pub ask: bool,
     pub plan: bool,
     pub approval: Option<Approval>,
     pub stop_note: Option<String>,
@@ -47,7 +48,7 @@ impl Agents {
             return None;
         }
         if self.all.iter().any(Profile::selectable) {
-            return Some("当前智能体不可用。选择其他智能体会将草稿移到新对话。");
+            return Some("当前智能体不可用。请选择其他智能体开启新对话。");
         }
         if self.all.iter().any(|p| p.program.is_some()) {
             return Some("检测到的程序暂不支持发送，请配置其他智能体。");
@@ -72,6 +73,7 @@ impl Agents {
         self.controls = Controls::default();
         self.choices.clear();
         self.auto = false;
+        self.ask = false;
         self.plan = false;
         self.approval = None;
         self.stop_note = None;
@@ -97,18 +99,18 @@ impl Desk {
     }
     pub(super) fn agent_button(&self, locked: bool, cx: &Context<Self>) -> impl IntoElement {
         Button::new("agents")
-            .outline()
-            .w_full()
-            .h(px(36.))
-            .disabled(locked || self.fetching || self.loading_changes)
+            .ghost()
+            .small()
+            .disabled(locked || self.loading_changes)
             .icon(icon(I::Cpu, PEACH, 16.))
-            .tooltip("选择智能体并检测能力")
-            .child(div().flex_1().truncate().child(self.agent_name()))
-            .child(icon(I::ChevronDown, DIM, 14.))
+            .tooltip(self.profile().map_or_else(
+                || "管理智能体".to_owned(),
+                |p| format!("{} · {} · 管理智能体", p.label, p.protocol),
+            ))
+            .child(div().max_w(px(132.)).truncate().child(self.agent_name()))
             .on_click(cx.listener(|s, _, _, cx| {
                 s.workspace_panel = false;
-                s.changes = None;
-                s.catalog = None;
+                s.close_review(cx);
                 s.agents.panel = if s.agents.panel == Some(Panel::Agents) {
                     None
                 } else {
@@ -221,18 +223,12 @@ impl Desk {
                 );
             }
         } else {
-            body = body.child(
-                div().text_color(rgb(PEACH)).child(
-                    "检测能力会启动程序并读取模型或握手信息，不创建会话。仅运行可信程序，外部 ACP 拥有本机权限。"
-                )
-            );
+            body = body.gap_1();
             if let Some(err) = &self.agents.error {
                 body = body.child(div().text_color(rgb(PEACH)).child(err.clone()));
                 body = body.child("修正下方配置文件后，点击“重新检测本机”。");
             } else if let Some(hint) = self.agents.setup_hint(&self.selected) {
                 body = body.child(hint);
-            } else {
-                body = body.child("切换智能体会将文字草稿移到新对话，附件需重新选择。");
             }
             let installed_only = cx.global::<Preferences>().installed_only;
             let selectable = self.agents.all.iter().filter(|p| p.selectable()).count();
@@ -245,10 +241,13 @@ impl Desk {
             body = body.child(
                 h_flex()
                     .gap_3()
-                    .child(div().flex_1().text_color(rgb(DIM)).child(format!(
-                        "可选 {selectable} · 已检测 {detected} · 全部 {}",
-                        self.agents.all.len()
-                    )))
+                    .pb_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("可用智能体 · {selectable}")),
+                    )
                     .child(
                         Button::new("filter-agents")
                             .small()
@@ -266,25 +265,38 @@ impl Desk {
             if detected == 0 && installed_only && !self.agents.all.is_empty() {
                 body = body.child("点击“显示全部”查看支持的程序。");
             }
+            let mut unavailable = false;
             for (ix, p) in self.agents.all.iter().enumerate() {
                 if installed_only && p.program.is_none() {
                     continue;
                 }
                 let active = self.profile().is_some_and(|a| a.id == p.id);
+                if !p.selectable() && !unavailable {
+                    unavailable = true;
+                    body = body.child(
+                        div()
+                            .pt_4()
+                            .pb_1()
+                            .text_color(rgb(DIM))
+                            .text_size(px(12.))
+                            .child("暂不可用"),
+                    );
+                }
                 let path = p
                     .program
                     .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "未找到可执行程序".into());
+                    .map(|p| dunce::simplified(p).display().to_string());
                 let probe = self.agents.probe.as_ref().filter(|(i, _)| *i == ix);
                 let busy = self.agents.probing.is_some();
                 body = body.child(
                     v_flex()
                         .flex_shrink_0()
-                        .rounded_lg()
-                        .p_3()
-                        .gap_2()
-                        .bg(rgb(CARD))
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .when(active, |row| row.bg(rgb(CARD)).rounded_md())
                         .child(
                             h_flex()
                                 .gap_2()
@@ -293,26 +305,64 @@ impl Desk {
                                         .flex_1()
                                         .min_w_0()
                                         .gap_1()
-                                        .child(format!(
-                                            "{}   ·   {}   ·   MCP {}",
-                                            p.label,
-                                            p.protocol,
-                                            p.server_count()
-                                        ))
                                         .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(rgb(DIM))
-                                                .truncate()
-                                                .child(path),
-                                        ),
+                                            h_flex()
+                                                .gap_2()
+                                                .child(icon(
+                                                    I::Cpu,
+                                                    if active { PEACH } else { DIM },
+                                                    16.,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(p.label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb(DIM))
+                                                        .text_size(px(12.))
+                                                        .child(p.protocol),
+                                                )
+                                                .when(active, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .text_color(rgb(PEACH))
+                                                            .text_size(px(12.))
+                                                            .child("当前会话"),
+                                                    )
+                                                })
+                                                .when(p.server_count() > 0, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .text_color(rgb(DIM))
+                                                            .text_size(px(12.))
+                                                            .child(format!(
+                                                                "MCP {}",
+                                                                p.server_count()
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                        .when_some(path, |col, path| {
+                                            col.child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(rgb(DIM))
+                                                    .truncate()
+                                                    .child(path),
+                                            )
+                                        }),
                                 )
                                 .when(p.selectable(), |el| {
                                     el.child(
                                         Button::new(("probe", ix))
-                                            .outline()
+                                            .ghost()
                                             .small()
                                             .disabled(busy)
+                                            .tooltip("启动程序并读取能力，不发送消息")
                                             .label(if self.agents.probing == Some(ix) {
                                                 "检测中…"
                                             } else {
@@ -323,37 +373,38 @@ impl Desk {
                                             ),
                                     )
                                 })
-                                .child(
-                                    Button::new(("agent", ix))
-                                        .small()
-                                        .disabled(!p.selectable() || busy)
-                                        .label(if !p.enabled {
-                                            "暂不支持投递"
-                                        } else if p.program.is_none() {
-                                            if active {
-                                                "当前 · 未检测到"
-                                            } else {
-                                                "未检测到"
-                                            }
-                                        } else if active {
-                                            "当前智能体"
+                                .when(p.selectable(), |row| {
+                                    row.child(
+                                        Button::new(("agent", ix))
+                                            .small()
+                                            .outline()
+                                            .icon(I::Plus)
+                                            .label("新建会话")
+                                            .on_click(cx.listener(move |s, _, w, cx| {
+                                                let agent = Some(s.agents.all[ix].id.clone());
+                                                if let Some(ws) = &s.workspace {
+                                                    s.new_session(
+                                                        ws.root.clone(),
+                                                        agent,
+                                                        false,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    s.choose_for_session(agent, false, w, cx);
+                                                }
+                                            })),
+                                    )
+                                })
+                                .when(!p.selectable(), |row| {
+                                    row.child(div().text_size(px(12.)).text_color(rgb(DIM)).child(
+                                        if !p.enabled {
+                                            "暂不支持"
                                         } else {
-                                            "使用"
-                                        })
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            if !active {
-                                                let id = s.agents.all[ix].topic();
-                                                let draft = s.input.read(cx).value().to_string();
-                                                // Changing agent transfers this draft to a fresh topic.
-                                                s.save_text(String::new(), cx);
-                                                s.show_topic(id, w, cx);
-                                                s.input
-                                                    .update(cx, |i, cx| i.set_value(draft, w, cx));
-                                            }
-                                            s.agents.panel = None;
-                                            cx.notify();
-                                        })),
-                                ),
+                                            "未检测到"
+                                        },
+                                    ))
+                                }),
                         )
                         .when_some(probe, |el, (_, text)| {
                             el.child(div().text_color(rgb(DIM)).child(text.clone()))
@@ -385,7 +436,7 @@ impl Desk {
                     .child(if settings {
                         "会话设置与命令"
                     } else {
-                        "智能体"
+                        "智能体管理"
                     })
                     .child(div().flex_1())
                     .when(!settings, |el| {
@@ -394,9 +445,11 @@ impl Desk {
                                 .outline()
                                 .disabled(self.agents.probing.is_some())
                                 .label("重新检测本机")
-                                .on_click(cx.listener(|s, _, _, cx| {
+                                .on_click(cx.listener(|s, _, w, cx| {
                                     if s.agents.refresh(&s.selected, Agents::load()) {
-                                        s.selection = None;
+                                        s.session_models.clear();
+                                        s.reset_models(w, cx);
+                                        s.agent_write = false;
                                         s.write = false;
                                     }
                                     cx.notify()
@@ -404,6 +457,14 @@ impl Desk {
                         )
                     }),
             )
+            .when(!settings, |el| {
+                el.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(DIM))
+                        .child("外部 ACP 程序使用本机权限。检测能力会启动程序，不会发送消息。"),
+                )
+            })
             .child(body)
             .when_some(config_path, |el, path| {
                 el.child(

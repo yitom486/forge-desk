@@ -3,12 +3,244 @@ use gpui_kit::component::input::Input;
 impl Desk {
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locked = self.job.is_some()
-            || self.fetching
             || self.loading_changes
             || self.picking
             || self.loading
             || self.queue.editing
             || self.queue.steering;
+        let ws = self.workspace.as_ref();
+        let mut projects = cx.global::<Preferences>().recent.clone();
+        if let Some(ws) = ws {
+            projects.retain(|p| *p != ws.root);
+            projects.insert(0, ws.root.clone());
+        }
+        v_flex()
+            .w(px(242.))
+            .flex_shrink_0()
+            .h_full()
+            .bg(rgb(SIDE))
+            .border_r_1()
+            .border_color(rgb(LINE))
+            .child(
+                h_flex()
+                    .px_3()
+                    .h(px(52.))
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(logo())
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("new")
+                                        .outline()
+                                        .flex_1()
+                                        .icon(I::Plus)
+                                        .disabled(locked)
+                                        .tooltip("新建会话 · Ctrl / ⌘ N")
+                                        .child(div().flex_1().child("新建会话"))
+                                        .on_click(
+                                            cx.listener(|s, _, w, cx| {
+                                                s.start_session(false, w, cx)
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("parallel")
+                                        .ghost()
+                                        .icon(I::WindowMaximize)
+                                        .tooltip("在新窗口创建会话 · Ctrl / ⌘ Shift N")
+                                        .on_click(
+                                            cx.listener(|s, _, w, cx| s.start_session(true, w, cx)),
+                                        ),
+                                ),
+                        ),
+                    ),
+            )
+            .child(self.parallel(cx))
+            .child(
+                div()
+                    .mt_2()
+                    .px_3()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .pt_2()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("workspace")
+                                    .small()
+                                    .ghost()
+                                    .label("工作区")
+                                    .disabled(locked)
+                                    .tooltip("管理工作区和偏好")
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.close_review(cx);
+                                        s.agents.panel = None;
+                                        s.workspace_panel = !s.workspace_panel;
+                                        cx.notify()
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .when(ws.is_some(), |el| {
+                                el.child(
+                                    Button::new("search-sessions")
+                                        .small()
+                                        .ghost()
+                                        .icon(I::Search)
+                                        .tooltip("筛选当前工作区会话 · Ctrl / ⌘ K 全文查找")
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            if s.history.searching && !s.history.collapsed {
+                                                s.close_history_search(w, cx);
+                                            } else {
+                                                s.history_mode(false, w, cx);
+                                            }
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("pick-workspace")
+                                    .small()
+                                    .ghost()
+                                    .icon(I::FolderOpen)
+                                    .tooltip("打开其他工作区")
+                                    .disabled(locked)
+                                    .on_click(cx.listener(|s, _, w, cx| s.choose(w, cx))),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("workspace-list")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .gap_1()
+                    .children(projects.into_iter().enumerate().map(|(i, path)| {
+                        let active = ws.is_some_and(|ws| ws.root == path);
+                        let title = path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy()
+                            .into_owned();
+                        let full = dunce::simplified(&path).display().to_string();
+                        let target = path.clone();
+                        let expanded = active && !self.history.collapsed;
+                        let row = h_flex()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .rounded_md()
+                            .child(
+                                Button::new(("open-project", i))
+                                    .ghost()
+                                    .small()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .icon(icon(
+                                        if expanded {
+                                            I::ChevronDown
+                                        } else {
+                                            I::ChevronRight
+                                        },
+                                        DIM,
+                                        12.,
+                                    ))
+                                    .child(icon(
+                                        if expanded { I::FolderOpen } else { I::Folder },
+                                        if active { FG } else { DIM },
+                                        16.,
+                                    ))
+                                    .disabled(locked)
+                                    .tooltip(full)
+                                    .child(div().flex_1().truncate().child(title.clone()))
+                                    .when(!active && self.dock.running(&path, cx), |b| {
+                                        b.child(icon(I::SquareTerminal, GREEN, 14.))
+                                    })
+                                    .when(active, |b| {
+                                        b.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(DIM))
+                                                .child("当前"),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        if !active {
+                                            s.set_workspace(&path, w, cx);
+                                        } else {
+                                            if s.workspace_panel
+                                                || s.agents.panel.is_some()
+                                                || s.changes.is_some()
+                                            {
+                                                s.select(s.selected.clone(), w, cx);
+                                                s.history.collapsed = false;
+                                            } else {
+                                                s.history.collapsed = !s.history.collapsed;
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new(("session-plus", i))
+                                    .ghost()
+                                    .small()
+                                    .icon(I::Plus)
+                                    .tooltip(format!("在 {title} 新建会话"))
+                                    .disabled(locked)
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.new_session(target.clone(), None, false, w, cx)
+                                    })),
+                            );
+                        v_flex()
+                            .w_full()
+                            .flex_shrink_0()
+                            .child(row)
+                            .when(expanded, |col| {
+                                col.child(self.workspace_sessions(locked, cx))
+                            })
+                    })),
+            )
+            .child(
+                h_flex()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .px_3()
+                    .py_2()
+                    .child(
+                        Button::new("preferences")
+                            .ghost()
+                            .small()
+                            .label("工作区偏好")
+                            .disabled(locked)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.agents.panel = None;
+                                s.close_review(cx);
+                                s.workspace_panel = true;
+                                cx.notify()
+                            })),
+                    )
+                    .child(
+                        Button::new("manage-agents")
+                            .ghost()
+                            .small()
+                            .label("智能体管理")
+                            .disabled(locked)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.workspace_panel = false;
+                                s.close_review(cx);
+                                s.agents.panel = Some(Panel::Agents);
+                                cx.notify()
+                            })),
+                    ),
+            )
+    }
+
+    fn workspace_sessions(&self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.as_ref();
         let query = self.session_filter.read(cx).value().trim().to_lowercase();
         let mut rows = ws
@@ -40,6 +272,33 @@ impl Desk {
                 });
             }
         }
+        // Merge explicit creations with drafts and durable turns by topic.
+        // The launcher can also send its first message without opening the dialog.
+        let mut known: std::collections::HashSet<_> = rows.iter().map(|r| r.id).collect();
+        if self.job.is_some() && known.insert(&self.selected) {
+            rows.push(drafts::Row {
+                id: &self.selected,
+                title: "新会话",
+                draft: false,
+            });
+        }
+        if let Some(labels) = labels {
+            for (id, note) in labels {
+                if note.created && known.insert(id) {
+                    rows.push(drafts::Row {
+                        id,
+                        title: "新会话",
+                        draft: false,
+                    });
+                }
+            }
+        }
+        if self.job.is_some()
+            && self.data.turns.is_empty()
+            && let Some(row) = rows.iter_mut().find(|r| r.id == self.selected)
+        {
+            row.title = self.question.trim().lines().next().unwrap_or("新会话");
+        }
         let pinned = |id: &str| labels.and_then(|m| m.get(id)).is_some_and(|n| n.pinned);
         for row in &mut rows {
             if let Some(label) = labels.and_then(|m| m.get(row.id))
@@ -48,7 +307,12 @@ impl Desk {
                 row.title = &label.title;
             }
         }
-        rows.sort_by_key(|row| !pinned(row.id));
+        rows.sort_by_key(|row| {
+            (
+                !pinned(row.id),
+                !self.data.turns.is_empty() || row.id != self.selected,
+            )
+        });
         let archived = |id: &str| labels.and_then(|m| m.get(id)).is_some_and(|l| l.archived);
         let count = rows.iter().filter(|r| archived(r.id)).count();
         rows.retain(|r| archived(r.id) == self.history.archived);
@@ -63,92 +327,23 @@ impl Desk {
                         .is_some_and(|p| p.label.to_lowercase().contains(&query))
             });
         }
-        let path = ws
-            .map(|s| s.scope.clone())
-            .unwrap_or_else(|| "选择本地项目".into());
-        let program = self.profile().is_some_and(|p| p.program.is_some());
         v_flex()
-            .w(px(242.))
-            .flex_shrink_0()
-            .h_full()
-            .bg(rgb(SIDE))
-            .border_r_1()
+            .ml_4()
+            .pl_1()
+            .border_l_1()
             .border_color(rgb(LINE))
-            .child(
-                h_flex().h(px(68.)).pl_5().gap_3().child(logo()).child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(18.))
-                        .child("ForgeDesk"),
-                ),
-            )
-            .child(
-                v_flex()
-                    .px_3()
-                    .gap_2()
-                    .child(
-                        Button::new("workspace")
-                            .outline()
-                            .w_full()
-                            .h(px(38.))
-                            .disabled(locked)
-                            .icon(I::FolderOpen)
-                            .tooltip(format!("工作区与偏好 · {path}"))
-                            .child(
-                                div().flex_1().min_w_0().truncate().child(
-                                    ws.map(Workspace::name)
-                                        .unwrap_or_else(|| "工作区与偏好".into()),
-                                ),
-                            )
-                            .child(icon(I::ChevronDown, DIM, 14.))
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.changes = None;
-                                s.catalog = None;
-                                s.agents.panel = None;
-                                s.workspace_panel = !s.workspace_panel;
-                                cx.notify();
-                            })),
-                    )
-                    .child(self.agent_button(locked, cx))
-                    .child(
-                        Button::new("new")
-                            .ghost()
-                            .w_full()
-                            .h(px(36.))
-                            .disabled(locked || ws.is_none())
-                            .icon(icon(I::Plus, PEACH, 17.))
-                            .child(div().flex_1().child("新建对话"))
-                            .on_click(cx.listener(|s, _, w, cx| s.select(s.next_topic(), w, cx))),
-                    ),
-            )
-            .child(self.parallel(cx))
-            .child(
-                div().px_3().child(
-                    Button::new("terminal")
-                        .ghost()
-                        .w_full()
-                        .disabled(ws.is_none())
-                        .icon(icon(I::SquareTerminal, PEACH, 16.))
-                        .child(div().flex_1().child("本机终端"))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if let Some(ws) = &s.workspace {
-                                terminal::Terminal::open(ws.root.clone(), cx)
-                            }
-                        })),
-                ),
-            )
+            .py_1()
             .child(
                 h_flex()
-                    .px_5()
-                    .mt_3()
-                    .mb_2()
+                    .pl_2()
+                    .mb_1()
                     .justify_between()
                     .text_size(px(12.))
                     .text_color(rgb(DIM))
                     .child(if self.history.archived {
                         "已归档"
                     } else {
-                        "会话记录"
+                        "会话"
                     })
                     .child(if query.is_empty() {
                         total.to_string()
@@ -185,9 +380,9 @@ impl Desk {
                         )
                     }),
             )
-            .when(ws.is_some(), |el| {
+            .when(self.history.searching, |el| {
                 el.child(
-                    div().px_3().pb_2().child(
+                    div().pb_1().child(
                         Input::new(&self.session_filter)
                             .small()
                             .cleanable(true)
@@ -202,10 +397,7 @@ impl Desk {
             .child(
                 v_flex()
                     .id("sessions")
-                    .overflow_y_scroll()
-                    .flex_1()
-                    .min_h_0()
-                    .px_3()
+                    .flex_shrink_0()
                     .gap_1()
                     .when(rows.is_empty(), |el| {
                         el.child(div().p_2().text_color(rgb(DIM)).text_size(px(13.)).child(
@@ -227,21 +419,20 @@ impl Desk {
                         let title = row.title.chars().take(45).collect::<String>();
                         let key = id.to_owned();
                         let active = ws.and_then(|ws| cx.global::<Tasks>().active(&ws.root, id));
-                        let title = match crate::profiles::Profile::for_topic(&self.agents.all, id)
-                        {
-                            Some(p) if p.native() => title.clone(),
-                            Some(p) => format!("{} · {title}", p.label),
-                            None => format!("不可用 · {title}"),
-                        };
-                        let title = match active {
+                        let agent = crate::profiles::Profile::for_topic(&self.agents.all, id)
+                            .map_or("不可用", |p| p.label.as_str());
+                        let detail = match active {
                             Some((window, phase)) if window != self.window => {
                                 format!("{phase} · 打开任务窗口")
                             }
                             Some((_, phase)) => format!("{phase} · 当前任务"),
-                            None => title,
+                            None => agent.to_owned(),
                         };
                         let excerpt = self.history.hits.get(id);
                         Button::new(("session", ix))
+                            .small()
+                            .h(px(32.))
+                            .tooltip(format!("{title} · {detail}"))
                             .when(excerpt.is_some(), |b| b.h(px(54.)))
                             .ghost()
                             .disabled(locked)
@@ -279,6 +470,14 @@ impl Desk {
                                         )
                                     }),
                             )
+                            .child(
+                                div()
+                                    .max_w(px(68.))
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(if active.is_some() { GREEN } else { DIM }))
+                                    .child(detail),
+                            )
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 if let Some((window, _)) = active {
                                     Tasks::activate(window, w, cx);
@@ -295,34 +494,6 @@ impl Desk {
                                 }
                             }))
                     })),
-            )
-            .child(
-                v_flex()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .p_5()
-                    .gap_2()
-                    .text_size(px(12.))
-                    .text_color(rgb(DIM))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().size(px(7.)).rounded_full().bg(rgb(if program {
-                                GREEN
-                            } else {
-                                PEACH
-                            })))
-                            .child(div().truncate().child(format!(
-                                "{} {}",
-                                if program {
-                                    "已检测到"
-                                } else {
-                                    "未检测到"
-                                },
-                                self.agent_name()
-                            ))),
-                    )
-                    .child("TurnForge  ·  本地会话存储"),
             )
     }
 
@@ -358,13 +529,13 @@ impl Desk {
                     .text_size(px(28.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(if has_ws {
-                        "今天想构建什么？"
+                        "开始新的对话"
                     } else {
                         "从一个项目开始"
                     }),
             )
             .child(div().text_color(rgb(DIM)).child(if has_ws {
-                "选择一个起点，或直接在下方描述任务"
+                "输入任务，或从以下操作开始"
             } else {
                 "选择受信任的本地目录，开始与智能体协作"
             }))

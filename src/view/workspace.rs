@@ -82,13 +82,14 @@ impl Desk {
                 + usize::from(current && !self.input.read(cx).value().is_empty());
             let path = root.clone();
             let other = path.clone();
+            let target = path.clone();
             let remove = path.clone();
             let label = path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let full = path.display().to_string();
+            let full = dunce::simplified(&path).display().to_string();
             list = list.child(
                 h_flex()
                     .flex_shrink_0()
@@ -124,6 +125,17 @@ impl Desk {
                         )
                     })
                     .child(
+                        Button::new(("create-in", i))
+                            .small()
+                            .ghost()
+                            .icon(I::Plus)
+                            .tooltip("在此工作区新建会话")
+                            .disabled(self.picking || self.loading)
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.new_session(target.clone(), None, false, w, cx)
+                            })),
+                    )
+                    .child(
                         Button::new(("switch", i))
                             .small()
                             .outline()
@@ -140,8 +152,8 @@ impl Desk {
                             .ghost()
                             .icon(I::WindowMaximize)
                             .tooltip(format!("新窗口打开 {full}"))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                open_desk(s.db.clone(), Some(other.clone()), cx)
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.new_session(other.clone(), None, true, w, cx)
                             })),
                     )
                     .child(

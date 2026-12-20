@@ -96,16 +96,16 @@ impl Desk {
         // after layout has had a chance to re-engage tail following.
         let refresh = desk.update(cx, |s, _| {
             s.reading.navigation.returning = None;
-            s.job.is_some() && !s.reading.navigation.new_content
+            s.job.is_some()
         });
         if !matches!(refresh, Ok(true)) {
             return;
         }
         let desk = desk.clone();
         window.on_next_frame(move |_, cx| {
-            if let Some(desk) = desk.upgrade()
-                && desk.read(cx).transcript_list.is_following_tail()
-            {
+            // The progress controls move between the footer and the pinned
+            // bar in both directions, including when no more deltas arrive.
+            if let Some(desk) = desk.upgrade() {
                 cx.notify(desk.entity_id());
             }
         });
