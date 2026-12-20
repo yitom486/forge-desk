@@ -8,7 +8,7 @@ impl Desk {
             return;
         }
         let Some(ws) = &self.workspace else { return };
-        let Some(program) = self.program.clone() else {
+        let Some(program) = self.profile().and_then(|a| a.program.clone()) else {
             self.notice = Some("未找到 Codex CLI，请检查 PATH。".into());
             cx.notify();
             return;

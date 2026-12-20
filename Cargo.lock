@@ -165,10 +165,12 @@ dependencies = [
 [[package]]
 name = "acp-client"
 version = "0.1.0"
-source = "git+https://github.com/yitom486/acp-client-rs?rev=29ad5a2b6eb1dfac901339d4d907d4cbbe86e2e4#29ad5a2b6eb1dfac901339d4d907d4cbbe86e2e4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc8c11ac8603b1ddf09d8a84548acf5811f088f0b1fe57b546f3469ecdd0cbac"
 dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
+ "chrono",
  "futures-util",
  "http",
  "mime",
@@ -180,6 +182,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "uuid",
  "which",
 ]
 
@@ -219,13 +222,18 @@ dependencies = [
  "agent-client-protocol-derive",
  "agent-client-protocol-schema",
  "anyhow",
+ "async-io",
+ "async-process",
  "futures",
  "futures-concurrency",
  "rustc-hash 2.1.5",
+ "rustix",
  "serde",
  "serde_json",
+ "shell-words",
  "tracing",
  "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1946,21 +1954,28 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "forge-desk"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
- "acp-client",
  "anyhow",
  "directories",
  "dunce",
  "gpui-kit",
  "ignore",
+ "infer",
+ "markdown",
  "portable-pty",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "syntect",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "turnforge",
+ "two-face",
  "uuid",
  "vt100",
+ "which",
 ]
 
 [[package]]
@@ -2284,6 +2299,7 @@ dependencies = [
  "gpui_shared_string",
  "gpui_sum_tree",
  "gpui_util",
+ "hdrhistogram",
  "heapless",
  "icu_segmenter",
  "image",
@@ -2453,6 +2469,7 @@ dependencies = [
  "gpui_shared_string",
  "gpui_sum_tree",
  "gpui_util",
+ "hdrhistogram",
  "heapless",
  "icu_properties",
  "icu_segmenter",
@@ -2801,6 +2818,7 @@ dependencies = [
  "gpui",
  "gpui-base",
  "gpui-component",
+ "gpui-fast",
  "gpui-fast-platform",
  "gpui-fast-web",
  "gpui-kit-assets",
@@ -3326,6 +3344,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
 dependencies = [
  "hashbrown 0.17.2",
+]
+
+[[package]]
+name = "hdrhistogram"
+version = "7.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f49d1053f4708f0af3cf9fc5bffc7e68a914a3c45becb231c80068c9c3f78bea"
+dependencies = [
+ "byteorder",
+ "num-traits",
 ]
 
 [[package]]
@@ -7522,10 +7550,14 @@ dependencies = [
 
 [[package]]
 name = "turnforge"
-version = "0.1.4"
-source = "git+https://github.com/yitom486/turnforge?tag=v0.1.4#1051d50739dd64da98fafbf01bf3dd0d14cb775d"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48dd57a6b47099181964e92230f906fab1fdbf8491201a619c400e5d26fe9958"
 dependencies = [
+ "acp-client",
+ "agent-client-protocol",
  "agentpools",
+ "base64 0.23.1",
  "infer",
  "petgraph",
  "rusqlite",
@@ -7533,6 +7565,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 

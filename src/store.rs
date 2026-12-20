@@ -86,15 +86,45 @@ impl Workspace {
         }
         Ok(Snapshot {
             sessions,
-            turns,
-            pending: pending.iter().any(|p| p.name == selected),
+            turns: std::sync::Arc::new(turns),
+            pending: pending
+                .iter()
+                .any(|p| p.name == selected && !matches!(p.state, turnforge::State::Queued)),
+            queued: pending
+                .into_iter()
+                .filter(|p| p.name == selected && matches!(p.state, turnforge::State::Queued))
+                .map(|p| p.request)
+                .collect(),
         })
     }
 }
 
 #[derive(Default)]
 pub struct Snapshot {
+    pub queued: Vec<String>,
     pub sessions: Vec<(String, String)>,
-    pub turns: Vec<Turn>,
+    pub turns: std::sync::Arc<Vec<Turn>>,
     pub pending: bool,
+}
+
+// Inspect one existing receipt without exposing its output to observer windows.
+// The stored canonical scope is still usable if the directory was later moved.
+pub(crate) fn receipt(db: &Path, root: &Path, topic: &str, request: &str) -> Result<&'static str> {
+    use turnforge::State;
+    ensure!(db.is_file(), "本地数据库不存在");
+    let key = Key::new(
+        root.to_str().context("路径不可用")?,
+        "local",
+        Channel::Topic,
+        topic,
+    );
+    Ok(match Harness::open(db)?.status(&key, request)? {
+        Some(State::Done { .. }) => "已保存执行结果，可在对应会话查看。",
+        Some(State::Cancelled) => "已确认取消。请检查已产生的文件变更。",
+        Some(State::Queued) => "仍在持久队列，尚未执行。",
+        Some(State::Opening) => "正在建立会话或建立过程被中断，尚无最终结果。",
+        Some(State::Sent) => "已允许投递，智能体是否接收或完成仍需核对。请勿直接重发。",
+        Some(State::Abandoned) => "此请求已放弃，无法据此确认执行结果。",
+        None => "未找到该请求的回执。请先检查原会话和工作区。",
+    })
 }

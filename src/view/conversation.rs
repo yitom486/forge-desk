@@ -1,18 +1,738 @@
-use super::*;
+mod parts;
+mod scroll;
+use super::{tasks::PhaseDisplay, *};
+use gpui_kit::component::{
+    bubble::{Bubble, BubbleContent, BubbleVariant},
+    clipboard::Clipboard,
+    input::{Input, InputEvent, InputState},
+    message::{Message, MessageAlignment, MessageContent, MessageFooter, MessageHeader},
+    shimmer::ShimmerText,
+    text::{TextViewMotion, TextViewStyle},
+};
+use gpui_kit::{base::ScrollBounce, component::scroll::ScrollableElement as _};
+pub(crate) use parts::AnswerParts;
+
+use std::collections::HashSet;
+
+const REPLY_FADE: Duration = Duration::from_millis(150);
+const REPLY_STAGGER: Duration = Duration::from_millis(4);
+
+#[derive(Default)]
+pub(crate) struct Reading {
+    pub(super) navigation: scroll::Navigation,
+    pub(crate) rows: parts::Transcript,
+    pub(crate) load_token: std::sync::Arc<()>,
+    pub(crate) references: Vec<Vec<Reference>>,
+    // Reuse one parsed reply across the stream-to-history handoff.
+    streamed: Option<(String, Entity<TextViewState>)>,
+    full_questions: HashSet<String>,
+    raw_answers: HashSet<String>,
+    folded: HashSet<String>,
+    requested: Option<(usize, String)>,
+    located: Option<(usize, String)>,
+}
+
+impl Reading {
+    pub(crate) fn finish_stream(
+        &mut self,
+        turns: &[turnforge::Turn],
+        request: &str,
+        partial: &str,
+        reply: &Entity<TextViewState>,
+    ) {
+        self.streamed =
+            matching_reply(turns, request, partial).then(|| (request.to_owned(), reply.clone()));
+    }
+}
+
+// Replay can be silent and finalization can replace or extend a partial reply.
+fn matching_reply(turns: &[turnforge::Turn], request: &str, partial: &str) -> bool {
+    !partial.is_empty()
+        && turns
+            .last()
+            .is_some_and(|t| t.request == request && t.output == partial)
+}
+
+fn task_index(turns: &[turnforge::Turn], unsaved: Option<&str>, request: &str) -> Option<usize> {
+    turns
+        .iter()
+        .position(|t| t.request == request)
+        .or_else(|| (unsaved == Some(request)).then_some(turns.len()))
+}
+
+pub(super) fn long_answer(answer: &str) -> bool {
+    answer.chars().nth(1200).is_some() || answer.lines().nth(16).is_some()
+}
+
+fn question_preview(text: &str) -> Option<&str> {
+    let mut lines = 1;
+    for (count, (offset, ch)) in text.char_indices().enumerate() {
+        if count == 480 || lines > 8 {
+            return Some(text[..offset].trim_end());
+        }
+        if ch == '\n' {
+            lines += 1;
+        }
+    }
+    None
+}
+
+pub(crate) struct Find {
+    input: Entity<InputState>,
+    matches: Vec<Hit>,
+    truncated: bool,
+    cursor: usize,
+    // Whether to move to the result when this search completes.
+    pending: Option<std::sync::Arc<bool>>,
+}
+
+const MAX_HITS: usize = 10_000;
+pub(super) const MAX_QUERY_BYTES: usize = 512;
+
+struct Hit {
+    turn: usize,
+    answer: bool,
+    range: std::ops::Range<usize>,
+}
+
+fn page_highlight(
+    hit: &std::ops::Range<usize>,
+    start: usize,
+    len: usize,
+) -> Option<std::ops::Range<usize>> {
+    let from = hit.start.max(start);
+    let to = hit.end.min(start + len);
+    (from < to).then(|| from - start..to - start)
+}
+
+impl Hit {
+    fn excerpt(&self, turn: &turnforge::Turn) -> (String, std::ops::Range<usize>) {
+        let text = if self.answer {
+            &turn.output
+        } else {
+            &turn.input
+        };
+        let start = text.ceil_char_boundary(self.range.start.saturating_sub(40));
+        let end = text.floor_char_boundary((self.range.end + 100).min(text.len()));
+        let prefix = if start > 0 { "…" } else { "" };
+        let suffix = if end < text.len() { "…" } else { "" };
+        let excerpt = text[start..end].replace(['\n', '\r', '\t'], " ");
+        let pos = prefix.len() + self.range.start - start;
+        (
+            format!("{prefix}{excerpt}{suffix}"),
+            pos..pos + self.range.len(),
+        )
+    }
+}
+
+pub(super) fn pattern(query: &str) -> Result<regex::Regex, regex::Error> {
+    regex::RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(true)
+        .build()
+}
+
+fn matches(turns: &[turnforge::Turn], query: &str) -> Vec<Hit> {
+    let query = query.trim();
+    if query.is_empty() || query.len() > MAX_QUERY_BYTES {
+        return vec![];
+    }
+    let Ok(pattern) = pattern(query) else {
+        return vec![];
+    };
+    let mut hits = Vec::new();
+    for (i, turn) in turns.iter().enumerate() {
+        for (answer, text) in [(false, &turn.input), (true, &turn.output)] {
+            for m in pattern.find_iter(text) {
+                hits.push(Hit {
+                    turn: i,
+                    answer,
+                    range: m.range(),
+                });
+                if hits.len() > MAX_HITS {
+                    return hits;
+                }
+            }
+        }
+    }
+    hits
+}
+
+impl Find {
+    pub(super) fn focused(&self, w: &Window, cx: &App) -> bool {
+        self.input.read(cx).focus_handle(cx).is_focused(w)
+    }
+    fn current(&self) -> Option<usize> {
+        self.matches.get(self.cursor).map(|hit| hit.turn)
+    }
+}
+
 impl Desk {
-    pub(super) fn transcript(&self, cx: &Context<Self>) -> impl IntoElement {
-        let desk = cx.entity();
-        list(self.transcript_list.clone(), move |ix, _, cx| {
-            desk.read(cx).turn_row(ix, desk.clone()).into_any_element()
-        })
-        .w_full()
-        .min_h_0()
-        .flex_1()
+    pub(super) fn locate_task(&mut self, number: usize, request: String, cx: &mut Context<Self>) {
+        self.reading.requested = Some((number, request));
+        if !self.loading {
+            self.reveal_task(cx);
+        }
+    }
+    pub(crate) fn reveal_task(&mut self, cx: &mut Context<Self>) {
+        let Some((number, request)) = self.reading.requested.take() else {
+            return;
+        };
+        // A cancelled or interrupted task may still have a row in its original window.
+        let unsaved = (!self.question.is_empty()).then_some(self.report_id.as_str());
+        if let Some((_, old)) = self.reading.located.take()
+            && let Some(ix) = task_index(&self.data.turns, unsaved, &old)
+        {
+            self.remeasure_header(ix);
+        }
+        let target = task_index(&self.data.turns, unsaved, &request);
+        if let Some(ix) = target {
+            self.reading.located = Some((number, request));
+            self.remeasure_header(ix);
+            self.show_row(self.reading.rows.first(ix));
+        } else if self.notice.is_none() {
+            self.notice = Some(format!(
+                "任务 #{number} 没有已保存的对话轮次，可在任务中心查看回执。"
+            ));
+        }
+        cx.notify();
     }
 
-    fn turn_row(&self, ix: usize, desk: Entity<Self>) -> impl IntoElement {
+    pub(super) fn can_find(&self) -> bool {
+        !self.data.turns.is_empty() && self.transcript_visible()
+    }
+
+    pub(super) fn transcript_visible(&self) -> bool {
+        !self.workspace_panel
+            && self.form.is_none()
+            && self.changes.is_none()
+            && self.catalog.is_none()
+            && self.agents.panel.is_none()
+    }
+
+    pub(crate) fn refresh_find(&mut self, jump: bool, cx: &mut Context<Self>) {
+        let Some(find) = &mut self.find else { return };
+        let query = find.input.read(cx).value().trim().to_owned();
+        let jump = jump || find.pending.as_deref() == Some(&true);
+        find.pending = None;
+        find.matches.clear();
+        find.truncated = false;
+        if jump {
+            find.cursor = 0;
+        }
+        cx.notify();
+        if query.is_empty() || query.len() > MAX_QUERY_BYTES || self.data.turns.is_empty() {
+            return;
+        }
+        // A new search, closing Find or changing session drops the token.
+        // Never paint stale offsets against another snapshot.
+        let token = std::sync::Arc::downgrade(find.pending.insert(std::sync::Arc::new(jump)));
+        let turns = self.data.turns.clone();
+        let delay = cx.background_executor().timer(Duration::from_millis(65));
+        let search = cx.background_spawn(async move {
+            delay.await;
+            if token.strong_count() == 0 {
+                return None;
+            }
+            let hits = matches(&turns, &query);
+            Some((token, hits))
+        });
+        cx.spawn(async move |this, cx| {
+            let Some((token, hits)) = search.await else {
+                return;
+            };
+            let _ = this.update(cx, |s, cx| {
+                let Some(find) = &mut s.find else { return };
+                if token.strong_count() == 0 {
+                    return;
+                }
+                find.pending = None;
+                find.matches = hits;
+                find.truncated = find.matches.len() > MAX_HITS;
+                find.matches.truncate(MAX_HITS);
+                find.cursor = find.cursor.min(find.matches.len().saturating_sub(1));
+                if jump {
+                    s.jump_to_match(0, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.find.is_none() {
+            let input = cx.new(|cx| InputState::new(w, cx).placeholder("查找已完成的提问和回复"));
+            cx.subscribe(&input, |s, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => s.refresh_find(true, cx),
+                InputEvent::PressEnter { shift, .. } => {
+                    s.jump_to_match(if *shift { -1 } else { 1 }, cx)
+                }
+                _ => {}
+            })
+            .detach();
+            self.find = Some(Find {
+                input,
+                matches: vec![],
+                truncated: false,
+                cursor: 0,
+                pending: None,
+            });
+        }
+        if let Some(find) = &self.find {
+            find.input.update(cx, |input, cx| {
+                input.focus(w, cx);
+                input.select_all(w, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        self.input.update(cx, |i, cx| i.focus(w, cx));
+        cx.notify();
+    }
+
+    pub(super) fn locate_history(&mut self, query: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(w, cx);
+        if let Some(find) = &mut self.find {
+            find.input.update(cx, |i, cx| i.set_value(query, w, cx));
+        }
+        self.history.locate = self.loading;
+        if !self.loading {
+            self.refresh_find(true, cx);
+        }
+    }
+
+    pub(crate) fn jump_to_match(&mut self, step: isize, cx: &mut Context<Self>) {
+        if let Some(find) = &mut self.find
+            && !find.matches.is_empty()
+        {
+            find.cursor =
+                (find.cursor as isize + step).rem_euclid(find.matches.len() as isize) as usize;
+            let hit = &find.matches[find.cursor];
+            let ix = hit.turn;
+            let turn = &self.data.turns[ix];
+            let offset = hit.answer.then_some(hit.range.start);
+            let changed = if hit.answer {
+                self.reading.folded.remove(&turn.request)
+            } else {
+                question_preview(&turn.input).is_some_and(|short| hit.range.end > short.len())
+                    && self.reading.full_questions.insert(turn.request.clone())
+            };
+            if changed {
+                self.resize_answer(ix);
+            }
+            self.show_row(self.reading.rows.answer_row(ix, offset.unwrap_or(0)));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn find_bar(&self, find: &Find, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = match find.current() {
+            Some(ix) => format!(
+                "{} / {}{}  ·  第 {} 轮",
+                find.cursor + 1,
+                find.matches.len(),
+                if find.truncated { "+" } else { "" },
+                ix + 1
+            ),
+            None if find.pending.is_some() => "查找中…".into(),
+            None if find.input.read(cx).value().trim().is_empty() => {
+                format!("共 {} 轮", self.data.turns.len())
+            }
+            None if find.input.read(cx).value().trim().len() > MAX_QUERY_BYTES => {
+                "查找内容过长".into()
+            }
+            None => "没有找到匹配内容".into(),
+        };
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .child(
+                h_flex()
+                    .w_full()
+                    .py_2()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&find.input)
+                                .cleanable(true)
+                                .aria_label("查找对话"),
+                        ),
+                    )
+                    .child(div().text_size(px(12.)).text_color(rgb(DIM)).child(label))
+                    .children([(-1, "上一处"), (1, "下一处")].map(|(delta, label)| {
+                        Button::new(label)
+                            .small()
+                            .ghost()
+                            .label(label)
+                            .disabled(find.matches.len() < 2)
+                            .on_click(cx.listener(move |s, _, _, cx| s.jump_to_match(delta, cx)))
+                    }))
+                    .child(
+                        Button::new("close-find")
+                            .small()
+                            .ghost()
+                            .icon(I::Close)
+                            .tooltip("关闭查找 (Esc)")
+                            .on_click(cx.listener(|s, _, w, cx| s.close_find(w, cx))),
+                    ),
+            )
+            .when_some(find.matches.get(find.cursor), |el, hit| {
+                let (excerpt, range) = hit.excerpt(&self.data.turns[hit.turn]);
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(SIDE))
+                        .text_size(px(13.))
+                        .child(div().text_color(rgb(DIM)).child(if hit.answer {
+                            "回复"
+                        } else {
+                            "提问"
+                        }))
+                        .child(div().flex_1().min_w_0().truncate().child(
+                            StyledText::new(excerpt).with_highlights([(
+                                range,
+                                HighlightStyle {
+                                    color: Some(rgb(PEACH).into()),
+                                    background_color: Some(rgb(LINE).into()),
+                                    ..Default::default()
+                                },
+                            )]),
+                        )),
+                )
+            })
+    }
+
+    pub(super) fn transcript(&self, cx: &Context<Self>) -> impl IntoElement {
+        let desk = cx.entity();
+        let following = self.transcript_list.is_following_tail();
+        let rows = list(self.transcript_list.clone(), move |row, window, cx| {
+            let state = desk.read(cx);
+            let (ix, start, end) = state.reading.rows.locate(row);
+            // TextView samples its fade at paint time. Only request extra samples
+            // for the visible tail. Word staggering spans at most one more fade.
+            if ix == state.data.turns.len()
+                && end.is_none()
+                && following
+                && state.job.is_some()
+                && !state.cancelling
+                && !cx.reduce_motion()
+                && window.is_visible()
+                && window.is_window_active()
+                && state
+                    .turn_bar
+                    .last_delta
+                    .is_some_and(|t| t.elapsed() < REPLY_FADE * 2)
+            {
+                let reply = state.reply.entity_id();
+                window.on_next_frame(move |_, cx| cx.notify(reply));
+            }
+            if start == 0 {
+                return state.turn_row(ix, end, desk.clone(), cx).into_any_element();
+            }
+            if let Some(turn) = state.data.turns.get(ix)
+                && state.reading.raw_answers.contains(&turn.request)
+            {
+                return div()
+                    .w_full()
+                    .min_w_0()
+                    .px_2()
+                    .when(end.is_none(), |el| el.pb_3())
+                    .child(state.source_page(ix, start, end, cx))
+                    .into_any_element();
+            }
+            div()
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .when(
+                    !state.reading.rows.parts(ix).code_page(start, end).1,
+                    |el| el.pb_3(),
+                )
+                .child(state.answer_bubble(ix, start, end, &desk))
+                .into_any_element()
+        })
+        .size_full()
+        .min_h_0();
+        let target = cx.weak_entity();
+        let viewport = div()
+            .id("transcript-viewport")
+            .role(Role::Log)
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .child(
+                ScrollBounce::new("transcript-bounce", &self.transcript_list, rows)
+                    .enabled(ScrollBounce::enabled_by_default() && !cx.reduce_motion())
+                    .on_scroll(move |w, cx| Self::manual_scroll(&target, w, cx)),
+            )
+            .vertical_scrollbar(&self.transcript_list);
+        div()
+            .w_full()
+            .min_h_0()
+            .flex_1()
+            .relative()
+            .overflow_hidden()
+            .child(viewport)
+    }
+
+    fn question_message(
+        &self,
+        ix: usize,
+        request: &str,
+        question: &str,
+        desk: Entity<Self>,
+    ) -> Message {
+        let preview = question_preview(question);
+        let expanded = self.reading.full_questions.contains(request);
+        let shown = match preview {
+            Some(short) if !expanded => format!("{short}…"),
+            _ => question.to_owned(),
+        };
+        let source = desk.clone();
+        Message::new()
+            .id(SharedString::from(format!("question-{request}")))
+            .role(Role::ListItem)
+            .alignment(MessageAlignment::End)
+            .gap_1()
+            .content(
+                MessageContent::new().bubble(
+                    Bubble::new()
+                        .with_variant(BubbleVariant::Secondary)
+                        .alignment(MessageAlignment::End)
+                        .content(
+                            BubbleContent::new()
+                                .bg(rgb(CARD))
+                                .text_color(rgb(FG))
+                                .px_4()
+                                .py_3()
+                                .text_size(px(14.))
+                                .rounded_xl()
+                                .rounded_tr_sm()
+                                .when(
+                                    self.find.as_ref().and_then(Find::current) == Some(ix),
+                                    |el| el.border_color(rgb(PEACH)),
+                                )
+                                .when_some(
+                                    self.reading
+                                        .located
+                                        .as_ref()
+                                        .filter(|(_, id)| id == request),
+                                    |el, (number, _)| {
+                                        el.child(
+                                            div().text_color(rgb(PEACH)).text_size(px(12.)).child(
+                                                format!("任务 #{number} · 第 {} 轮", ix + 1),
+                                            ),
+                                        )
+                                    },
+                                )
+                                .child(shown),
+                        ),
+                ),
+            )
+            .footer(
+                MessageFooter::new()
+                    .content_inset(false)
+                    .when(preview.is_some(), |bar| {
+                        let handle = desk.clone();
+                        let id = request.to_owned();
+                        bar.child(
+                            Button::new(("expand-question", ix))
+                                .small()
+                                .ghost()
+                                .icon(if expanded {
+                                    I::ChevronDown
+                                } else {
+                                    I::ChevronRight
+                                })
+                                .label(if expanded {
+                                    "收起提问"
+                                } else {
+                                    "展开提问"
+                                })
+                                .on_click(move |_, _, cx| {
+                                    handle.update(cx, |s, cx| {
+                                        if !s.reading.full_questions.remove(&id) {
+                                            s.reading.full_questions.insert(id.clone());
+                                        }
+                                        s.remeasure_header(ix);
+                                        s.show_row(s.reading.rows.first(ix));
+                                        cx.notify();
+                                    })
+                                }),
+                        )
+                    })
+                    .child(
+                        Clipboard::new(("copy-task", ix))
+                            .tooltip("复制完整提问")
+                            .accessibility_label("复制提问")
+                            .value_fn(move |_, cx| {
+                                let source = source.read(cx);
+                                source
+                                    .data
+                                    .turns
+                                    .get(ix)
+                                    .map(|t| &t.input)
+                                    .unwrap_or(&source.question)
+                                    .clone()
+                                    .into()
+                            }),
+                    ),
+            )
+    }
+
+    fn reply_status(&self) -> (&'static str, bool) {
+        if self.cancelling {
+            ("正在停止…", false)
+        } else if self.job.is_none() {
+            (
+                self.turn_bar.phase.map_or("未完成", PhaseDisplay::label),
+                false,
+            )
+        } else if self.agents.approval.is_some() {
+            ("等待审批", false)
+        } else if self.form.is_some() {
+            ("等待回答", false)
+        } else if self.report.running_tools().is_some() {
+            ("正在调用工具", false)
+        } else if self.partial.is_empty() {
+            ("等待回复…", true)
+        } else {
+            ("正在回复", false)
+        }
+    }
+
+    fn answer_bubble(
+        &self,
+        ix: usize,
+        start: usize,
+        end: Option<usize>,
+        desk: &Entity<Self>,
+    ) -> Bubble {
+        let saved = self.data.turns.get(ix);
+        let answer = saved.map_or(self.partial.as_str(), |t| t.output.as_str());
+        let parts = self.reading.rows.parts(ix);
+        let (continuation, more) = parts.code_page(start, end);
+        let tail = end.is_none();
+        let state = if tail {
+            match saved {
+                None => Some(&self.reply),
+                Some(turn) => self
+                    .reading
+                    .streamed
+                    .as_ref()
+                    .filter(|(id, _)| id == &turn.request)
+                    .map(|(_, view)| view),
+            }
+        } else {
+            None
+        };
+        let text = match state {
+            Some(view) => TextView::new(view),
+            None => TextView::markdown(
+                SharedString::from(format!("answer-{ix}-{start}")),
+                parts.display(answer, start, end).into_owned(),
+            ),
+        };
+        let live = saved.is_none() && self.job.is_some();
+        let code = || CodeCopy {
+            desk: desk.downgrade(),
+            turn: ix,
+            start,
+            request: saved.map_or(&self.report_id, |t| &t.request).clone(),
+        };
+        Bubble::new().with_variant(BubbleVariant::Ghost).content(
+            BubbleContent::new()
+                .w_full()
+                .text_color(rgb(FG))
+                .text_size(px(14.))
+                .child(reply_markdown(
+                    text,
+                    live && tail,
+                    continuation,
+                    more,
+                    (more && !continuation).then(code),
+                ))
+                .when(continuation && !more && (!tail || !live), |content| {
+                    let source = code();
+                    content.child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap_2()
+                            .child(source.jump_button(false))
+                            .child(
+                                Clipboard::new(("copy-code-end", start))
+                                    .accessibility_label("复制整个代码块")
+                                    .tooltip("复制整个代码块")
+                                    .value_fn(move |_, cx| source.read(cx)),
+                            ),
+                    )
+                }),
+        )
+    }
+
+    fn source_page(&self, ix: usize, start: usize, end: Option<usize>, cx: &App) -> Div {
+        let text = &self.data.turns[ix].output;
+        let stop = end.unwrap_or(text.len());
+        let slice = &text[start..stop];
+        // Consecutive rows supply the line break between pages.
+        let visible = if end.is_some() {
+            slice
+                .strip_suffix("\r\n")
+                .or_else(|| slice.strip_suffix('\n'))
+                .unwrap_or(slice)
+        } else {
+            slice
+        };
+        let selected = self
+            .find
+            .as_ref()
+            .and_then(|find| find.matches.get(find.cursor))
+            .filter(|hit| hit.turn == ix && hit.answer)
+            .and_then(|hit| page_highlight(&hit.range, start, visible.len()));
+        let styled = StyledText::new(visible.to_owned()).with_highlights(selected.map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(rgb(PEACH).into()),
+                    background_color: Some(rgb(LINE).into()),
+                    ..Default::default()
+                },
+            )
+        }));
+        div()
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .when(start == 0, |el| el.pt_3().rounded_t_lg())
+            .when(end.is_none(), |el| el.pb_3().rounded_b_lg())
+            .bg(rgb(SIDE))
+            .font_family(Theme::global(cx).mono_font_family.clone())
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .child(styled)
+    }
+
+    fn turn_row(
+        &self,
+        ix: usize,
+        end: Option<usize>,
+        desk: Entity<Self>,
+        cx: &App,
+    ) -> impl IntoElement {
         let active = ix == self.data.turns.len();
-        let show_report = !self.report.model.is_empty()
+        let show_report = (!self.report.model.is_empty()
+            || !self.report.steps.is_empty()
+            || self.report.usage.is_some()
+            || self.report.context.is_some())
             && (active
                 || self
                     .data
@@ -20,187 +740,455 @@ impl Desk {
                     .get(ix)
                     .is_some_and(|turn| turn.request == self.report_id));
         let activity_desk = desk.clone();
-        let (question, answer) = match self.data.turns.get(ix) {
-            Some(turn) => (turn.input.as_str(), turn.output.as_str()),
-            None => (self.question.as_str(), self.partial.as_str()),
+        let answer_desk = desk.clone();
+        let ref_desk = desk.clone();
+        let (request, question, answer) = match self.data.turns.get(ix) {
+            Some(turn) => (&turn.request, turn.input.as_str(), turn.output.as_str()),
+            None => (
+                &self.report_id,
+                self.question.as_str(),
+                self.partial.as_str(),
+            ),
         };
-        v_flex()
-            .py_3()
+        let user = self.question_message(ix, request, question, desk.clone());
+        let long = !active && long_answer(answer);
+        let folded = long && self.reading.folded.contains(request);
+        let raw = !active && self.reading.raw_answers.contains(request);
+        let live = active && self.job.is_some();
+        let header = MessageHeader::new()
             .w_full()
-            .gap_3()
-            .px_2()
+            .gap_2()
+            .content_inset(false)
+            .child(icon(I::SquareTerminal, PEACH, 18.))
             .child(
                 div()
-                    .rounded_lg()
-                    .bg(rgb(CARD))
-                    .p_4()
-                    .child(question.to_string())
-                    .when(active && self.job.is_none() && !self.loading, |el| {
-                        let input = question.to_owned();
-                        el.child(
-                            Button::new("copy-task")
-                                .small()
-                                .ghost()
-                                .icon(I::Copy)
-                                .label("复制任务")
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(input.clone()))
-                                }),
-                        )
-                    }),
+                    .text_size(px(14.))
+                    .text_color(rgb(FG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.agent_name()),
             )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(icon(I::SquareTerminal, PEACH, 18.))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Codex"))
-                    .when(active, |el| {
-                        el.child(div().text_color(rgb(DIM)).child(if self.cancelling {
-                            "正在停止…".into()
-                        } else if self.loading && self.notice.is_none() {
-                            "已完成".into()
-                        } else if self.job.is_none() {
-                            "未完成".into()
+            .when(active, |el| {
+                let (status, waiting) = self.reply_status();
+                if waiting {
+                    el.child(
+                        ShimmerText::new(status)
+                            .id(("waiting", ix))
+                            .text_color(rgb(DIM)),
+                    )
+                } else {
+                    el.child(div().text_color(rgb(DIM)).child(status))
+                }
+            })
+            .child(div().flex_1())
+            .when(long, |el| {
+                let handle = desk.clone();
+                let id = request.clone();
+                el.child(
+                    Button::new(("fold-answer", ix))
+                        .small()
+                        .ghost()
+                        .label(if folded {
+                            "展开回复"
                         } else {
-                            self.status.clone()
-                        }))
-                    })
-                    .child(div().flex_1())
-                    .when(!answer.is_empty(), |el| {
-                        el.child(
-                            Button::new(("copy", ix))
-                                .ghost()
-                                .small()
-                                .icon(I::Copy)
-                                .tooltip("复制回复")
-                                .on_click(move |_, _, cx| {
-                                    let source = desk.read(cx);
-                                    let text = source
-                                        .data
-                                        .turns
-                                        .get(ix)
-                                        .map(|t| &t.output)
-                                        .unwrap_or(&source.partial)
-                                        .clone();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text))
-                                }),
-                        )
-                    }),
-            )
-            .when(show_report, |el| el.child(self.activity(ix, activity_desk)))
+                            "收起回复"
+                        })
+                        .on_click(move |_, _, cx| {
+                            handle.update(cx, |s, cx| {
+                                if !s.reading.folded.remove(&id) {
+                                    s.reading.folded.insert(id.clone());
+                                }
+                                s.resize_answer(ix);
+                                s.show_row(s.reading.rows.first(ix));
+                                cx.notify();
+                            })
+                        }),
+                )
+            })
+            .when(!active && !folded && !answer.is_empty(), |el| {
+                let handle = desk.clone();
+                let id = request.clone();
+                el.child(
+                    Button::new(("toggle-source", ix))
+                        .small()
+                        .ghost()
+                        .label(if raw { "预览" } else { "原文" })
+                        .tooltip(if raw {
+                            "渲染 Markdown"
+                        } else {
+                            "查看 Markdown 原文"
+                        })
+                        .on_click(move |_, _, cx| {
+                            handle.update(cx, |s, cx| {
+                                if !s.reading.raw_answers.remove(&id) {
+                                    s.reading.raw_answers.insert(id.clone());
+                                }
+                                s.resize_answer(ix);
+                                s.show_row(s.reading.rows.first(ix));
+                                cx.notify();
+                            })
+                        }),
+                )
+            })
             .when(!answer.is_empty(), |el| {
                 el.child(
-                    (if active {
-                        TextView::new(&self.reply).stream_fade(self.job.is_some())
-                    } else {
-                        TextView::markdown(("answer", ix), answer.to_owned())
-                    })
-                    .scrollable(false)
-                    .selectable(true)
-                    .image_source(|_| ImageSource::from("icons/file.svg"))
-                    .link(|_, _| None),
+                    Clipboard::new(("copy", ix))
+                        .tooltip(if live {
+                            "复制已收到的 Markdown"
+                        } else {
+                            "复制回复"
+                        })
+                        .accessibility_label("复制回复")
+                        .value_fn(move |_, cx| {
+                            let source = desk.read(cx);
+                            source
+                                .data
+                                .turns
+                                .get(ix)
+                                .map(|t| &t.output)
+                                .unwrap_or(&source.partial)
+                                .clone()
+                                .into()
+                        }),
                 )
+            });
+        let content = MessageContent::new()
+            .items_stretch()
+            .gap_2()
+            .when(
+                !active
+                    && self
+                        .reading
+                        .references
+                        .get(ix)
+                        .is_some_and(|r| !r.is_empty()),
+                |el| el.child(self.reference_rows(ix, ref_desk)),
+            )
+            .when(show_report, |el| el.child(self.activity(ix, activity_desk)))
+            .when(folded, |el| {
+                let excerpt = answer.trim_start().chars().take(100).collect::<String>();
+                let excerpt = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
+                el.child(
+                    div()
+                        .truncate()
+                        .text_color(rgb(DIM))
+                        .child(format!("{excerpt}…")),
+                )
+            })
+            .when(raw && !folded, |el| {
+                el.child(self.source_page(ix, 0, end, cx))
+            })
+            .when(!raw && !folded && !answer.is_empty(), |el| {
+                el.bubble(self.answer_bubble(ix, 0, end, &answer_desk))
+            });
+        v_flex()
+            .pt_3()
+            .when(
+                folded
+                    || if raw {
+                        end.is_none()
+                    } else {
+                        !self.reading.rows.parts(ix).code_page(0, end).1
+                    },
+                |el| el.pb_3(),
+            )
+            .px_2()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .child(user)
+            .child(
+                Message::new()
+                    .id(SharedString::from(format!("agent-{request}")))
+                    .role(Role::ListItem)
+                    .header(header)
+                    .content(content),
+            )
+    }
+}
+
+// A frozen first page can remain visible while the rest of the code grows.
+// Read the latest original bytes on click, never from the displayed fragment.
+#[derive(Clone)]
+struct CodeCopy {
+    desk: WeakEntity<Desk>,
+    turn: usize,
+    start: usize,
+    request: String,
+}
+
+impl CodeCopy {
+    fn source<'a>(&self, state: &'a Desk) -> Option<&'a str> {
+        match state.data.turns.get(self.turn) {
+            Some(t) if t.request == self.request => Some(&t.output),
+            None if self.turn == state.data.turns.len() && self.request == state.report_id => {
+                Some(&state.partial)
+            }
+            _ => None,
+        }
+    }
+
+    fn read(&self, cx: &App) -> SharedString {
+        let Some(desk) = self.desk.upgrade() else {
+            return SharedString::default();
+        };
+        let state = desk.read(cx);
+        self.source(state)
+            .and_then(|text| {
+                state
+                    .reading
+                    .rows
+                    .parts(self.turn)
+                    .full_code(text, self.start)
+            })
+            .unwrap_or_default()
+            .to_owned()
+            .into()
+    }
+
+    fn jump_button(&self, to_end: bool) -> Button {
+        let target = self.clone();
+        let label = if to_end {
+            "代码末尾"
+        } else {
+            "代码开头"
+        };
+        Button::new((label, self.start))
+            .small()
+            .ghost()
+            .icon(if to_end { I::ArrowDown } else { I::ArrowUp })
+            .label(label)
+            .on_click(move |_, _, cx| {
+                let _ = target.desk.update(cx, |state, cx| {
+                    let Some(source) = target.source(state) else {
+                        return;
+                    };
+                    let rows = &state.reading.rows;
+                    let Some(range) = rows
+                        .parts(target.turn)
+                        .code_range(target.start, source.len())
+                    else {
+                        return;
+                    };
+                    let offset = if to_end {
+                        range.end.saturating_sub(1)
+                    } else {
+                        range.start
+                    };
+                    state.show_row(rows.answer_row(target.turn, offset));
+                    cx.notify();
+                });
             })
     }
 }
-impl Desk {
-    pub(super) fn composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.job.is_some();
-        let blocked = self.workspace.is_none()
-            || self.picking
-            || self.data.pending
-            || self.loading
-            || self.fetching;
-        v_flex()
-            .w_full()
-            .flex_shrink_0()
-            .gap_2()
-            .py_5()
-            .when_some(self.notice.clone(), |el, msg| {
-                el.child(div().text_color(rgb(PEACH)).child(msg))
+
+fn markdown_style(code_style: StyleRefinement) -> TextViewStyle {
+    let mut table = StyleRefinement::default();
+    table.overflow.x = Some(Overflow::Scroll);
+    TextViewStyle::default()
+        .heading_font_size(|level, base| {
+            base + px(match level {
+                1 => 7.,
+                2 => 5.,
+                3 => 3.,
+                4 => 1.,
+                _ => 0.,
             })
-            .when(self.data.pending, |el| {
-                el.child(
-                    div()
-                        .text_color(rgb(PEACH))
-                        .child("会话状态未确认，已暂停发送。请先核对文件，再新建对话。"),
+        })
+        .inline_code(HighlightStyle {
+            color: Some(rgb(PEACH).into()),
+            background_color: Some(rgb(CARD).into()),
+            ..Default::default()
+        })
+        .table(table)
+        .table_head(StyleRefinement::default().bg(rgb(CARD)).text_color(rgb(FG)))
+        .code_block(code_style.bg(rgb(SIDE)).border_color(rgb(LINE)))
+}
+
+fn reply_markdown(
+    text: TextView,
+    live: bool,
+    continuation: bool,
+    more: bool,
+    full_code: Option<CodeCopy>,
+) -> TextView {
+    let motion = if live {
+        TextViewMotion::default()
+            .with_stream_fade(REPLY_FADE)
+            .with_stream_fade_stagger(REPLY_STAGGER)
+            .with_stream_fade_easing(gpui_kit::base::motion::Easing::EaseOut)
+    } else {
+        TextViewMotion::default()
+    };
+    let mut code_style = StyleRefinement::default().pt(px(36.));
+    if continuation {
+        code_style = code_style.pt_0().rounded_t_none().border_t_0();
+    }
+    if more {
+        code_style = code_style.pb_0().rounded_b_none().border_b_0();
+    }
+    text.motion(motion)
+        .scrollable(false)
+        .selectable(true)
+        .image_source(|_| ImageSource::from("icons/file.svg"))
+        .link(|_, _| None)
+        .style(markdown_style(code_style))
+        .table_actions(|table, _, _| {
+            h_flex()
+                .w_full()
+                .justify_end()
+                .gap_2()
+                .text_size(px(12.))
+                .text_color(rgb(DIM))
+                .child(format!(
+                    "{} 行 · {} 列",
+                    table.rows.len(),
+                    table.headers.len()
+                ))
+                .child(
+                    Clipboard::new("copy-table")
+                        .value(table.markdown.clone())
+                        .accessibility_label("复制 Markdown 表格")
+                        .tooltip("复制 Markdown 表格（含表头）"),
                 )
-            })
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_2()
-                    .rounded_xl()
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(if self.write { PEACH } else { LINE }))
-                    .child(
-                        Textarea::new(&self.input)
-                            .appearance(false)
-                            .bordered(false)
-                            .h(px(84.))
-                            .aria_label("编程任务")
-                            .disabled(blocked || busy),
+        })
+        // The actions overlay replaces the built-in language label.
+        .code_block_actions(move |block, _, _| {
+            if continuation {
+                return div().into_any_element();
+            }
+            let copy = Clipboard::new("copy-code")
+                .accessibility_label("复制代码")
+                .tooltip(if live {
+                    "复制当前代码块已显示的内容"
+                } else {
+                    "复制代码块"
+                });
+            let copy = match full_code.clone() {
+                Some(source) => copy.value_fn(move |_, cx| source.read(cx)),
+                None => copy.value(block.code()),
+            };
+            h_flex()
+                .gap_2()
+                .when_some(block.lang(), |el, lang| {
+                    el.child(
+                        div()
+                            .max_w(px(120.))
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(DIM))
+                            .child(lang),
                     )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(self.model_trigger(busy || blocked, cx))
-                            .child(
-                                Button::new("permission")
-                                    .small()
-                                    .ghost()
-                                    .disabled(busy || blocked)
-                                    .icon(if self.write { I::FileText } else { I::Eye })
-                                    .label(if self.write {
-                                        "工作区可写"
-                                    } else {
-                                        "只读"
-                                    })
-                                    .tooltip(if self.write {
-                                        "切回只读模式"
-                                    } else {
-                                        "允许 Codex 修改工作区文件并执行命令"
-                                    })
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.write = !s.write;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(div().flex_1())
-                            .when(!busy, |el| {
-                                el.child(div().text_size(px(12.)).text_color(rgb(DIM)).child(
-                                    if cfg!(target_os = "macos") {
-                                        "⌘ Enter"
-                                    } else {
-                                        "Ctrl + Enter"
-                                    },
-                                ))
-                                .child(
-                                    Button::new("send")
-                                        .disabled(blocked)
-                                        .icon(I::ArrowUp)
-                                        .label("发送")
-                                        .on_click(cx.listener(|s, _, w, cx| s.send(w, cx))),
-                                )
-                            })
-                            .when(busy, |el| {
-                                el.child(
-                                    Button::new("stop")
-                                        .danger()
-                                        .disabled(self.cancelling)
-                                        .icon(I::Square)
-                                        .label("停止")
-                                        .on_click(cx.listener(|s, _, _, cx| {
-                                            if let Some(job) = &s.job {
-                                                job.cancel();
-                                                s.cancelling = true;
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                            }),
-                    ),
-            )
+                })
+                .when_some(full_code.as_ref(), |el, source| {
+                    el.child(source.jump_button(true))
+                })
+                .child(copy)
+                .into_any_element()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_HITS, matches, question_preview, task_index};
+
+    #[test]
+    fn source_highlights_clip_to_visible_bytes_and_preserve_utf8() {
+        let text = "ab🙂\r\n行尾";
+        let hit = 2..11;
+        assert_eq!(super::page_highlight(&hit, 0, 6), Some(2..6));
+        let range = super::page_highlight(&hit, 8, text.len() - 8).unwrap();
+        assert_eq!(&text[8..][range], "行");
+        assert_eq!(super::page_highlight(&hit, 11, 3), None);
+        assert_eq!(super::page_highlight(&hit, 0, 2), None);
+    }
+
+    #[test]
+    fn handoff_requires_the_exact_final_response_for_this_request() {
+        let saved = [turnforge::Turn {
+            audio: vec![],
+            images: vec![],
+            request: "new".into(),
+            input: "question".into(),
+            output: "测试🙂 **done**".into(),
+        }];
+        let stream = ["测试", "🙂 ", "**do", "ne**"].concat();
+        assert!(super::matching_reply(&saved, "new", &stream));
+        assert!(!super::matching_reply(&saved, "old", &stream));
+        assert!(!super::matching_reply(&saved, "new", "测试🙂"));
+        assert!(!super::matching_reply(&saved, "new", ""));
+        assert!(!super::matching_reply(&[], "new", &stream));
+    }
+
+    #[test]
+    fn locate_an_interrupted_turn_only_while_its_row_exists() {
+        let saved = [turnforge::Turn {
+            audio: vec![],
+            images: vec![],
+            request: "saved".into(),
+            input: "question".into(),
+            output: "answer".into(),
+        }];
+        assert_eq!(task_index(&saved, Some("interrupted"), "saved"), Some(0));
+        assert_eq!(
+            task_index(&saved, Some("interrupted"), "interrupted"),
+            Some(1)
+        );
+        assert_eq!(task_index(&saved, None, "interrupted"), None);
+        assert_eq!(task_index(&saved, Some("different"), "interrupted"), None);
+    }
+
+    #[test]
+    fn question_preview_respects_lines_and_unicode_boundaries() {
+        let short = "提问🙂".repeat(160);
+        assert!(question_preview(&short).is_none());
+        let longer = format!("{short}继续");
+        assert_eq!(question_preview(&longer), Some(short.as_str()));
+        let eight = "1\n2\n3\n4\n5\n6\n7\n8";
+        assert_eq!(question_preview(eight), None);
+        assert_eq!(question_preview(&format!("{eight}\r\n9")), Some(eight));
+    }
+
+    #[test]
+    fn search_keeps_individual_matches_in_reading_order() {
+        let turns = [
+            ("Rust 测试", "RUST"),
+            ("第二轮", "Rust 测试"),
+            ("结束", "ok"),
+        ]
+        .map(|(input, output)| turnforge::Turn {
+            audio: vec![],
+            images: vec![],
+            request: String::new(),
+            input: input.into(),
+            output: output.into(),
+        });
+        let hits = matches(&turns, " rust ");
+        assert_eq!(
+            hits.iter().map(|h| (h.turn, h.answer)).collect::<Vec<_>>(),
+            [(0, false), (0, true), (1, true)]
+        );
+        assert_eq!(matches(&turns, "测试").len(), 2);
+        assert_eq!(matches(&turns, "二轮")[0].turn, 1);
+        assert!(matches(&turns, " ").is_empty());
+    }
+
+    #[test]
+    fn search_excerpts_highlight_unicode_literals_and_bound_frequent_hits() {
+        let turn = turnforge::Turn {
+            audio: vec![],
+            images: vec![],
+            request: "t".into(),
+            input: "a".repeat(MAX_HITS + 100),
+            output: format!("{}Ä[.]\n🙂Ä[.]{}", "文".repeat(150), "🙂".repeat(200)),
+        };
+        let turns = std::slice::from_ref(&turn);
+        let hits = matches(turns, "ä[.]");
+        assert_eq!(hits.len(), 2);
+        for hit in hits {
+            let (preview, range) = hit.excerpt(&turn);
+            assert_eq!(&preview[range], "Ä[.]");
+            assert!(!preview.contains('\n') && preview.len() < 160);
+        }
+        assert_eq!(matches(turns, "a").len(), MAX_HITS + 1);
     }
 }

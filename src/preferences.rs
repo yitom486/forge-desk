@@ -1,0 +1,130 @@
+//! Only presentation preferences belong here. No drafts, authority or connection data.
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Preferences {
+    pub split_diff: bool,
+    pub installed_only: bool,
+    pub remember: bool,
+    pub recent: Vec<PathBuf>,
+    #[serde(skip)]
+    pub error: Option<String>,
+    #[serde(skip)]
+    read_failed: bool,
+}
+impl gpui_kit::Global for Preferences {}
+
+impl Preferences {
+    pub fn load(db: &Path) -> Self {
+        let mut prefs: Self = match std::fs::read(db.with_file_name("desktop.json")) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(prefs) => prefs,
+                Err(_) => return Self::unreadable(),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => return Self::unreadable(),
+        };
+        let paths = std::mem::take(&mut prefs.recent);
+        if prefs.remember {
+            for path in paths.into_iter().rev().filter(|p| p.is_absolute()) {
+                prefs.visit(&path);
+            }
+        }
+        prefs
+    }
+    fn unreadable() -> Self {
+        Self {
+            read_failed: true,
+            error: Some("无法读取 desktop.json，本次偏好仅在内存中生效。".into()),
+            ..Default::default()
+        }
+    }
+    fn visit(&mut self, root: &Path) {
+        self.recent.retain(|p| p != root);
+        self.recent.insert(0, root.to_owned());
+        self.recent.truncate(8);
+    }
+    pub fn opened(&mut self, root: &Path, db: &Path) {
+        if self.recent.first().is_some_and(|p| p == root) {
+            return;
+        }
+        self.visit(root);
+        if self.remember {
+            self.save(db);
+        }
+    }
+    pub fn save(&mut self, db: &Path) {
+        if self.read_failed {
+            return;
+        }
+        let saved = Self {
+            split_diff: self.split_diff,
+            installed_only: self.installed_only,
+            remember: self.remember,
+            recent: if self.remember {
+                self.recent.clone()
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        };
+        let write = || -> anyhow::Result<()> {
+            let mut tmp = tempfile::NamedTempFile::new_in(db.parent().unwrap_or(Path::new(".")))?;
+            serde_json::to_writer_pretty(&mut tmp, &saved)?;
+            tmp.flush()?;
+            tmp.persist(db.with_file_name("desktop.json"))?;
+            Ok(())
+        };
+        self.error = write()
+            .err()
+            .map(|_| "偏好保存失败，磁盘上的旧设置可能仍然有效。".into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recent_projects_are_bounded_and_persistence_is_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.sqlite");
+        let mut prefs = Preferences::load(&db);
+        for i in 0..12 {
+            prefs.opened(&dir.path().join(i.to_string()), &db);
+        }
+        let project = dir.path().join("5");
+        prefs.opened(&project, &db);
+        assert_eq!(prefs.recent[0], project);
+        assert_eq!(prefs.recent.len(), 8);
+        assert_eq!(prefs.recent[1], dir.path().join("11"));
+        prefs.split_diff = true;
+        prefs.save(&db);
+        assert!(Preferences::load(&db).recent.is_empty());
+        prefs.remember = true;
+        prefs.save(&db);
+        let saved = Preferences::load(&db);
+        assert_eq!(saved.recent, prefs.recent);
+        assert!(saved.split_diff);
+        prefs.remember = false;
+        prefs.save(&db);
+        assert!(Preferences::load(&db).recent.is_empty());
+        assert!(!db.exists());
+    }
+
+    #[test]
+    fn unreadable_preferences_are_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.sqlite");
+        let file = db.with_file_name("desktop.json");
+        std::fs::write(&file, "broken").unwrap();
+        let mut prefs = Preferences::load(&db);
+        prefs.save(&db);
+        assert!(prefs.error.is_some());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "broken");
+    }
+}

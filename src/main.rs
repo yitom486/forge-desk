@@ -1,34 +1,66 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 extern crate gpui_kit as gpui;
 mod agent;
+mod attachment;
 mod changes;
+mod drafts;
 mod files;
+mod interaction;
+mod library;
+use library::Library;
+mod preferences;
+use preferences::Preferences;
+mod profiles;
 mod report;
 mod shell;
 mod store;
 #[cfg(test)]
 mod tests;
+mod turn;
 mod view;
 use agent::{Job, Request};
 use gpui_kit::{
-    component::{Theme, ThemeMode, input::TextareaState, text::TextViewState},
+    component::{
+        Theme, ThemeMode,
+        input::{InputEvent, InputState, TextareaState},
+        text::TextViewState,
+    },
     *,
 };
 use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use store::{Snapshot, Workspace, fresh_id};
+use store::{Snapshot, Workspace};
 use uuid::Uuid;
 
 struct Desk {
+    attachment: Option<attachment::Attachment>,
     db: PathBuf,
-    program: Option<PathBuf>,
+    form: Option<view::FormView>,
+    mentions: view::Mentions,
+    agents: view::Agents,
+    queue: view::Queue,
+    window: AnyWindowHandle,
     workspace: Option<Workspace>,
+    workspace_panel: bool,
+    restoring: bool,
+    window_note: Option<String>,
     selected: String,
+    drafts: drafts::Drafts,
+    draft_base: String,
+    backup: Option<Task<()>>,
+    rename: Option<Entity<InputState>>,
+    session_filter: Entity<InputState>,
+    history: view::History,
+    last_topics: std::collections::HashMap<PathBuf, String>,
     data: Snapshot,
     input: Entity<TextareaState>,
     transcript_list: ListState,
+    find: Option<view::Find>,
+    reading: view::Reading,
+    task_filter: view::TaskFilter,
+    task_watches: Vec<Task<()>>,
     reply: Entity<TextViewState>,
     write: bool,
     job: Option<Job>,
@@ -36,17 +68,23 @@ struct Desk {
     question: String,
     partial: String,
     status: String,
+    turn_bar: view::TurnBar,
     selection: Option<report::Selection>,
     report: report::Report,
     report_id: String,
-    expanded: bool,
-    catalog: Option<Result<Vec<acp_client::adapters::codex::Model>, String>>,
+    tool_view: view::ToolView,
+    catalog: Option<Result<Vec<interaction::Model>, String>>,
     fetching: bool,
     notice: Option<String>,
     loading: bool,
     picking: bool,
+    editors: Vec<WeakEntity<view::Project>>,
     changes: Option<view::Review>,
+    review_base: Option<std::sync::Arc<changes::baseline::Baseline>>,
     loading_changes: bool,
+    commit: Entity<InputState>,
+    confirm_commit: Option<String>,
+    git_notice: Option<String>,
 }
 
 impl Desk {
@@ -56,33 +94,110 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe_global::<view::Tasks>(|s, cx| {
-            if s.job.is_none() && !s.loading && s.data.pending {
+        #[cfg(feature = "frame-profiler")]
+        window.set_debug_frame_overlay_mode(DebugFrameOverlayMode::Full);
+
+        cx.observe_global::<Library>(|s, cx| {
+            if cx.global::<Library>().drafts.is_none() {
+                s.draft_base.clear();
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe_global::<Preferences>(|_, cx| cx.notify())
+            .detach();
+        cx.observe_global::<view::Tasks>(|s, cx| s.watch_tasks(cx))
+            .detach();
+        cx.observe_global::<view::Finished>(|s, cx| {
+            let finished = cx.global::<view::Finished>();
+            if s.job.is_none()
+                && !s.loading
+                && !s.queue.editing
+                && s.window != finished.window
+                && s.workspace
+                    .as_ref()
+                    .is_some_and(|ws| ws.root == finished.root)
+            {
                 s.reload(false, cx);
             }
             cx.notify();
         })
         .detach();
         cx.on_release(|s, cx| {
-            if let Some(job) = s.job.take() {
-                drop(job);
-                view::Tasks::stop_tracking(&s.report_id, cx);
-            }
+            s.flush_draft(cx);
+            // Only an owning window has a Job. Observer tasks hold no controls.
+            drop(s.job.take());
         })
         .detach();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("描述任务、粘贴报错或提出代码问题…")
+                .placeholder("描述任务，输入 @ 引用项目文件…")
                 .rows(3)
         });
+        cx.observe(&input, |s, _, cx| {
+            s.suggestions_changed(cx);
+            if cx.global::<Library>().drafts.is_some()
+                && s.backup.is_none()
+                && s.input.read(cx).value().as_ref() != s.draft_base
+            {
+                s.backup = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let _ = this.update(cx, |s, cx| {
+                        s.backup = None;
+                        s.flush_draft(cx);
+                    });
+                }));
+            }
+        })
+        .detach();
+        let session_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选标题或智能体"));
+        cx.subscribe(&session_filter, |s, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                s.search_history(cx);
+            }
+        })
+        .detach();
+        let commit = cx.new(|cx| InputState::new(window, cx).placeholder("本地提交说明"));
+        cx.subscribe(&commit, |s, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                s.confirm_commit = None;
+                cx.notify();
+            }
+        })
+        .detach();
         let mut desk = Self {
+            commit,
+            confirm_commit: None,
+            git_notice: None,
+            drafts: Default::default(),
+            draft_base: String::new(),
+            backup: None,
+            rename: None,
+            session_filter,
+            history: Default::default(),
+            last_topics: Default::default(),
+            attachment: None,
+            mentions: Default::default(),
             db,
-            program: acp_client::adapters::runtime::find_program("codex"),
+            form: None,
+            agents: view::Agents::load(),
+            queue: Default::default(),
+            window: window.window_handle(),
             workspace: None,
-            selected: fresh_id(),
+            workspace_panel: false,
+            restoring: false,
+            window_note: None,
+            selected: profiles::default_topic(),
             data: Snapshot::default(),
             input,
-            transcript_list: ListState::new(0, ListAlignment::Top, px(300.)),
+            find: None,
+            reading: Default::default(),
+            task_filter: Default::default(),
+            task_watches: Vec::new(),
+            transcript_list: Self::transcript_state(cx),
             reply: cx.new(|cx| TextViewState::markdown("", cx)),
             write: false,
             job: None,
@@ -90,18 +205,22 @@ impl Desk {
             question: String::new(),
             partial: String::new(),
             status: String::new(),
+            turn_bar: Default::default(),
             selection: None,
             report: Default::default(),
             report_id: String::new(),
-            expanded: false,
+            tool_view: Default::default(),
             catalog: None,
             fetching: false,
             notice: None,
             loading: false,
             picking: false,
+            editors: Vec::new(),
             changes: None,
+            review_base: None,
             loading_changes: false,
         };
+        desk.watch_tasks(cx);
         if let Some(path) = initial {
             desk.set_workspace(&path, window, cx);
         }
@@ -114,10 +233,39 @@ impl Desk {
         }
         match Workspace::open(path) {
             Ok(ws) => {
+                cx.update_global::<Preferences, _>(|prefs, _| prefs.opened(&ws.root, &self.db));
+                self.stash_draft(cx);
+                if let Some(old) = &self.workspace {
+                    self.last_topics
+                        .insert(old.root.clone(), self.selected.clone());
+                }
+                let topic = self
+                    .last_topics
+                    .get(&ws.root)
+                    .filter(|id| !cx.global::<Library>().archived(&ws.root, id))
+                    .filter(|id| cx.global::<view::Tasks>().active(&ws.root, id).is_none())
+                    .cloned()
+                    .unwrap_or_else(|| self.next_topic());
+                if self
+                    .workspace
+                    .as_ref()
+                    .is_none_or(|old| old.root != ws.root)
+                {
+                    self.review_base = None;
+                }
                 self.workspace = Some(ws);
-                self.select(fresh_id(), window, cx);
+                self.window_note = None;
+                self.history = Default::default();
+                self.session_filter.update(cx, |i, cx| {
+                    i.set_placeholder("筛选标题或智能体", window, cx);
+                    i.set_value("", window, cx);
+                });
+                self.show_topic(topic, window, cx);
             }
-            Err(e) => self.notice = Some(e.to_string()),
+            Err(e) => {
+                self.workspace_panel = false;
+                self.notice = Some(e.to_string());
+            }
         }
         cx.notify();
     }
@@ -145,6 +293,7 @@ impl Desk {
                     }
                     Ok(Ok(None)) => {}
                     _ => {
+                        s.workspace_panel = false;
                         s.notice =
                             Some("无法启动文件选择器。可以用 forge-desk <项目路径> 启动。".into())
                     }
@@ -156,25 +305,117 @@ impl Desk {
         cx.notify();
     }
 
+    fn flush_draft(&mut self, cx: &mut App) {
+        if cx.global::<Library>().drafts.is_some() {
+            self.save_text(self.input.read(cx).value().to_string(), cx);
+        }
+    }
+
+    fn save_text(&mut self, text: String, cx: &mut App) {
+        let Some(ws) = &self.workspace else { return };
+        let Some(drafts) = &cx.global::<Library>().drafts else {
+            return;
+        };
+        if text == self.draft_base {
+            return;
+        }
+        let saved = drafts.get(&ws.root, &self.selected);
+        if saved != self.draft_base && saved != text {
+            self.notice = Some("其他窗口已修改这份草稿，当前文字仅保留在本窗口。".into());
+            return;
+        }
+        self.draft_base = text.clone();
+        cx.update_global::<Library, _>(|lib, _| {
+            if let Some(drafts) = &mut lib.drafts {
+                drafts.put(&ws.root, &self.selected, text);
+                lib.save(&self.db);
+            }
+        });
+    }
+
+    fn stash_draft(&mut self, cx: &mut App) {
+        self.flush_draft(cx);
+        if cx.global::<Library>().drafts.is_some()
+            && self.input.read(cx).value().as_ref() == self.draft_base
+        {
+            return;
+        }
+        if let Some(ws) = &self.workspace {
+            self.drafts.put(
+                &ws.root,
+                &self.selected,
+                self.input.read(cx).value().to_string(),
+            );
+        }
+    }
+
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.job.is_some() {
             return;
         }
+        if self.selected == id {
+            self.workspace_panel = false;
+            self.changes = None;
+            self.catalog = None;
+            self.agents.panel = None;
+            cx.notify();
+            return;
+        }
+        self.stash_draft(cx);
+        self.show_topic(id, window, cx);
+    }
+
+    fn show_topic(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.backup = None;
+        self.rename = None;
+        self.commit.update(cx, |i, cx| i.set_value("", window, cx));
+        self.draft_base = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| {
+                cx.global::<Library>()
+                    .drafts
+                    .as_ref()
+                    .map(|d| d.get(&ws.root, &id).to_owned())
+            })
+            .unwrap_or_default();
+        let draft = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| self.drafts.take(&ws.root, &id))
+            .unwrap_or_else(|| self.draft_base.clone());
+        let had_attachment = self.attachment.is_some();
+        self.workspace_panel = false;
+        self.attachment = None;
+        self.mentions = Default::default();
+        self.queue = Default::default();
+        self.agents.reset();
         self.changes = None;
         self.write = false;
+        self.history.locate = false;
+        self.history.archived = self
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| cx.global::<Library>().archived(&ws.root, &id));
         self.selected = id;
         self.report = report::Report::default();
-        self.expanded = false;
+        self.tool_view = Default::default();
         self.selection = None;
         self.catalog = None;
-        self.question.clear();
-        self.partial.clear();
-        self.notice = None;
+        self.turn_bar = Default::default();
+        self.question = String::new();
+        self.partial = String::new();
+        self.notice = had_attachment.then(|| "切换后，请重新选择需要发送的附件。".into());
         self.data = Snapshot::default();
+        self.find = None;
+        self.reading = Default::default();
         self.transcript_list.reset(0);
         self.reply = cx.new(|cx| TextViewState::markdown("", cx));
         self.reload(false, cx);
-        self.input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.input.update(cx, |i, cx| {
+            i.set_value(draft, window, cx);
+            i.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -185,27 +426,58 @@ impl Desk {
         let db = self.db.clone();
         let id = self.selected.clone();
         self.loading = true;
-        let task = cx.background_spawn(async move { ws.load(&db, &id) });
+        // A stale load must never apply its prefix offsets to another topic.
+        self.reading.load_token = Default::default();
+        let token = std::sync::Arc::downgrade(&self.reading.load_token);
+        let previous = self.data.turns.clone();
+        let task = cx.background_spawn(async move {
+            ws.load(&db, &id).map(|data| {
+                let keep = view::Reading::unchanged_prefix(&previous, &data.turns);
+                let suffix = &data.turns[keep..];
+                let references = view::Reading::index_references(suffix);
+                let parts = suffix
+                    .iter()
+                    .map(|turn| view::AnswerParts::from_source(&turn.output))
+                    .collect::<Vec<_>>();
+                (data, keep, references, parts)
+            })
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
+                if token.strong_count() == 0 {
+                    return;
+                }
                 s.loading = false;
                 match result {
-                    Ok(data) => {
+                    Ok((data, keep, references, parts)) => {
                         if completed {
-                            s.question.clear();
-                            s.partial.clear();
+                            s.reading.finish_stream(
+                                &data.turns,
+                                &s.report_id,
+                                &s.partial,
+                                &s.reply,
+                            );
+                            // Saved turns now own the text. Do not retain peak
+                            // streaming buffer capacity for the window lifetime.
+                            s.question = String::new();
+                            s.partial = String::new();
                             s.reply = cx.new(|cx| TextViewState::markdown("", cx));
                         }
                         s.data = data;
-                        let rows = s.data.turns.len() + usize::from(!s.question.is_empty());
-                        // A committed turn replaces the streaming row in place.
-                        // Preserve the reader's scroll anchor across that handoff.
-                        if s.transcript_list.item_count() != rows {
-                            s.transcript_list.reset(rows);
-                            s.transcript_list.set_follow_mode(FollowMode::Tail);
-                        } else if rows > 0 {
-                            s.transcript_list.remeasure_items(rows - 1..rows);
+                        s.reading.references.truncate(keep);
+                        s.reading.references.extend(references);
+                        s.restore_rows(keep, parts, completed);
+                        let locate = std::mem::take(&mut s.history.locate);
+                        s.refresh_find(locate, cx);
+                        if !locate && s.history.full {
+                            s.search_history(cx);
+                        }
+                        s.reveal_task(cx);
+                        if completed {
+                            s.next(cx);
+                        } else if !s.data.queued.is_empty() {
+                            s.queue.paused = true;
                         }
                     }
                     Err(e) => {
@@ -219,114 +491,46 @@ impl Desk {
         .detach();
     }
 
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_some()
-            || self.loading
-            || self.data.pending
-            || self.picking
-            || self.catalog.is_some()
-            || self.fetching
-            || self.changes.is_some()
-        {
-            return;
-        }
-        let Some(ws) = &self.workspace else {
-            self.choose(window, cx);
-            return;
-        };
-        let input = self.input.read(cx).value().to_string();
-        if input.trim().is_empty() {
-            self.input.update(cx, |i, cx| i.focus(window, cx));
-            return;
-        }
-        if input.len() > 1024 * 1024 {
-            self.notice = Some("单次输入最多 1 MiB，请改用工作区内的文件路径。".into());
-            cx.notify();
-            return;
-        }
-        let Some(program) = self.program.clone() else {
-            self.notice = Some("找不到 Codex CLI，请安装并登录后重新启动 ForgeDesk。".into());
-            cx.notify();
-            return;
-        };
-        if let Err(message) = cx
-            .global::<view::Tasks>()
-            .check(&ws.root, &self.selected, self.write)
-        {
-            self.notice = Some(message.to_owned());
-            cx.notify();
-            return;
-        }
-        let request = Request {
-            db: self.db.clone(),
-            cwd: ws.root.clone(),
-            key: ws.key(&self.selected),
-            program,
-            write: self.write,
-            selection: self.selection.clone(),
-            input: input.clone(),
-            id: Uuid::new_v4().to_string(),
-        };
-        let id = request.id.clone();
-        let (job, mut events) = match Job::start(request) {
-            Err(e) => {
-                self.notice = Some(e.to_string());
-                cx.notify();
-                return;
-            }
-            Ok(pair) => pair,
-        };
-        self.job = Some(job);
-        self.report_id = id;
-        self.reply = cx.new(|cx| TextViewState::markdown("", cx));
-        self.notice = None;
-        self.question = input;
-        self.track(window, cx);
-        self.report = report::Report::default();
-        self.expanded = false;
-        self.partial.clear();
-        self.cancelling = false;
-        self.status = "正在连接 Codex".into();
-        self.input.update(cx, |i, cx| i.set_value("", window, cx));
-        let index = self.data.turns.len();
-        self.transcript_list
-            .splice(index..self.transcript_list.item_count(), 1);
-        self.transcript_list.set_follow_mode(FollowMode::Tail);
-        cx.spawn(async move |this, cx| {
-            while events.recv().await.is_some() {
-                if this.update(cx, |desk, cx| desk.apply_progress(cx)).is_err() {
-                    return;
-                }
-                // Paint the first chunk immediately, then batch bursts into frames.
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-            }
-            // The worker owns every sender. Closure also covers replay, setup
-            // failures and tasks which produced no text at all.
-            let _ = this.update(cx, |desk, cx| desk.finish_turn(cx));
-        })
-        .detach();
-        cx.notify();
-    }
-
     fn preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_target(None, cx);
+    }
+    fn preview_target(&mut self, target: Option<view::Reference>, cx: &mut Context<Self>) {
         if self.loading_changes || self.job.is_some() {
             return;
         }
         let Some(root) = self.workspace.as_ref().map(|s| s.root.clone()) else {
             return;
         };
+        self.workspace_panel = false;
+        self.confirm_commit = None;
+        self.git_notice = None;
         self.loading_changes = true;
+        let position = self.changes.as_ref().and_then(view::Review::position);
+        let reopen = self
+            .changes
+            .as_ref()
+            .and_then(view::Review::comparison_filter);
         self.changes = Some(view::Review::message("正在读取本地变更…".into()));
-        let task = cx.background_spawn(async move { changes::read(&root) });
+        let task = cx.background_spawn(async move {
+            changes::read(&root).map(|sections| {
+                let current =
+                    changes::baseline::Baseline::capture(&sections).map(std::sync::Arc::new);
+                (sections, current)
+            })
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 s.loading_changes = false;
                 if s.changes.is_some() {
                     s.changes = Some(match result {
-                        Ok(sections) => view::Review::new(sections, cx),
+                        Ok((sections, current)) => {
+                            let mut review = view::Review::new(sections, position, cx);
+                            review.compare(current, s.review_base.as_deref(), reopen);
+                            if let Some(target) = target && !review.focus_reference(&target, cx) {
+                                view::Review::message(format!("当前预览中未找到 {} 对应的变更。请返回对话，查看项目全部变更。", target.path))
+                            } else { review }
+                        },
                         Err(e) => view::Review::message(e.to_string()),
                     });
                 }
@@ -334,46 +538,6 @@ impl Desk {
             });
         })
         .detach();
-        cx.notify();
-    }
-
-    fn apply_progress(&mut self, cx: &mut Context<Self>) {
-        let Some(job) = &self.job else { return };
-        let update = job.progress();
-        if update.status.is_empty() && update.text.is_empty() && update.report.is_none() {
-            return;
-        }
-        if let Some(report) = update.report {
-            self.report = report;
-            let ix = self.data.turns.len();
-            self.transcript_list.remeasure_items(ix..ix + 1);
-        }
-        if !update.status.is_empty() {
-            self.status = update.status;
-        }
-        if !update.text.is_empty() {
-            self.partial.push_str(&update.text);
-            self.reply
-                .update(cx, |state, cx| state.push_str(&update.text, cx));
-            let ix = self.data.turns.len();
-            self.transcript_list.remeasure_items(ix..ix + 1);
-        }
-        cx.notify();
-    }
-
-    fn finish_turn(&mut self, cx: &mut Context<Self>) {
-        self.apply_progress(cx);
-        let Some(job) = self.job.take() else {
-            return;
-        };
-        self.cancelling = false;
-        self.report.finish();
-        self.status.clear();
-        let result = job.finish();
-        view::Tasks::stop_tracking(&self.report_id, cx);
-        let completed = result.is_ok();
-        self.notice = result.err();
-        self.reload(completed, cx);
         cx.notify();
     }
 }
@@ -386,12 +550,15 @@ fn main() -> anyhow::Result<()> {
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            view::syntax::install_palette(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit()
                 }
             })
             .detach();
+            cx.set_global(Library::load(&db));
+            cx.set_global(Preferences::load(&db));
             cx.set_global(view::Tasks::default());
             open_desk(db, path, cx);
         });

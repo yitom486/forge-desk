@@ -1,4 +1,3 @@
-use acp_client::adapters::codex::{ToolActivity, ToolEvent, ToolInfo};
 use std::collections::VecDeque;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,59 +22,18 @@ pub struct Step {
     pub files: Option<usize>,
 }
 
-fn label(info: &ToolInfo) -> String {
-    match info.kind.as_str() {
-        "commandExecution" => "运行命令".into(),
-        "fileChange" => "修改文件".into(),
-        "webSearch" => "搜索资料".into(),
-        "imageView" => "查看图片".into(),
-        "imageGeneration" => "生成图片".into(),
-        "collabAgentToolCall" => "协作任务".into(),
-        "sleep" => "等待".into(),
-        _ => {
-            let parts = [info.server.as_deref(), info.tool.as_deref()]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
-            if parts.is_empty() {
-                return "调用工具".into();
-            }
-            parts
-                .join(" / ")
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(80)
-                .collect()
-        }
-    }
-}
-
 #[derive(Clone, Default)]
 pub struct Report {
     pub model: String,
+    pub usage: Option<String>,
     pub context: Option<(u64, u64)>,
     pub steps: VecDeque<Step>,
     pub omitted: usize,
     pub verification_failed: bool,
 }
 impl Report {
-    pub fn record(&mut self, event: ToolEvent) {
-        let (name, state, files) = match event.activity {
-            ToolActivity::Started(info) => (label(&info), State::Running, None),
-            ToolActivity::Completed(info) => {
-                let state = match info.status.as_deref() {
-                    Some("failed" | "declined" | "cancelled" | "canceled" | "interrupted") => {
-                        State::Failed
-                    }
-                    Some("completed" | "success" | "succeeded") => State::Done,
-                    _ => State::Unconfirmed,
-                };
-                (label(&info), state, None)
-            }
-            ToolActivity::PatchUpdated(n) => ("修改文件".into(), State::Running, Some(n)),
-            _ => return,
-        };
-        if let Some(step) = self.steps.iter_mut().find(|s| s.id == event.item_id) {
+    pub(crate) fn merge(&mut self, id: String, name: String, state: State, files: Option<usize>) {
+        if let Some(step) = self.steps.iter_mut().find(|s| s.id == id) {
             if files.is_some() {
                 step.files = files;
             }
@@ -91,12 +49,21 @@ impl Report {
                 self.omitted += 1;
             }
             self.steps.push_back(Step {
-                id: event.item_id,
+                id,
                 label: name,
                 state,
                 files,
             });
         }
+    }
+    pub fn running_tools(&self) -> Option<(usize, &str)> {
+        let mut running = self
+            .steps
+            .iter()
+            .rev()
+            .filter(|s| s.state == State::Running);
+        let newest = running.next()?;
+        Some((running.count() + 1, &newest.label))
     }
     pub fn finish(&mut self) {
         for step in &mut self.steps {
@@ -104,5 +71,24 @@ impl Report {
                 step.state = State::Unconfirmed;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Report, State};
+
+    #[test]
+    fn newest_running_tool_wins_over_later_completed_steps() {
+        let mut report = Report::default();
+        report.merge("1".into(), "搜索".into(), State::Running, None);
+        report.merge("2".into(), "读取".into(), State::Running, None);
+        report.merge("3".into(), "完成".into(), State::Done, None);
+        assert_eq!(report.running_tools(), Some((2, "读取")));
+        report.merge("2".into(), "读取".into(), State::Failed, None);
+        assert_eq!(report.running_tools(), Some((1, "搜索")));
+        report.finish();
+        assert_eq!(report.running_tools(), None);
+        assert_eq!(report.steps[0].state, State::Unconfirmed);
     }
 }

@@ -1,42 +1,37 @@
-//! TurnForge owns dispatch and durable receipts. The ACP adapter owns the child.
+//! TurnForge owns delivery and receipts. GPUI gets coalesced updates and a single result.
+pub mod acp;
+pub mod dispatch;
+mod events;
+mod forms;
+mod native;
+use crate::interaction::{Approval, Controls, Form};
 use crate::report::{Report, Selection};
-use acp_client::{
-    OpenMode,
-    adapters::codex::{self, ToolActivity},
-};
+pub(crate) use forms::{AnswerPort, DecisionPort};
+pub(crate) use native::discover;
 use std::{
+    collections::VecDeque,
     path::PathBuf,
-    rc::Rc,
     sync::{Arc, Mutex},
-    thread,
-    time::Duration,
 };
-use tokio::{
-    runtime::Runtime,
-    sync::{mpsc, watch},
+use tokio::sync::mpsc;
+pub(crate) use turnforge::native::{Phase, TurnObserver};
+use turnforge::{
+    Harness, Key,
+    native::{
+        Agent, CancelHandle, ClientError, Error, Scope, Stop, Submission, codex, mcp::McpServer,
+    },
 };
-use turnforge::{Harness, Key, ports};
-
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("会话存储失败 · {0}")]
-    Storage(#[from] turnforge::Error),
-    #[error("Codex · {0}")]
-    Agent(#[from] acp_client::Error),
-    #[error("任务线程启动失败 · {0}")]
-    Worker(#[from] std::io::Error),
-}
-impl ports::RuntimeError for Error {
-    fn is_cancelled(&self) -> bool {
-        matches!(self, Self::Agent(acp_client::Error::Cancelled))
-    }
-}
 
 #[derive(Default)]
 pub struct Progress {
+    pub form: Option<Form>,
+    pub claimed: Option<String>,
     pub status: String,
     pub text: String,
     pub report: Option<Report>,
+    pub approval: Option<Approval>,
+    pub controls: Option<Controls>,
+    pub stop_note: Option<String>,
 }
 // Coalesce wakeups, never text. A synchronous Codex callback must not
 // block waiting for the UI, including when the window is closing.
@@ -45,8 +40,16 @@ struct Feed {
     pending: Arc<Mutex<Progress>>,
     wake: mpsc::Sender<()>,
     report: Arc<Mutex<Report>>,
+    cards: Arc<Mutex<VecDeque<forms::Card>>>,
 }
+
 impl Feed {
+    fn card(&self, card: forms::Card) {
+        let mut cards = self.cards.lock().unwrap();
+        cards.retain(|c| !c.closed());
+        cards.push_back(card);
+        let _ = self.wake.try_send(());
+    }
     fn observe(&self, change: impl FnOnce(&mut Report)) {
         let mut report = self.report.lock().unwrap();
         change(&mut report);
@@ -58,253 +61,292 @@ impl Feed {
     }
 }
 
-#[derive(Clone)]
-struct Engine {
-    io: Rc<Runtime>,
-    program: PathBuf,
-    cwd: PathBuf,
-    write: bool,
-    selection: Option<Selection>,
-    stop: watch::Receiver<bool>,
-    feed: Feed,
-}
-struct Session {
-    engine: Engine,
-    chat: codex::Conversation,
-}
-
-impl ports::Runtime for Engine {
-    type Error = Error;
-    type Session = Session;
-    fn profile(&self) -> &str {
-        "codex-app-server"
-    }
-    fn check_cancelled(&self) -> Result<(), Error> {
-        if *self.stop.borrow() {
-            return Err(acp_client::Error::Cancelled.into());
-        }
-        Ok(())
-    }
-    fn open(&self, resume: Option<&str>) -> Result<Session, Error> {
-        self.check_cancelled()?;
-        let feed = self.feed.clone();
-        let mut config = codex::Config::default().with_tool_events(move |event| {
-            if matches!(
-                event.activity,
-                ToolActivity::Started(_)
-                    | ToolActivity::Completed(_)
-                    | ToolActivity::PatchUpdated(_)
-            ) {
-                feed.observe(|r| r.record(event));
-            }
-        });
-        if let Some(choice) = &self.selection {
-            config.model = Some(choice.model.clone());
-            config.effort = choice.effort.clone();
-        }
-        config.program = self.program.clone();
-        config.limits.setup = Duration::from_secs(20);
-        config.limits.turn = Duration::from_secs(600);
-        config.sandbox = if self.write {
-            codex::Sandbox::WorkspaceWrite
-        } else {
-            codex::Sandbox::ReadOnly
-        };
-        // Never request escalation. Codex is confined to the selected sandbox.
-        config.approval = codex::ApprovalPolicy::Never;
-        let mode = resume.map_or(OpenMode::New, OpenMode::RestoreOnly);
-        let mut chat = self
-            .io
-            .block_on(codex::Conversation::open(config, &self.cwd, mode))?;
-        if let Some(choice) = &self.selection {
-            let result = self.io.block_on(async {
-                let mut candidates = chat
-                    .models()
-                    .await?
-                    .iter()
-                    .filter(|m| m.model == choice.model && !m.hidden);
-                let Some(_) = candidates.next() else {
-                    return Err(acp_client::Error::Configuration);
-                };
-                if candidates.next().is_some() {
-                    return Err(acp_client::Error::Configuration);
-                }
-                if let Some(level) = &choice.effort {
-                    chat.select_model(&choice.model, level).await?;
-                }
-                Ok(())
-            });
-            if let Err(e) = result {
-                self.io.block_on(chat.disconnect())?;
-                return Err(e.into());
-            }
-        }
-        self.feed.observe(|r| r.model = chat.model().into());
-        self.feed.update(|p| p.status = "正在处理".into());
-        Ok(Session {
-            engine: self.clone(),
-            chat,
-        })
-    }
-}
-
-impl ports::Session for Session {
-    type Error = Error;
-    fn id(&self) -> &str {
-        &self.chat.opened().id
-    }
-    fn run(&mut self, input: &str) -> Result<String, Error> {
-        let engine = &mut self.engine;
-        let mut out = String::new();
-        let mut events = self.chat.subscribe();
-        let result = engine.io.block_on(async {
-            let turn = self.chat.prompt_until(
-                input,
-                async {
-                    let _ = engine.stop.wait_for(|stopped| *stopped).await;
-                },
-                |chunk| {
-                    out.push_str(chunk);
-                    engine.feed.update(|p| p.text.push_str(chunk));
-                },
-            );
-            tokio::pin!(turn);
-            loop {
-                tokio::select! {
-                    result = &mut turn => break result,
-                    event = events.recv() => match event {
-                        Ok(acp_client::adapters::events::SessionEvent::Context { used, capacity }) if capacity > 0 => {
-                            engine.feed.observe(|r| r.context = Some((used, capacity)));
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break turn.await,
-                        _ => {}
-                    }
-                }
-            }
-        });
-        engine.feed.observe(|r| {
-            r.context = self.chat.context_usage().filter(|(_, cap)| *cap > 0);
-            r.finish();
-        });
-        result?;
-        // Verification happens after execution. A failed readback must never
-        // cause an already completed task to be sent again or lose its reply.
-        if engine.selection.is_some() && engine.io.block_on(self.chat.verify_selection()).is_err() {
-            engine.feed.observe(|r| r.verification_failed = true);
-        }
-        Ok(out)
-    }
-    fn close(self) -> Result<(), Error> {
-        self.engine.io.block_on(self.chat.disconnect())?;
-        Ok(())
-    }
-}
-
 pub struct Request {
+    pub attachment: Option<crate::attachment::Attachment>,
     pub db: PathBuf,
+    pub account: Option<String>,
     pub cwd: PathBuf,
     pub key: Key,
     pub program: PathBuf,
+    pub acp: Option<acp::Launch>,
+    pub servers: Vec<McpServer>,
     pub write: bool,
+    pub plan: bool,
     pub selection: Option<Selection>,
     pub input: String,
     pub id: String,
 }
 impl Request {
-    fn dispatch(self, stop: watch::Receiver<bool>, feed: Feed) -> Result<String, Error> {
-        let io = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let engine = Engine {
-            io: Rc::new(io),
-            program: self.program,
-            cwd: self.cwd,
-            write: self.write,
-            selection: self.selection,
-            stop,
-            feed,
-        };
-        Harness::open(self.db)?.ask(&self.key, &self.id, &self.input, &engine)
+    pub fn for_profile(
+        profile: &crate::profiles::Profile,
+        program: PathBuf,
+        db: PathBuf,
+        ws: &crate::store::Workspace,
+        topic: &str,
+        id: String,
+        input: String,
+    ) -> Self {
+        Self {
+            account: profile.account_for(topic),
+            acp: (!profile.native()).then(|| acp::Launch {
+                agent: profile.id.clone(),
+                builtin: profile.builtin.map(str::to_owned),
+                args: profile.args.clone(),
+                ..Default::default()
+            }),
+            cwd: ws.root.clone(),
+            key: ws.key(topic),
+            servers: profile.servers.clone(),
+            program,
+            db,
+            id,
+            input,
+            attachment: None,
+            plan: false,
+            write: false,
+            selection: None,
+        }
     }
-}
 
-pub struct Job {
-    stop: watch::Sender<bool>,
-    pending: Arc<Mutex<Progress>>,
-    join: Option<thread::JoinHandle<Result<String, Error>>>,
-}
-impl Job {
-    pub fn start(request: Request) -> std::io::Result<(Self, mpsc::Receiver<()>)> {
-        let (stop, cancel) = watch::channel(false);
-        let (wake, events) = mpsc::channel(1);
-        let pending = Arc::new(Mutex::new(Progress::default()));
-        let updates = Feed {
-            pending: pending.clone(),
-            wake,
-            report: Default::default(),
-        };
-        let join = thread::Builder::new()
-            .name("forge-turn".into())
-            .spawn(move || request.dispatch(cancel, updates))?;
-        Ok((
-            Self {
-                stop,
-                pending,
-                join: Some(join),
-            },
-            events,
-        ))
+    fn scope(&self) -> Scope<'_> {
+        self.account
+            .as_deref()
+            .map_or(Scope::LegacyForgeDesk, Scope::Account)
     }
-    pub fn cancel(&self) {
-        self.stop.send_replace(true);
+    pub fn enqueue(&self) -> Result<(), Error> {
+        if self.attachment.is_some() {
+            return Err(Error::QueueChanged);
+        }
+        let agent = self.agent()?;
+        dispatch::enqueue(&self.db, &self.key, agent.profile(), &self.id, &self.input)
     }
-    pub fn progress(&self) -> Progress {
-        std::mem::take(&mut *self.pending.lock().unwrap())
-    }
-    #[cfg(test)]
-    pub fn done(&self) -> bool {
-        self.join.as_ref().is_none_or(|j| j.is_finished())
-    }
-    pub fn finish(mut self) -> Result<String, String> {
-        self.join
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| "任务线程异常退出，请检查会话状态。".to_string())?
-            .map_err(|e| match e {
-                Error::Agent(acp_client::Error::Cancelled) => {
-                    "已停止。已经写入的文件会保留。".into()
-                }
-                Error::Agent(acp_client::Error::CancelUnconfirmed) => {
-                    "无法确认停止，请检查工作区和原 Codex 线程。".into()
-                }
-                Error::Agent(acp_client::Error::Configuration) => {
-                    "Codex 未接受当前配置，请刷新模型列表并检查工作区权限。".into()
-                }
-                Error::Agent(acp_client::Error::AuthenticationRequired) => {
-                    "请先在终端运行 codex login 登录。".into()
-                }
-                e => e.to_string(),
-            })
-    }
-}
-impl Drop for Job {
-    fn drop(&mut self) {
-        if let Some(join) = self.join.take() {
-            self.cancel();
-            let _ = join.join();
+    pub(crate) fn agent(&self) -> Result<Agent, Error> {
+        match &self.acp {
+            Some(launch) => launch.agent(self),
+            None => native::agent(self),
         }
     }
 }
 
-pub(crate) fn discover(program: PathBuf, cwd: PathBuf) -> anyhow::Result<Vec<codex::Model>> {
-    let mut config = codex::Config::default();
-    config.program = program;
-    config.limits.setup = Duration::from_secs(12);
-    let mut models = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(codex::list_models(&config, &cwd))?;
-    models.retain(|m| !m.hidden);
-    Ok(models)
+fn note(stop: Stop) -> String {
+    match stop {
+        Stop::EndTurn | Stop::Replay => "",
+        Stop::NoText => "智能体已结束本轮，未返回文本。",
+        Stop::Refusal => "智能体拒绝继续，本轮未进入其上下文。",
+        Stop::MaxTokens => "达到输出令牌上限，回复可能不完整。",
+        Stop::MaxTurnRequests => "达到本轮调用上限，任务可能未完成。",
+    }
+    .into()
+}
+fn explain(e: Error) -> String {
+    match e {
+        Error::Client(ClientError::Cancelled) | Error::Ledger(turnforge::Error::Cancelled) => {
+            "已停止。已经写入的文件会保留。".into()
+        }
+        Error::Client(ClientError::CancelUnconfirmed) => {
+            "无法确认停止，请检查工作区和原智能体会话。".into()
+        }
+        Error::Client(ClientError::UnsupportedBlock(_) | ClientError::UnconfirmedBlock(_)) => {
+            "当前智能体或模型未确认支持该附件，已停止发送。".into()
+        }
+        Error::Client(ClientError::Configuration) => {
+            "智能体未接受配置，请检查模型、会话设置与权限。".into()
+        }
+        Error::Client(ClientError::Disconnected) => "智能体连接失败或中断，请核对本轮回执。".into(),
+        Error::Client(ClientError::TimedOut | ClientError::IdleTimedOut) => {
+            "等待智能体响应超时，请核对回执和工作区变更。".into()
+        }
+        Error::Client(ClientError::TurnFailed) => "智能体报告本轮失败，请检查已产生的变更。".into(),
+        Error::Client(ClientError::SessionClosed) => "原会话连接已关闭，请先核对本轮回执。".into(),
+        Error::Client(ClientError::AuthenticationRequired) => "请先在终端登录当前智能体。".into(),
+        Error::QueueChanged => "待执行任务已变化，请重新检查队列。".into(),
+        Error::WorkerStopped => "任务线程异常退出，请检查会话状态。".into(),
+        e => e.to_string(),
+    }
+}
+
+#[derive(Clone)]
+pub struct Steering(codex::Steering);
+impl Steering {
+    pub async fn steer(&self, draft: &str) -> Result<(), ClientError> {
+        self.0.steer(draft).await
+    }
+}
+
+type Completion = Result<String, String>;
+pub struct Job {
+    pub steering: Option<Steering>,
+    phases: TurnObserver,
+    stop: CancelHandle,
+    pending: Arc<Mutex<Progress>>,
+    cards: Arc<Mutex<VecDeque<forms::Card>>>,
+    result: Arc<Mutex<Option<Completion>>>,
+    #[cfg(test)]
+    waiter: Option<std::thread::JoinHandle<()>>,
+}
+impl Job {
+    pub fn submit(
+        request: Request,
+        next: bool,
+        spawn: impl FnOnce(std::pin::Pin<Box<dyn Future<Output = ()> + Send>>),
+    ) -> Result<(Self, mpsc::Receiver<()>), Error> {
+        if request.cwd.as_os_str() != std::path::Path::new(request.key.parts()[0]).as_os_str() {
+            return Err(turnforge::Error::RuntimeMismatch.into());
+        }
+        if next && request.attachment.is_some() {
+            return Err(Error::QueueChanged);
+        }
+        let (wake, events) = mpsc::channel(1);
+        let feed = Feed {
+            pending: Default::default(),
+            report: Default::default(),
+            cards: Default::default(),
+            wake,
+        };
+        let claim = feed.clone();
+        let context = feed.clone();
+        let tools = feed.clone();
+        let interactions = feed.clone();
+        let text = feed.clone();
+        let label = request
+            .acp
+            .as_ref()
+            .map_or_else(|| "Codex".into(), |a| format!("ACP · {}", a.agent));
+        let agent = request
+            .agent()?
+            .with_stop_note(note)
+            .with_queue_claim(move |input| claim.update(|p| p.claimed = Some(input.into())))
+            .with_context(move |used, cap| context.observe(|r| r.context = Some((used, cap))))
+            .with_tool_events(move |event| tools.observe(|r| r.record(event)))
+            .with_interactions(move |card| forms::present(&interactions, card));
+        let submission = if next {
+            Submission::QueueHead
+        } else if let Some(media) = request.attachment {
+            Submission::Media {
+                text: request.input,
+                attachment: media.snapshot,
+            }
+        } else {
+            Submission::Text(request.input)
+        };
+        let worker = agent.start(
+            move || Harness::open(request.db),
+            request.key,
+            request.id,
+            submission,
+            move |chunk| text.update(|p| p.text.push_str(chunk)),
+        )?;
+        let mut phases = worker.observer();
+        let job = Self {
+            steering: worker.steering.clone().map(Steering),
+            phases: phases.clone(),
+            stop: worker.cancellation(),
+            pending: feed.pending.clone(),
+            cards: feed.cards.clone(),
+            result: Default::default(),
+            #[cfg(test)]
+            waiter: None,
+        };
+        let result = job.result.clone();
+        // The observer is read-only. Only finish() settles the desktop result.
+        // Keep draining after a window closes, without joining on the GPUI thread.
+        spawn(Box::pin(async move {
+            let observe = async {
+                while let Ok(phase) = phases.changed().await {
+                    if matches!(
+                        phase,
+                        Phase::Executing | Phase::WaitingForApproval | Phase::WaitingForInput
+                    ) {
+                        feed.observe(|r| r.model = label.clone());
+                        feed.update(|p| p.status = "正在处理".into());
+                    }
+                }
+            };
+            let (reply, ()) = tokio::join!(worker.finish(), observe);
+            *result.lock().unwrap() = Some(
+                reply
+                    .map(|reply| {
+                        if reply.stop != Stop::Replay {
+                            feed.observe(|r| {
+                                r.model = reply.model.unwrap_or(label);
+                                r.verification_failed = reply.verification_failed;
+                                r.usage = reply.usage.and_then(events::usage);
+                                r.finish();
+                            });
+                            feed.update(|p| {
+                                p.controls = reply.controls.map(Controls::read);
+                                if reply.stop != Stop::EndTurn {
+                                    p.stop_note = Some(note(reply.stop));
+                                }
+                            });
+                        }
+                        reply.output
+                    })
+                    .map_err(explain),
+            );
+        }));
+        Ok((job, events))
+    }
+    pub(crate) fn observer(&self) -> TurnObserver {
+        self.phases.clone()
+    }
+    pub fn cancel(&self) {
+        self.stop.cancel();
+    }
+    pub fn take_progress(&self, available: bool) -> Progress {
+        let mut update = std::mem::take(&mut *self.pending.lock().unwrap());
+        if available {
+            let mut cards = self.cards.lock().unwrap();
+            while let Some(card) = cards.pop_front() {
+                if card.closed() {
+                    continue;
+                }
+                match card {
+                    forms::Card::Form(f) => update.form = Some(f),
+                    forms::Card::Approval(a) => update.approval = Some(a),
+                }
+                break;
+            }
+        }
+        update
+    }
+    pub fn finish(self) -> Completion {
+        self.result
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| Err("未取得任务结果，请核对会话记录。".into()))
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel();
+        self.cards.lock().unwrap().clear();
+    }
+}
+
+#[cfg(test)]
+impl Job {
+    pub fn start(request: Request) -> Result<(Self, mpsc::Receiver<()>), Error> {
+        Self::launch(request, false)
+    }
+    pub fn launch(request: Request, next: bool) -> Result<(Self, mpsc::Receiver<()>), Error> {
+        let mut waiter = None;
+        let (mut job, events) = Self::submit(request, next, |future| {
+            waiter = Some(std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(future)
+            }));
+        })?;
+        job.waiter = waiter;
+        Ok((job, events))
+    }
+    pub fn done(&self) -> bool {
+        self.waiter.as_ref().is_some_and(|j| j.is_finished())
+    }
+    pub fn progress(&self) -> Progress {
+        self.take_progress(true)
+    }
 }

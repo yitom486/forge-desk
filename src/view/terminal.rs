@@ -147,6 +147,16 @@ impl Render for Terminal {
             .track_focus(&self.focus).on_key_down(cx.listener(Self::input))
             .child(h_flex().gap_2().child(icon(I::SquareTerminal,PEACH,19.))
                 .child(div().flex_1().truncate().child(self.root.display().to_string()))
+                .when(live || !screen.contents().is_empty(), |el| el.child(
+                    Button::new("copy-screen").outline().icon(I::Copy).label("复制当前屏")
+                        .tooltip("仅复制可见的终端文本，粘贴前请检查敏感信息")
+                        .on_click(cx.listener(|s,_,w,cx|{
+                            let text = s.parser.screen().rows(0,80).collect::<Vec<_>>().join("\n");
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.trim_end().to_owned()));
+                            s.notice = "已复制可见内容，粘贴前请检查敏感信息。".into();
+                            s.focus.focus(w,cx);
+                            cx.notify();
+                        }))))
                 .when(live,|el|el.child(Button::new("interrupt").outline().label("中断 Ctrl+C")
                     .on_click(cx.listener(|s,_,w,cx|{s.send(vec![3],cx);s.focus.focus(w,cx);})))
                     .child(Button::new("quit-shell").outline().label("结束终端").on_click(cx.listener(|s,_,_,cx|{
