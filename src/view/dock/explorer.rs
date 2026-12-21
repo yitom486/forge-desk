@@ -205,7 +205,7 @@ impl Render for Explorer {
                 .child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(palette().muted))
                         .child("只读预览 · 在独立编辑器中修改"),
                 );
             if let Some(editor) = &self.editor {
@@ -250,7 +250,7 @@ impl Render for Explorer {
             }
         }
         col.when_some(self.notice.clone(), |el, n| {
-            el.child(div().text_color(rgb(PEACH)).child(n))
+            el.child(div().text_color(rgb(palette().accent)).child(n))
         })
     }
 }

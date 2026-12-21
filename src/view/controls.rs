@@ -271,7 +271,7 @@ impl Render for Models {
                     div()
                         .truncate()
                         .max_w(px(108.))
-                        .text_color(rgb(PEACH))
+                        .text_color(rgb(palette().accent))
                         .text_size(px(12.))
                         .child(e),
                 )
@@ -337,7 +337,7 @@ impl Desk {
                 })
             })
             .label(title)
-            .child(icon(I::ChevronDown, DIM, 12.))
+            .child(icon(I::ChevronDown, palette().muted, 12.))
             .tooltip(if local {
                 "本地编辑器与 Git 可写"
             } else {

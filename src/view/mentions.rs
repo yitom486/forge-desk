@@ -17,7 +17,7 @@ fn query(value: &str, trigger: char) -> Option<&str> {
 }
 impl Desk {
     pub(crate) fn suggestions_changed(&mut self, cx: &mut Context<Self>) {
-        cx.notify();
+        self.notify_composer(cx);
         if query(&self.input.read(cx).value(), '@').is_none() {
             self.mentions.files = None;
             self.mentions.hint = None;
@@ -61,7 +61,7 @@ impl Desk {
                         s.mentions.files = Some(Vec::new());
                     }
                 }
-                cx.notify();
+                s.notify_composer(cx);
             });
         })
         .detach();

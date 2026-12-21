@@ -1,7 +1,7 @@
 //! Opt-in developer process replacement. Never run build commands for the
 //! user's selected workspace. Only watch the three build-time source roots.
 use super::*;
-use gpui_kit::component::WindowExt;
+use crate::restart::Resume;
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -107,66 +107,8 @@ impl Watch {
     }
 }
 
-#[derive(Debug, PartialEq)]
-struct Resume(Option<(PathBuf, String)>);
-
 fn idle(cx: &mut App) -> Option<Resume> {
-    if cx.windows().len() != 1 || cx.global::<view::Tasks>().any_running() {
-        return None;
-    }
-    let (handle, desk) = view::windows::<Desk>(cx).next()?;
-    if handle.update(cx, |_, w, cx| w.has_active_dialog(cx)).ok()? {
-        return None;
-    }
-    let s = desk.read(cx);
-    let library = cx.global::<Library>();
-    if s.job.is_some()
-        || s.form.is_some()
-        || s.agents.approval.is_some()
-        || s.agents.panel.is_some()
-        || s.workspace_panel
-        || s.find.is_some()
-        || s.queue.editing
-        || s.queue.steering
-        || !s.data.queued.is_empty()
-        || s.cancelling
-        || s.data.pending
-        || s.loading
-        || s.restoring
-        || s.picking
-        || s.dock.any_running(cx)
-        || s.loading_changes
-        || s.changes.is_some()
-        || s.confirm_commit.is_some()
-        || !s.commit.read(cx).value().is_empty()
-        || s.attachment.is_some()
-        || s.rename.is_some()
-        || s.backup.is_some()
-        || !s.drafts.is_empty()
-        || !s.question.is_empty()
-        || library.error.is_some()
-        || s.input.read(cx).is_composing()
-    {
-        return None;
-    }
-    let saved = s
-        .workspace
-        .as_ref()
-        .and_then(|ws| {
-            library
-                .drafts
-                .as_ref()
-                .map(|d| d.get(&ws.root, &s.selected))
-        })
-        .unwrap_or_default();
-    if s.input.read(cx).value().as_ref() != saved || s.draft_base != saved {
-        return None;
-    }
-    Some(Resume(
-        s.workspace
-            .as_ref()
-            .map(|ws| (ws.root.clone(), s.selected.clone())),
-    ))
+    restart::idle(cx, false)
 }
 
 fn restart(next: &Path, resume: Resume) -> io::Result<()> {
@@ -285,6 +227,10 @@ mod tests {
             );
             desk.update(cx, |s, _| s.workspace_panel = true);
             assert!(super::idle(cx).is_none());
+            assert!(crate::restart::idle(cx, true).is_some());
+            cx.update_global::<Library, _>(|lib, _| lib.saving = true);
+            assert!(crate::restart::idle(cx, true).is_none());
+            cx.update_global::<Library, _>(|lib, _| lib.saving = false);
             desk.update(cx, |s, _| {
                 s.workspace_panel = false;
                 s.queue.editing = true;

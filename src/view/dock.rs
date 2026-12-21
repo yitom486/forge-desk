@@ -27,7 +27,7 @@ pub(crate) struct Dock {
 }
 
 impl Dock {
-    #[cfg(feature = "dev-reload")]
+    #[cfg(any(feature = "dev-reload", all(windows, target_arch = "x86_64")))]
     pub(crate) fn any_running(&self, cx: &App) -> bool {
         self.terminals.values().any(|t| t.read(cx).running())
     }
@@ -98,7 +98,7 @@ impl Desk {
             }
             Pane::Terminal => {
                 self.dock.terminals.entry(root.clone()).or_insert_with(|| {
-                    let term = Terminal::new(root, 38, cx);
+                    let term = Terminal::new(root, cx);
                     cx.subscribe(&term, |_, _, _: &terminal::ShellChanged, cx| cx.notify())
                         .detach();
                     term
@@ -124,7 +124,7 @@ impl Desk {
                     .max_w(px(128.))
                     .truncate()
                     .text_size(px(12.))
-                    .text_color(rgb(DIM))
+                    .text_color(rgb(palette().muted))
                     .pr_2()
                     .child(ws.name()),
             );
@@ -153,19 +153,22 @@ impl Desk {
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(if self.report.running_tools().is_some() {
-                                    GREEN
+                                    palette().success
                                 } else {
-                                    DIM
+                                    palette().muted
                                 }))
                                 .child((self.report.omitted + self.report.steps.len()).to_string()),
                         )
                     })
-                    .when(active, |b| b.bg(rgb(CARD)).text_color(rgb(PEACH)))
+                    .when(active, |b| {
+                        b.bg(rgb(palette().surface))
+                            .text_color(rgb(palette().accent))
+                    })
                     .when(running, |b| {
                         b.child(
                             div()
                                 .text_size(px(11.))
-                                .text_color(rgb(GREEN))
+                                .text_color(rgb(palette().success))
                                 .child("运行中"),
                         )
                     })
@@ -189,10 +192,18 @@ impl Desk {
         row
     }
 
+    pub(super) fn side_panel_width(w: &Window) -> Pixels {
+        if w.viewport_size().width < px(1250.) {
+            px(320.)
+        } else {
+            (w.viewport_size().width * 0.28).min(px(512.))
+        }
+    }
+
     pub(super) fn side_panel(
         &self,
         pane: Pane,
-        w: &Window,
+        _w: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let root = &self.workspace.as_ref().unwrap().root;
@@ -202,21 +213,14 @@ impl Desk {
             Pane::Terminal => ("本机终端", "打开新的独立终端"),
             Pane::Changes => ("Git 变更", "进入完整审查"),
         };
-        let width = if w.viewport_size().width < px(1250.) {
-            px(320.)
-        } else {
-            (w.viewport_size().width * 0.28).min(px(512.))
-        };
         v_flex()
             .id("side-panel")
             .test_support()
-            .w(width)
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
             .min_h_0()
-            .bg(rgb(SIDE))
+            .bg(rgb(palette().sidebar))
             .border_l_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(palette().border))
             .track_focus(self.dock.focus.as_ref().unwrap())
             .child(
                 h_flex()
@@ -225,7 +229,7 @@ impl Desk {
                     .px_2()
                     .gap_1()
                     .border_b_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(palette().border))
                     .child(
                         div()
                             .pl_1()

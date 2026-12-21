@@ -103,7 +103,7 @@ impl Desk {
         v_flex()
             .gap_1()
             .text_size(px(12.))
-            .text_color(rgb(DIM))
+            .text_color(rgb(palette().muted))
             .child(
                 h_flex()
                     .gap_2()
@@ -112,9 +112,9 @@ impl Desk {
                             .size(px(6.))
                             .rounded_full()
                             .bg(rgb(if live && !self.cancelling {
-                                GREEN
+                                palette().success
                             } else {
-                                PEACH
+                                palette().accent
                             })),
                     )
                     .child(div().flex_1().min_w_0().truncate().child(status))
@@ -126,7 +126,7 @@ impl Desk {
                             .tooltip("定位当前提问和工具记录")
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.show_row(s.reading.rows.first(s.data.turns.len()));
-                                cx.notify();
+                                s.notify_timeline(cx);
                             })),
                     )
                     .when(live, |el| {

@@ -121,7 +121,8 @@ impl Render for Git {
                             .ghost()
                             .label(t.name)
                             .when(i == self.selected, |b| {
-                                b.bg(rgb(CARD)).text_color(rgb(PEACH))
+                                b.bg(rgb(palette().surface))
+                                    .text_color(rgb(palette().accent))
                             })
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.selected = i;
@@ -132,19 +133,23 @@ impl Render for Git {
             .when(tab.truncated, |el| {
                 el.child(
                     div()
-                        .text_color(rgb(PEACH))
+                        .text_color(rgb(palette().accent))
                         .child("内容已截断，统计仅含预览部分"),
                 )
             })
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(rgb(DIM))
+                    .text_color(rgb(palette().muted))
                     .child("本地快照 · 含已有修改 · 展开可完整审查"),
             );
         match &tab.body {
             Body::Diff(diff, summary) => col
-                .child(div().text_color(rgb(DIM)).child(summary.clone()))
+                .child(
+                    div()
+                        .text_color(rgb(palette().muted))
+                        .child(summary.clone()),
+                )
                 .child(
                     div().min_h_0().flex_1().w_full().child(
                         Diff::new(diff)

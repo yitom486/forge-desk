@@ -167,12 +167,15 @@ impl Desk {
                             })),
                     ),
             )
-            .child(div().text_size(px(12.)).text_color(rgb(DIM)).child(
-                self.window_note.clone().unwrap_or_else(|| {
-                    "仅记住本项目已保存的会话。恢复时跳过已打开和归档的会话，新窗口默认只读。"
-                        .into()
-                }),
-            ))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette().muted))
+                    .child(self.window_note.clone().unwrap_or_else(|| {
+                        "仅记住本项目已保存的会话。恢复时跳过已打开和归档的会话，新窗口默认只读。"
+                            .into()
+                    })),
+            )
     }
 }
 

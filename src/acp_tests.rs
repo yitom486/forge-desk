@@ -613,3 +613,125 @@ async fn chord_windows_can_leave_lag_and_observe_silent_replay() {
     assert_eq!(observer.snapshot(), Phase::Replayed);
     assert_eq!(events(), before);
 }
+
+#[test]
+#[ignore = "requires both local test peers"]
+fn pooled_codex_and_acp_skip_cold_start_and_preserve_safety() {
+    use crate::agent::{PoolConfig, SessionPool};
+    use std::time::Duration;
+
+    // 1. Codex multi-turn warm reuse + steering + replay + config switch.
+    let codex_dir = tempfile::tempdir().unwrap();
+    let cp = codex_dir.path();
+    fs::write(cp.join("mode"), "desk-read").unwrap();
+    let pool = SessionPool::new();
+    let codex_req = |id: &str, input: &str, write: bool| {
+        let mut r = request(cp, id, input, "ok");
+        r.acp = None;
+        r.program = fixture();
+        r.write = write;
+        r
+    };
+    assert_eq!(
+        done(
+            Job::start_pooled(codex_req("1", "early", false), &pool)
+                .unwrap()
+                .0
+        )
+        .unwrap(),
+        "abc"
+    );
+    // Silent replay leaves the warm connection intact.
+    assert_eq!(
+        done(
+            Job::start_pooled(codex_req("1", "early", false), &pool)
+                .unwrap()
+                .0
+        )
+        .unwrap(),
+        "abc"
+    );
+    // Turn 2 reuses the warm process and supports in-turn steering.
+    let j = Job::start_pooled(codex_req("2", "hold", false), &pool)
+        .unwrap()
+        .0;
+    let mut text = String::new();
+    wait_for(|| {
+        text.push_str(&j.progress().text);
+        text == "ready"
+    });
+    let s = j.steering.clone().unwrap();
+    let io = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    io.block_on(s.steer("clarify")).unwrap();
+    assert_eq!(done(j).unwrap(), "readycontinued");
+    // Turn 3 reuses the warm process again.
+    assert_eq!(
+        done(
+            Job::start_pooled(codex_req("3", "third", false), &pool)
+                .unwrap()
+                .0
+        )
+        .unwrap(),
+        "third"
+    );
+    let log = fs::read_to_string(cp.join("log")).unwrap();
+    assert_eq!(log.matches("initialize\n").count(), 1);
+    assert_eq!(log.matches("thread/start").count(), 1);
+    assert_eq!(log.matches("thread/resume").count(), 0);
+    assert_eq!(log.matches("turn/start").count(), 3);
+    assert_eq!(pool.stats().hits, 2);
+
+    // Changing write permission cleanly disconnects the warm process before reopening.
+    fs::write(cp.join("mode"), "desk-write").unwrap();
+    assert_eq!(
+        done(
+            Job::start_pooled(codex_req("4", "write-ok", true), &pool)
+                .unwrap()
+                .0
+        )
+        .unwrap(),
+        "write-ok"
+    );
+    let log = fs::read_to_string(cp.join("log")).unwrap();
+    assert_eq!(log.matches("initialize\n").count(), 2);
+    assert_eq!(log.matches("thread/resume").count(), 1);
+    pool.shutdown_and_wait(Duration::from_secs(2));
+
+    // 2. ACP multi-turn warm reuse with consecutive per-turn approvals + idle TTL expiry.
+    let acp_dir = tempfile::tempdir().unwrap();
+    let ap = acp_dir.path();
+    let acp_pool = SessionPool::with_config(PoolConfig {
+        idle_timeout: Duration::from_millis(200),
+        max_idle: 4,
+    });
+    let prompt = r#"{"toolCall":{"toolCallId":"a","title":"run","name":"run","rawInput":{"command":"test"}},"options":[{"name":"Always","optionId":"always","kind":"allow_always"},{"name":"Once","optionId":"yes","kind":"allow_once"},{"name":"No","optionId":"no","kind":"reject_once"}]}"#;
+    for (id, confirm, expected) in [("1", true, "yes"), ("2", false, "no")] {
+        let j = Job::start_pooled(request(ap, id, prompt, "policy"), &acp_pool)
+            .unwrap()
+            .0;
+        let mut card = None;
+        wait_for(|| {
+            card = j.progress().approval;
+            card.is_some()
+        });
+        let card = card.unwrap();
+        card.respond
+            .send(if confirm { card.allow } else { card.deny })
+            .unwrap();
+        assert_eq!(done(j).unwrap(), expected);
+    }
+    let log = fs::read_to_string(ap.join("events")).unwrap();
+    assert_eq!(log.matches("initialize").count(), 1);
+    assert_eq!(log.matches("session/new").count(), 1);
+    assert_eq!(log.matches("session/load").count(), 0);
+    assert_eq!(log.matches("session/prompt").count(), 2);
+    assert_eq!(acp_pool.stats().hits, 1);
+
+    // Wait for automatic idle reclamation and confirm clean shutdown.
+    wait_for(|| acp_pool.stats().idle == 0);
+    assert!(acp_pool.stats().evictions >= 1);
+    acp_pool.shutdown_and_wait(Duration::from_secs(2));
+}

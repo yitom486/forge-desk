@@ -87,7 +87,7 @@ impl Desk {
             .w_full()
             .gap_2()
             .text_size(px(13.))
-            .text_color(rgb(DIM))
+            .text_color(rgb(palette().muted))
             .when(available, |el| {
                 el.child(
                     Button::new("pin-baseline")
@@ -180,11 +180,11 @@ impl Desk {
                             changes::Group::Untracked => "未跟踪",
                         };
                         let (change, color) = match row.change {
-                            Change::Entered => ("组内新增", GREEN),
-                            Change::Changed => ("补丁变化", PEACH),
-                            Change::Left => ("移出分组", DIM),
-                            Change::PathOnly => ("仅路径相同", DIM),
-                            Change::Same => ("补丁相同", DIM),
+                            Change::Entered => ("组内新增", palette().success),
+                            Change::Changed => ("补丁变化", palette().accent),
+                            Change::Left => ("移出分组", palette().muted),
+                            Change::PathOnly => ("仅路径相同", palette().muted),
+                            Change::Same => ("补丁相同", palette().muted),
                         };
                         let untracked = group == changes::Group::Untracked;
                         Some(
@@ -194,7 +194,7 @@ impl Desk {
                                 .gap_2()
                                 .text_size(px(13.))
                                 .child(div().w(px(85.)).text_color(rgb(color)).child(change))
-                                .child(div().w(px(62.)).text_color(rgb(DIM)).child(label))
+                                .child(div().w(px(62.)).text_color(rgb(palette().muted)).child(label))
                                 .child(div().min_w_0().flex_1().truncate().child(path.clone()))
                                 .when(row.change != Change::Left, |el| {
                                     el.child(

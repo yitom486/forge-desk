@@ -129,8 +129,8 @@ impl Desk {
                 .gap_2()
                 .px_2()
                 .rounded_md()
-                .bg(rgb(SIDE))
-                .child(icon(I::FileText, DIM, 14.))
+                .bg(rgb(palette().sidebar))
+                .child(icon(I::FileText, palette().muted, 14.))
                 .child(
                     div()
                         .flex_1()

@@ -167,11 +167,11 @@ pub(super) fn patch(file: DiffFile) -> DiffFile {
 
 pub(crate) fn install_palette(cx: &mut App) {
     let style = &mut std::sync::Arc::make_mut(&mut Theme::global_mut(cx).highlight_theme).style;
-    style.editor_background = Some(rgb(INK).into());
-    style.editor_foreground = Some(rgb(FG).into());
-    style.editor_line_number = Some(rgb(0x929baa).into());
-    style.editor_active_line_number = Some(rgb(PEACH).into());
-    style.editor_active_line = Some(rgb(0x24272f).into());
+    style.editor_background = Some(rgb(palette().background).into());
+    style.editor_foreground = Some(rgb(palette().text).into());
+    style.editor_line_number = Some(rgb(palette().line_number).into());
+    style.editor_active_line_number = Some(rgb(palette().accent).into());
+    style.editor_active_line = Some(rgb(palette().active_line).into());
     let colors = &mut style.syntax;
     let Some(base) = colors.keyword else { return };
     let tint = |color| {
@@ -179,21 +179,21 @@ pub(crate) fn install_palette(cx: &mut App) {
         token.color = Some(rgb(color).into());
         Some(token)
     };
-    colors.keyword = tint(0xc5a6ff);
+    colors.keyword = tint(palette().keyword);
     colors.preproc = colors.keyword;
-    colors.function = tint(0x85c4ff);
-    colors.type_ = tint(0x74d8cf);
+    colors.function = tint(palette().function);
+    colors.type_ = tint(palette().type_name);
     colors.constructor = colors.type_;
-    colors.string = tint(0x9ad9a0);
-    colors.string_escape = tint(0xffcd88);
-    colors.comment = tint(0x96a3b9);
+    colors.string = tint(palette().string);
+    colors.string_escape = tint(palette().escape);
+    colors.comment = tint(palette().comment);
     colors.comment_doc = colors.comment;
-    colors.number = tint(PEACH);
+    colors.number = tint(palette().accent);
     colors.boolean = colors.number;
     colors.constant = colors.number;
-    colors.operator = tint(0xc1cbda);
-    colors.property = tint(0xa6d6ff);
-    colors.tag = tint(0xff94ab);
+    colors.operator = tint(palette().operator);
+    colors.property = tint(palette().property);
+    colors.tag = tint(palette().tag);
     Theme::sync_base(cx);
 }
 

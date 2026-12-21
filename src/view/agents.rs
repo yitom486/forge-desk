@@ -3,10 +3,23 @@ use crate::{
     interaction::{Approval, Choice, Controls},
     profiles::{self, Profile},
 };
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Panel {
     Agents,
     Settings,
+}
+
+#[derive(Default)]
+pub(crate) struct SessionAgentState {
+    pub controls: Controls,
+    pub choices: Vec<Choice>,
+    pub auto: bool,
+    pub ask: bool,
+    pub plan: bool,
+    pub approval: Option<Approval>,
+    pub stop_note: Option<String>,
+    pub agent_write: bool,
+    pub write: bool,
 }
 
 #[derive(Default)]
@@ -78,6 +91,33 @@ impl Agents {
         self.approval = None;
         self.stop_note = None;
     }
+    pub(crate) fn take_session(&mut self, agent_write: bool, write: bool) -> SessionAgentState {
+        self.probe = None;
+        self.panel = None;
+        SessionAgentState {
+            controls: std::mem::take(&mut self.controls),
+            choices: std::mem::take(&mut self.choices),
+            auto: std::mem::take(&mut self.auto),
+            ask: std::mem::take(&mut self.ask),
+            plan: std::mem::take(&mut self.plan),
+            approval: self.approval.take(),
+            stop_note: self.stop_note.take(),
+            agent_write,
+            write,
+        }
+    }
+    pub(crate) fn restore_session(&mut self, state: SessionAgentState) -> (bool, bool) {
+        self.probe = None;
+        self.panel = None;
+        self.controls = state.controls;
+        self.choices = state.choices;
+        self.auto = state.auto;
+        self.ask = state.ask;
+        self.plan = state.plan;
+        self.approval = state.approval;
+        self.stop_note = state.stop_note;
+        (state.agent_write, state.write)
+    }
 }
 
 impl Desk {
@@ -102,7 +142,7 @@ impl Desk {
             .ghost()
             .small()
             .disabled(locked || self.loading_changes)
-            .icon(icon(I::Cpu, PEACH, 16.))
+            .icon(icon(I::Cpu, palette().accent, 16.))
             .tooltip(self.profile().map_or_else(
                 || "管理智能体".to_owned(),
                 |p| format!("{} · {} · 管理智能体", p.label, p.protocol),
@@ -200,7 +240,7 @@ impl Desk {
                         .p_3()
                         .gap_2()
                         .rounded_lg()
-                        .bg(rgb(CARD))
+                        .bg(rgb(palette().surface))
                         .child(group.label.clone())
                         .child(row),
                 );
@@ -225,7 +265,7 @@ impl Desk {
         } else {
             body = body.gap_1();
             if let Some(err) = &self.agents.error {
-                body = body.child(div().text_color(rgb(PEACH)).child(err.clone()));
+                body = body.child(div().text_color(rgb(palette().accent)).child(err.clone()));
                 body = body.child("修正下方配置文件后，点击“重新检测本机”。");
             } else if let Some(hint) = self.agents.setup_hint(&self.selected) {
                 body = body.child(hint);
@@ -277,7 +317,7 @@ impl Desk {
                         div()
                             .pt_4()
                             .pb_1()
-                            .text_color(rgb(DIM))
+                            .text_color(rgb(palette().muted))
                             .text_size(px(12.))
                             .child("暂不可用"),
                     );
@@ -295,8 +335,8 @@ impl Desk {
                         .py_2()
                         .gap_1()
                         .border_b_1()
-                        .border_color(rgb(LINE))
-                        .when(active, |row| row.bg(rgb(CARD)).rounded_md())
+                        .border_color(rgb(palette().border))
+                        .when(active, |row| row.bg(rgb(palette().surface)).rounded_md())
                         .child(
                             h_flex()
                                 .gap_2()
@@ -310,7 +350,11 @@ impl Desk {
                                                 .gap_2()
                                                 .child(icon(
                                                     I::Cpu,
-                                                    if active { PEACH } else { DIM },
+                                                    if active {
+                                                        palette().accent
+                                                    } else {
+                                                        palette().muted
+                                                    },
                                                     16.,
                                                 ))
                                                 .child(
@@ -322,14 +366,14 @@ impl Desk {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_color(rgb(DIM))
+                                                        .text_color(rgb(palette().muted))
                                                         .text_size(px(12.))
                                                         .child(p.protocol),
                                                 )
                                                 .when(active, |row| {
                                                     row.child(
                                                         div()
-                                                            .text_color(rgb(PEACH))
+                                                            .text_color(rgb(palette().accent))
                                                             .text_size(px(12.))
                                                             .child("当前会话"),
                                                     )
@@ -337,7 +381,7 @@ impl Desk {
                                                 .when(p.server_count() > 0, |row| {
                                                     row.child(
                                                         div()
-                                                            .text_color(rgb(DIM))
+                                                            .text_color(rgb(palette().muted))
                                                             .text_size(px(12.))
                                                             .child(format!(
                                                                 "MCP {}",
@@ -350,7 +394,7 @@ impl Desk {
                                             col.child(
                                                 div()
                                                     .text_size(px(12.))
-                                                    .text_color(rgb(DIM))
+                                                    .text_color(rgb(palette().muted))
                                                     .truncate()
                                                     .child(path),
                                             )
@@ -397,17 +441,20 @@ impl Desk {
                                     )
                                 })
                                 .when(!p.selectable(), |row| {
-                                    row.child(div().text_size(px(12.)).text_color(rgb(DIM)).child(
-                                        if !p.enabled {
-                                            "暂不支持"
-                                        } else {
-                                            "未检测到"
-                                        },
-                                    ))
+                                    row.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(palette().muted))
+                                            .child(if !p.enabled {
+                                                "暂不支持"
+                                            } else {
+                                                "未检测到"
+                                            }),
+                                    )
                                 }),
                         )
                         .when_some(probe, |el, (_, text)| {
-                            el.child(div().text_color(rgb(DIM)).child(text.clone()))
+                            el.child(div().text_color(rgb(palette().muted)).child(text.clone()))
                         }),
                 );
             }
@@ -446,7 +493,9 @@ impl Desk {
                                 .disabled(self.agents.probing.is_some())
                                 .label("重新检测本机")
                                 .on_click(cx.listener(|s, _, w, cx| {
-                                    if s.agents.refresh(&s.selected, Agents::load()) {
+                                    let next = Agents::load();
+                                    s.sessions.invalidate_profiles(&s.agents.all, &next.all);
+                                    if s.agents.refresh(&s.selected, next) {
                                         s.session_models.clear();
                                         s.reset_models(w, cx);
                                         s.agent_write = false;
@@ -461,7 +510,7 @@ impl Desk {
                 el.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(palette().muted))
                         .child("外部 ACP 程序使用本机权限。检测能力会启动程序，不会发送消息。"),
                 )
             })
@@ -475,7 +524,7 @@ impl Desk {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_color(rgb(DIM))
+                                .text_color(rgb(palette().muted))
                                 .child(format!("ACP 与 MCP 配置 · {}", path.display())),
                         )
                         .child(

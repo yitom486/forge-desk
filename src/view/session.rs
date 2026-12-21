@@ -35,6 +35,51 @@ fn transcript_text(
 
 impl Desk {
     pub(super) fn copy_conversation(&self, cx: &Context<Self>) -> impl IntoElement {
+        if self.data.oldest_cursor.is_some() {
+            return Button::new("copy-conversation")
+                .small()
+                .ghost()
+                .icon(I::Copy)
+                .tooltip("复制整个会话 · 包含全部历史记录")
+                .accessibility_label("复制整个会话")
+                .disabled(self.loading)
+                .on_click(cx.listener(|s, _, _, cx| {
+                    let Some(ws) = s.workspace.clone() else {
+                        return;
+                    };
+                    let db = s.db.clone();
+                    let topic = s.selected.clone();
+                    let request = s.report_id.clone();
+                    let question = s.question.clone();
+                    let answer = s.partial.clone();
+                    let agent = s.agent_name();
+                    s.reading.copy_token = Default::default();
+                    let token = std::sync::Arc::downgrade(&s.reading.copy_token);
+                    let task = cx.background_spawn(async move {
+                        ws.load_all_turns(&db, &topic).map(|turns| {
+                            transcript_text(&turns, Some((&request, &question, &answer)), &agent)
+                        })
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let result = task.await;
+                        let _ = this.update(cx, |s, cx| {
+                            if token.strong_count() == 0 {
+                                return;
+                            }
+                            match result {
+                                Ok(text) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    s.notice = Some("已复制完整会话。".into());
+                                }
+                                Err(e) => s.notice = Some(format!("无法复制完整会话 · {e}")),
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }))
+                .into_any_element();
+        }
         let desk = cx.entity();
         gpui_kit::component::clipboard::Clipboard::new("copy-conversation")
             .small()
@@ -49,6 +94,7 @@ impl Desk {
                 )
                 .into()
             })
+            .into_any_element()
     }
 
     pub(super) fn session_note<'a>(&self, cx: &'a App) -> Option<&'a library::Label> {

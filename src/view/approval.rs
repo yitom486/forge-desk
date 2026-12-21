@@ -24,11 +24,11 @@ impl Desk {
             );
         }
         v_flex()
-            .bg(rgb(CARD))
+            .bg(rgb(palette().surface))
             .rounded_lg()
             .gap_2()
             .p_3()
-            .child(div().text_color(rgb(PEACH)).child(format!(
+            .child(div().text_color(rgb(palette().accent)).child(format!(
                 "{} 请求权限 · {}",
                 self.agent_name(),
                 a.title
@@ -45,7 +45,7 @@ impl Desk {
                 el.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(PEACH))
+                        .text_color(rgb(palette().accent))
                         .child("没有可完整核对的唯一单次许可，仅可拒绝。"),
                 )
             })

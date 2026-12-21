@@ -219,6 +219,7 @@ impl Project {
         let db = desk.db.clone();
         let options = window_options("ForgeDesk · 项目文件", cx);
         gpui_kit::open_window(options, cx, move |w, cx| {
+            crate::view::theme::watch(w);
             cx.new(|cx| {
                 let weak = cx.weak_entity();
                 w.on_window_should_close(cx, move |_, cx| {
@@ -657,7 +658,11 @@ pub(super) fn file_tree(
                     .gap_2()
                     .child(icon(
                         glyph,
-                        if entry.is_folder() { PEACH } else { DIM },
+                        if entry.is_folder() {
+                            palette().accent
+                        } else {
+                            palette().muted
+                        },
                         15.,
                     ))
                     .child(div().truncate().child(item.label.clone())),
@@ -684,8 +689,8 @@ impl Render for Project {
         });
         h_flex()
             .size_full()
-            .bg(rgb(INK))
-            .text_color(rgb(FG))
+            .bg(rgb(palette().background))
+            .text_color(rgb(palette().text))
             .text_size(px(14.))
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 let key = &e.keystroke;
@@ -729,13 +734,13 @@ impl Render for Project {
                     .h_full()
                     .w(px(if self.search.is_some() { 310. } else { 260. }))
                     .flex_shrink_0()
-                    .bg(rgb(SIDE))
+                    .bg(rgb(palette().sidebar))
                     .p_3()
                     .child(
                         h_flex()
                             .gap_2()
                             .h(px(40.))
-                            .child(icon(I::FolderOpen, PEACH, 17.))
+                            .child(icon(I::FolderOpen, palette().accent, 17.))
                             .child(
                                 div().truncate().flex_1().child(
                                     self.root
@@ -770,7 +775,7 @@ impl Render for Project {
                                     .flex_1()
                                     .icon(I::Folder)
                                     .label("文件")
-                                    .when(self.search.is_none(), |b| b.bg(rgb(LINE)))
+                                    .when(self.search.is_none(), |b| b.bg(rgb(palette().border)))
                                     .on_click(cx.listener(|s, _, w, cx| s.close_search(w, cx))),
                             )
                             .child(
@@ -785,7 +790,7 @@ impl Render for Project {
                                     } else {
                                         "Ctrl+Shift+F"
                                     })
-                                    .when(self.search.is_some(), |b| b.bg(rgb(LINE)))
+                                    .when(self.search.is_some(), |b| b.bg(rgb(palette().border)))
                                     .on_click(cx.listener(|s, _, w, cx| s.open_search(w, cx))),
                             ),
                     )
@@ -802,7 +807,12 @@ impl Render for Project {
                                 ),
                             )
                             .when(self.no_matches && !self.scanning, |el| {
-                                el.child(div().text_color(rgb(DIM)).p_2().child("没有匹配的文件"))
+                                el.child(
+                                    div()
+                                        .text_color(rgb(palette().muted))
+                                        .p_2()
+                                        .child("没有匹配的文件"),
+                                )
                             })
                             .child(div().min_h_0().flex_1().child(browser))
                     }),
@@ -820,11 +830,11 @@ impl Render for Project {
                             .px_4()
                             .gap_2()
                             .border_b_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(palette().border))
                             .child(div().truncate().flex_1().child(name))
                             .when_some(current, |el, b| el.child(self.language_menu(b, cx)))
                             .when(dirty, |el| {
-                                el.child(div().text_color(rgb(PEACH)).child("未保存"))
+                                el.child(div().text_color(rgb(palette().accent)).child("未保存"))
                             })
                             .when(!self.writable, |el| el.child("只读"))
                             .when(current.is_some(), |el| {
@@ -915,8 +925,8 @@ impl Render for Project {
                                 .px_4()
                                 .py_2()
                                 .gap_2()
-                                .bg(rgb(CARD))
-                                .text_color(rgb(PEACH))
+                                .bg(rgb(palette().surface))
+                                .text_color(rgb(palette().accent))
                                 .text_size(px(13.))
                                 .child(div().flex_1().child(note))
                                 .when(current.is_some_and(|b| b.disk == Disk::Changed), |row| {
@@ -943,8 +953,8 @@ impl Render for Project {
                                     .items_center()
                                     .justify_center()
                                     .gap_3()
-                                    .text_color(rgb(DIM))
-                                    .child(icon(I::FileText, PEACH, 32.))
+                                    .text_color(rgb(palette().muted))
+                                    .child(icon(I::FileText, palette().accent, 32.))
                                     .child(if self.scanning {
                                         "正在读取目录…"
                                     } else {
@@ -958,7 +968,7 @@ impl Render for Project {
                         el.child(
                             div()
                                 .p_3()
-                                .text_color(rgb(PEACH))
+                                .text_color(rgb(palette().accent))
                                 .child(self.message.clone()),
                         )
                     }),

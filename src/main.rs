@@ -14,11 +14,15 @@ mod preferences;
 use preferences::Preferences;
 mod profiles;
 mod report;
+#[cfg(any(feature = "dev-reload", all(windows, target_arch = "x86_64")))]
+mod restart;
 mod shell;
 mod store;
 #[cfg(test)]
 mod tests;
 mod turn;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod updates;
 mod view;
 use agent::{Job, Request};
 use gpui_kit::{
@@ -35,6 +39,24 @@ use std::{
 };
 use store::{Snapshot, Workspace};
 use uuid::Uuid;
+
+#[derive(Clone, Default)]
+struct AgentPool(agent::SessionPool);
+
+impl Global for AgentPool {}
+
+// The DB handoff owns at most one explicit submit. Navigation or a changed
+// draft cancels it, and a failed/unknown receipt never dispatches anything.
+#[derive(Default)]
+enum Handoff {
+    #[default]
+    Idle,
+    Refreshing,
+    Submit {
+        text: String,
+        media: Option<String>,
+    },
+}
 
 struct Desk {
     attachment: Option<attachment::Attachment>,
@@ -69,6 +91,8 @@ struct Desk {
     reply: Entity<TextViewState>,
     write: bool,
     job: Option<Job>,
+    task_serial: Option<usize>,
+    frames: turn::ProgressFrames,
     cancelling: bool,
     question: String,
     partial: String,
@@ -82,6 +106,8 @@ struct Desk {
     tool_view: view::ToolView,
     notice: Option<String>,
     loading: bool,
+    loading_older: bool,
+    handoff: Handoff,
     picking: bool,
     editors: Vec<WeakEntity<view::Project>>,
     changes: Option<view::Review>,
@@ -90,6 +116,8 @@ struct Desk {
     commit: Entity<InputState>,
     confirm_commit: Option<String>,
     git_notice: Option<String>,
+    views: view::Panes,
+    sessions: view::SessionCache,
 }
 
 impl Desk {
@@ -102,6 +130,8 @@ impl Desk {
         #[cfg(feature = "frame-profiler")]
         window.set_debug_frame_overlay_mode(DebugFrameOverlayMode::Full);
 
+        view::theme::watch(window);
+        cx.observe_self(|s, cx| s.notify_all_panes(cx)).detach();
         cx.observe_global::<Library>(|s, cx| {
             if cx.global::<Library>().drafts.is_none() {
                 s.draft_base.clear();
@@ -110,20 +140,32 @@ impl Desk {
             cx.notify();
         })
         .detach();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        cx.observe_global::<updates::State>(|_, cx| cx.notify())
+            .detach();
         cx.observe_global::<Preferences>(|_, cx| cx.notify())
             .detach();
         cx.observe_global::<view::Tasks>(|s, cx| s.watch_tasks(cx))
             .detach();
         cx.observe_global::<view::Finished>(|s, cx| {
             let finished = cx.global::<view::Finished>();
+            let finished_root = finished.root.clone();
+            let finished_topic = finished.topic.clone();
+            let finished_window = finished.window;
+            s.sessions.mark_workspace_dirty(&finished_root);
             if s.workspace
                 .as_ref()
-                .is_none_or(|ws| ws.root != finished.root)
+                .is_none_or(|ws| ws.root != finished_root)
             {
                 return;
             }
-            if s.job.is_none() && !s.loading && !s.queue.editing && s.window != finished.window {
-                s.reload(false, cx);
+            let other_session = s.window != finished_window || s.selected != finished_topic;
+            if s.job.is_none() && !s.loading && !s.queue.editing && other_session {
+                if s.is_scroll_active() {
+                    s.reading.deferred_reload = true;
+                } else {
+                    s.reload_silent(false, cx);
+                }
             }
             s.dock.task_finished(cx);
             cx.notify();
@@ -131,8 +173,10 @@ impl Desk {
         .detach();
         cx.on_release(|s, cx| {
             s.flush_draft(cx);
+            cx.update_global::<Library, _>(|lib, _| lib.finish_backup(&s.db));
             // Only an owning window has a Job. Observer tasks hold no controls.
             drop(s.job.take());
+            s.sessions.drop_all_jobs();
         })
         .detach();
         let input = cx.new(|cx| {
@@ -157,20 +201,18 @@ impl Desk {
         )
         .detach();
         cx.observe(&input, |s, _, cx| {
-            s.suggestions_changed(cx);
+            if let Handoff::Submit { text, .. } = &s.handoff
+                && s.input.read(cx).value().as_ref() != text.as_str()
+            {
+                s.handoff = Handoff::Refreshing;
+                s.notice = None;
+            }
+            s.on_input_changed(cx);
             if cx.global::<Library>().drafts.is_some()
                 && s.backup.is_none()
                 && s.input.read(cx).value().as_ref() != s.draft_base
             {
-                s.backup = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(500))
-                        .await;
-                    let _ = this.update(cx, |s, cx| {
-                        s.backup = None;
-                        s.flush_draft(cx);
-                    });
-                }));
+                s.schedule_draft_backup(Duration::from_millis(500), cx);
             }
         })
         .detach();
@@ -190,10 +232,13 @@ impl Desk {
             }
         })
         .detach();
+        let views = view::Panes::new(cx);
         let mut desk = Self {
             commit,
             confirm_commit: None,
             git_notice: None,
+            views,
+            sessions: view::SessionCache::default(),
             drafts: Default::default(),
             draft_base: String::new(),
             stashed_bases: Default::default(),
@@ -225,6 +270,8 @@ impl Desk {
             reply: cx.new(|cx| TextViewState::markdown("", cx)),
             write: false,
             job: None,
+            task_serial: None,
+            frames: Default::default(),
             cancelling: false,
             question: String::new(),
             partial: String::new(),
@@ -238,6 +285,8 @@ impl Desk {
             tool_view: Default::default(),
             notice: None,
             loading: false,
+            loading_older: false,
+            handoff: Handoff::Idle,
             picking: false,
             editors: Vec::new(),
             changes: None,
@@ -251,6 +300,36 @@ impl Desk {
         desk
     }
 
+    pub(crate) fn current_session_key(&self) -> Option<view::SessionKey> {
+        self.workspace
+            .as_ref()
+            .map(|ws| (ws.root.clone(), self.selected.clone()))
+    }
+
+    pub(crate) fn is_current_session(&self, key: &view::SessionKey) -> bool {
+        self.workspace
+            .as_ref()
+            .is_some_and(|ws| ws.root == key.0 && self.selected == key.1)
+    }
+
+    fn nav_blocked(&self) -> bool {
+        self.queue.editing || self.queue.steering || self.picking || self.loading_changes
+    }
+
+    pub(crate) fn focus_session(
+        &mut self,
+        root: &Path,
+        topic: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.as_ref().is_some_and(|ws| ws.root == root) {
+            self.select(topic, window, cx);
+        } else {
+            self.open_workspace(root, Some(topic), window, cx);
+        }
+    }
+
     fn set_workspace(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.open_workspace(path, None, window, cx);
     }
@@ -262,7 +341,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.job.is_some() {
+        if self.nav_blocked() {
             return;
         }
         match Workspace::open(path) {
@@ -284,6 +363,15 @@ impl Desk {
     ) {
         cx.update_global::<Preferences, _>(|prefs, _| prefs.opened(&ws.root, &self.db));
         self.stash_draft(cx);
+        let same_ws = self
+            .workspace
+            .as_ref()
+            .is_some_and(|old| old.root == ws.root);
+        let carried_sessions = if same_ws {
+            self.data.sessions.clone()
+        } else {
+            Vec::new()
+        };
         if let Some(old) = &self.workspace {
             self.last_topics
                 .insert(old.root.clone(), self.selected.clone());
@@ -292,15 +380,23 @@ impl Desk {
             self.last_topics
                 .get(&ws.root)
                 .filter(|id| !cx.global::<Library>().archived(&ws.root, id))
-                .filter(|id| cx.global::<view::Tasks>().active(&ws.root, id).is_none())
+                .filter(|id| {
+                    cx.global::<view::Tasks>()
+                        .active(&ws.root, id)
+                        .is_none_or(|(win, _)| win == self.window)
+                })
                 .cloned()
                 .unwrap_or_else(|| self.next_topic())
         });
-        if self
-            .workspace
-            .as_ref()
-            .is_none_or(|old| old.root != ws.root)
-        {
+        if same_ws && self.selected == topic {
+            self.workspace_panel = false;
+            self.close_review(cx);
+            self.agents.panel = None;
+            cx.notify();
+            return;
+        }
+        self.park_current_session(cx);
+        if !same_ws {
             self.review_base = None;
             self.dock.change_workspace(cx);
         }
@@ -311,7 +407,7 @@ impl Desk {
             i.set_placeholder("筛选标题或智能体", window, cx);
             i.set_value("", window, cx);
         });
-        self.show_topic(topic, window, cx);
+        self.show_topic_with_sessions(topic, carried_sessions, window, cx);
     }
 
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -325,7 +421,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.job.is_some() || self.picking || self.loading {
+        if self.nav_blocked() {
             return;
         }
         self.picking = true;
@@ -362,6 +458,33 @@ impl Desk {
         cx.notify();
     }
 
+    fn schedule_draft_backup(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.backup = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |s, cx| {
+                s.backup = None;
+                // Keep disk writes off active scroll frames; retry shortly once scrolling settles.
+                if s.is_scroll_active() {
+                    s.schedule_draft_backup(Duration::from_millis(200), cx);
+                } else {
+                    s.flush_draft(cx);
+                }
+            });
+        }));
+    }
+
+    pub(crate) fn flush_deferred_after_scroll(&mut self, cx: &mut Context<Self>) {
+        if self.reading.deferred_reload
+            && !self.is_scroll_active()
+            && self.job.is_none()
+            && !self.loading
+            && !self.queue.editing
+        {
+            self.reading.deferred_reload = false;
+            self.reload_silent(false, cx);
+        }
+    }
+
     fn flush_draft(&mut self, cx: &mut App) {
         if cx.global::<Library>().drafts.is_some() {
             self.save_text(self.input.read(cx).value().to_string(), cx);
@@ -382,10 +505,10 @@ impl Desk {
             return;
         }
         self.draft_base = text.clone();
-        cx.update_global::<Library, _>(|lib, _| {
+        cx.update_global::<Library, _>(|lib, cx| {
             if let Some(drafts) = &mut lib.drafts {
                 drafts.put(&ws.root, &self.selected, text);
-                lib.save(&self.db);
+                lib.backup(&self.db, cx);
             }
         });
     }
@@ -413,8 +536,78 @@ impl Desk {
         }
     }
 
+    fn park_current_session(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.current_session_key() else {
+            return;
+        };
+        // Never cache an incomplete cold load as a warm entry.
+        if self.loading
+            && matches!(self.handoff, Handoff::Idle)
+            && self.job.is_none()
+            && self.data.turns.is_empty()
+            && self.question.is_empty()
+        {
+            self.reading.load_token = Default::default();
+            self.loading = false;
+            return;
+        }
+        if matches!(self.handoff, Handoff::Submit { .. }) {
+            self.notice = None;
+        }
+        let mut pending_completed_reload =
+            !matches!(std::mem::take(&mut self.handoff), Handoff::Idle);
+        let mut dirty_db = self.loading || self.reading.deferred_reload || pending_completed_reload;
+        if let Some(completed) = self.reading.finish_after_drain.take() {
+            self.flush_revealed(cx);
+            dirty_db = true;
+            pending_completed_reload = completed;
+        }
+        let scroll_anchor = self.transcript_list.logical_scroll_top();
+        let follow_tail = self.transcript_list.is_following_tail();
+        self.reading.prepare_for_park();
+        // Honor the safety invariant: queued follow-ups always pause on session switch.
+        self.queue.paused = true;
+        let agent = self.agents.take_session(self.agent_write, self.write);
+        self.agent_write = false;
+        self.write = false;
+        self.loading = false;
+        self.loading_older = false;
+        let empty_reply = cx.new(|cx| TextViewState::markdown("", cx));
+        let parked = view::ParkedSession {
+            data: std::mem::take(&mut self.data),
+            reading: std::mem::take(&mut self.reading),
+            scroll_anchor,
+            follow_tail,
+            reply: std::mem::replace(&mut self.reply, empty_reply),
+            job: self.job.take(),
+            task_serial: self.task_serial.take(),
+            cancelling: std::mem::take(&mut self.cancelling),
+            question: std::mem::take(&mut self.question),
+            partial: std::mem::take(&mut self.partial),
+            status: std::mem::take(&mut self.status),
+            turn_bar: std::mem::take(&mut self.turn_bar),
+            report: std::mem::take(&mut self.report),
+            report_id: std::mem::take(&mut self.report_id),
+            tool_view: std::mem::take(&mut self.tool_view),
+            form: self.form.take(),
+            queue: std::mem::take(&mut self.queue),
+            agent,
+            notice: self.notice.take(),
+            dirty_db,
+            pending_completed_reload,
+            cold_pack: Default::default(),
+            last_used: 0,
+        };
+        let needs_bg_reload = pending_completed_reload && parked.job.is_none();
+        self.sessions.park(key.clone(), parked);
+        self.sessions.compact_cold_tier(cx);
+        if needs_bg_reload {
+            self.reload_parked_after_finish(key, cx);
+        }
+    }
+
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_some() {
+        if self.nav_blocked() {
             return;
         }
         if self.selected == id {
@@ -425,10 +618,22 @@ impl Desk {
             return;
         }
         self.stash_draft(cx);
-        self.show_topic(id, window, cx);
+        let carried_sessions = self.data.sessions.clone();
+        self.park_current_session(cx);
+        self.show_topic_with_sessions(id, carried_sessions, window, cx);
     }
 
     fn show_topic(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_topic_with_sessions(id, Vec::new(), window, cx);
+    }
+
+    fn show_topic_with_sessions(
+        &mut self,
+        id: String,
+        carried_sessions: Vec<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.backup = None;
         self.rename = None;
         self.commit.update(cx, |i, cx| i.set_value("", window, cx));
@@ -457,34 +662,110 @@ impl Desk {
         self.workspace_panel = false;
         self.attachment = None;
         self.mentions = Default::default();
-        self.queue = Default::default();
-        self.agents.reset();
         self.close_review(cx);
-        self.write = false;
         self.history.locate = false;
         self.history.archived = self
             .workspace
             .as_ref()
             .is_some_and(|ws| cx.global::<Library>().archived(&ws.root, &id));
-        self.selected = id;
-        self.report = report::Report::default();
-        self.tool_view = Default::default();
-        self.agent_write = false;
-        self.reset_models(window, cx);
-        self.turn_bar = Default::default();
-        self.question = String::new();
-        self.partial = String::new();
-        self.notice = if conflict {
+        self.selected = id.clone();
+        self.find = None;
+
+        let switch_notice = if conflict {
             Some("其他窗口已修改这份草稿，当前文字仅保留在本窗口。".into())
         } else {
             had_attachment.then(|| "切换后，请重新选择需要发送的附件。".into())
         };
-        self.data = Snapshot::default();
-        self.find = None;
-        self.reading = Default::default();
-        self.transcript_list.reset(0);
-        self.reply = cx.new(|cx| TextViewState::markdown("", cx));
-        self.reload(false, cx);
+
+        let warm = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| self.sessions.take(&(ws.root.clone(), id)));
+        if let Some(mut parked) = warm {
+            // Merge any newly discovered session titles from the same workspace so the sidebar never flickers.
+            if !carried_sessions.is_empty() {
+                let known: std::collections::HashSet<_> = parked
+                    .data
+                    .sessions
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .collect();
+                let unseen: Vec<_> = carried_sessions
+                    .into_iter()
+                    .filter(|(id, _)| !known.contains(id.as_str()))
+                    .collect();
+                parked.data.sessions.extend(unseen);
+            }
+            self.data = parked.data;
+            self.reading = parked.reading;
+            self.reply = parked.reply;
+            self.job = parked.job;
+            self.task_serial = parked.task_serial;
+            self.cancelling = parked.cancelling;
+            self.question = parked.question;
+            self.partial = parked.partial;
+            self.status = parked.status;
+            self.turn_bar = parked.turn_bar;
+            self.report = parked.report;
+            self.report_id = parked.report_id;
+            self.tool_view = parked.tool_view;
+            self.form = parked.form;
+            self.queue = parked.queue;
+            let (agent_write, write) = self.agents.restore_session(parked.agent);
+            self.agent_write = agent_write;
+            self.write = write;
+            self.notice = switch_notice.or(parked.notice);
+            self.loading = false;
+            self.loading_older = false;
+            self.reset_models(window, cx);
+            if !view::ParkedSession::restore_cold(
+                parked.cold_pack,
+                self,
+                parked.scroll_anchor,
+                parked.follow_tail,
+                parked.dirty_db,
+                cx,
+            ) {
+                self.restore_warm_list(parked.scroll_anchor, parked.follow_tail);
+                // Catch up any text that streamed into `self.partial` while this session was parked.
+                if self.reading.has_uncommitted(self.partial.len()) {
+                    self.flush_revealed(cx);
+                    if parked.follow_tail {
+                        self.transcript_list.set_follow_mode(FollowMode::Tail);
+                    }
+                }
+                if parked.dirty_db && self.job.is_none() {
+                    self.reload_silent(parked.pending_completed_reload, cx);
+                }
+            }
+        } else {
+            self.queue = Default::default();
+            self.agents.reset();
+            self.write = false;
+            self.agent_write = false;
+            self.report = report::Report::default();
+            self.report_id = String::new();
+            self.tool_view = Default::default();
+            self.turn_bar = Default::default();
+            self.job = None;
+            self.task_serial = None;
+            self.cancelling = false;
+            self.form = None;
+            self.question = String::new();
+            self.partial = String::new();
+            self.status = String::new();
+            self.notice = switch_notice;
+            self.data = Snapshot {
+                sessions: carried_sessions,
+                ..Snapshot::default()
+            };
+            self.reading = Default::default();
+            self.loading_older = false;
+            self.transcript_list.reset(0);
+            self.reply = cx.new(|cx| TextViewState::markdown("", cx));
+            self.reset_models(window, cx);
+            self.reload(false, cx);
+        }
         self.input.update(cx, |i, cx| {
             i.set_value(draft, window, cx);
             i.focus(window, cx);
@@ -492,19 +773,139 @@ impl Desk {
         cx.notify();
     }
 
-    fn reload(&mut self, completed: bool, cx: &mut Context<Self>) {
+    pub(crate) fn reload_parked_after_finish(
+        &mut self,
+        key: view::SessionKey,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(parked) = self.sessions.get_mut(&key) else {
+            return;
+        };
+        let db = self.db.clone();
+        let previous = parked.data.turns.clone();
+        let token = std::sync::Arc::downgrade(&parked.reading.load_token);
+        let request = parked.report_id.clone();
+        let limit = previous.len().max(store::HOT_TAIL_TURNS) + 1;
+        let (root, topic) = key.clone();
+        let task = cx.background_spawn(async move {
+            let ws = Workspace::open(&root)?;
+            ws.load_tail(&db, &topic, limit).map(|data| {
+                let keep = view::Reading::unchanged_prefix(&previous, &data.turns);
+                let suffix = &data.turns[keep..];
+                let references = view::Reading::index_references(suffix);
+                let parts = suffix
+                    .iter()
+                    .map(|turn| view::AnswerParts::from_source(&turn.output))
+                    .collect::<Vec<_>>();
+                (data, keep, references, parts)
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok((data, keep, references, parts))) = Ok::<_, ()>(task.await) else {
+                return;
+            };
+            let _ = this.update(cx, |s, cx| {
+                if let Some(parked) = s.sessions.get_mut(&key)
+                    && token.ptr_eq(&std::sync::Arc::downgrade(&parked.reading.load_token))
+                    && parked.report_id == request
+                    && parked.pending_completed_reload
+                    && parked.job.is_none()
+                {
+                    parked.apply_reloaded(data, keep, references, parts, true, cx);
+                    s.sessions.compact_cold_tier(cx);
+                    s.notify_sidebar(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn load_older_turns(&mut self, limit: usize, cx: &mut Context<Self>) {
+        if self.loading || self.loading_older {
+            return;
+        }
+        let Some(before) = self.data.oldest_cursor else {
+            return;
+        };
         let Some(ws) = self.workspace.clone() else {
             return;
         };
         let db = self.db.clone();
         let id = self.selected.clone();
-        self.loading = true;
+        self.loading_older = true;
+        let token = std::sync::Arc::downgrade(&self.reading.load_token);
+        let task = cx.background_spawn(async move {
+            ws.load_older_page(&db, &id, before, limit)
+                .map(|(page, timeline)| {
+                    let references = view::Reading::index_references(&page.turns);
+                    let parts = page
+                        .turns
+                        .iter()
+                        .map(|turn| view::AnswerParts::from_source(&turn.output))
+                        .collect::<Vec<_>>();
+                    (page, timeline, references, parts)
+                })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                if token.strong_count() == 0 {
+                    return;
+                }
+                s.loading_older = false;
+                match result {
+                    Ok((page, timeline, references, parts)) => {
+                        std::sync::Arc::make_mut(&mut s.data.timeline).extend(timeline);
+                        s.prepend_older_turns(page, references, parts);
+                        if s.find.is_some() {
+                            let locate = std::mem::take(&mut s.history.locate);
+                            s.refresh_find(locate, cx);
+                        }
+                        s.reveal_task(cx);
+                    }
+                    Err(e) => {
+                        s.notice = Some(format!("无法加载更早记录 · {e}"));
+                    }
+                }
+                s.notify_timeline(cx);
+            });
+        })
+        .detach();
+        self.notify_timeline(cx);
+    }
+
+    fn reload(&mut self, completed: bool, cx: &mut Context<Self>) {
+        self.reload_with_mode(completed, true, cx);
+    }
+
+    fn reload_silent(&mut self, completed: bool, cx: &mut Context<Self>) {
+        self.reload_with_mode(completed, false, cx);
+    }
+
+    fn reload_with_mode(&mut self, completed: bool, show_loading: bool, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.clone() else {
+            return;
+        };
+        let db = self.db.clone();
+        let id = self.selected.clone();
+        if completed {
+            self.handoff = Handoff::Refreshing;
+        } else if !matches!(self.handoff, Handoff::Idle) {
+            return;
+        }
+        if show_loading {
+            self.loading = true;
+        }
+        let owner = self.window;
+        let request = self.report_id.clone();
+        self.loading_older = false;
         // A stale load must never apply its prefix offsets to another topic.
         self.reading.load_token = Default::default();
         let token = std::sync::Arc::downgrade(&self.reading.load_token);
         let previous = self.data.turns.clone();
+        let limit = previous.len().max(store::HOT_TAIL_TURNS) + usize::from(completed);
         let task = cx.background_spawn(async move {
-            ws.load(&db, &id).map(|data| {
+            ws.load_tail(&db, &id, limit).map(|data| {
                 let keep = view::Reading::unchanged_prefix(&previous, &data.turns);
                 let suffix = &data.turns[keep..];
                 let references = view::Reading::index_references(suffix);
@@ -522,8 +923,18 @@ impl Desk {
                     return;
                 }
                 s.loading = false;
+                let handoff = std::mem::take(&mut s.handoff);
+                if matches!(handoff, Handoff::Submit { .. }) {
+                    s.notice = None;
+                }
                 match result {
                     Ok((data, keep, references, parts)) => {
+                        // A silent refresh must never clobber a new turn started while it was in flight.
+                        if s.job.is_some() || s.report_id != request {
+                            s.data.sessions = data.sessions;
+                            s.notify_sidebar(cx);
+                            return;
+                        }
                         if completed {
                             s.reading.finish_stream(
                                 &data.turns,
@@ -535,6 +946,7 @@ impl Desk {
                             // streaming buffer capacity for the window lifetime.
                             s.question = String::new();
                             s.partial = String::new();
+                            s.reading.reset_drip_after_reload();
                             s.reply = cx.new(|cx| TextViewState::markdown("", cx));
                         }
                         s.data = data;
@@ -549,6 +961,29 @@ impl Desk {
                         s.reveal_task(cx);
                         if completed {
                             s.next(cx);
+                            if let Handoff::Submit { text, media } = handoff {
+                                let desk = cx.weak_entity();
+                                cx.defer(move |cx| {
+                                    if token.strong_count() == 0 {
+                                        return;
+                                    }
+                                    let _ = owner.update(cx, |_, window, cx| {
+                                        let _ = desk.update(cx, |s, cx| {
+                                            use gpui_kit::component::WindowExt as _;
+                                            if !window.has_active_dialog(cx)
+                                                && s.input.read(cx).value().as_ref()
+                                                    == text.as_str()
+                                                && s.attachment.as_ref().map(|a| a.receipt(""))
+                                                    == media
+                                                && !s.input.read(cx).is_composing()
+                                                && !s.data.pending
+                                            {
+                                                s.send(window, cx);
+                                            }
+                                        });
+                                    });
+                                });
+                            }
                         } else if !s.data.queued.is_empty() {
                             s.queue.paused = true;
                         }
@@ -630,29 +1065,34 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
     #[cfg(feature = "dev-reload")]
     let watching = args.next_if(|s| s == "--dev-watch").is_some();
+    #[cfg(not(feature = "dev-reload"))]
+    let watching = false;
+    let updated = !watching && args.next_if(|s| s == "--after-update").is_some();
     let path = args.next().map(PathBuf::from);
-    #[cfg(feature = "dev-reload")]
-    let resume = watching
+    let resume = (watching || updated)
         .then(|| args.next())
         .flatten()
         .and_then(|s| s.into_string().ok());
-    #[cfg(not(feature = "dev-reload"))]
-    let resume: Option<String> = None;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
-            view::syntax::install_palette(cx);
+            cx.set_global(Preferences::load(&db));
+            view::theme::install(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
+                    if let Some(pool) = cx.try_global::<AgentPool>() {
+                        pool.0.shutdown_and_wait(Duration::from_millis(500));
+                    }
                     cx.quit()
                 }
             })
             .detach();
             cx.set_global(Library::load(&db));
-            cx.set_global(Preferences::load(&db));
             cx.set_global(view::Tasks::default());
+            cx.set_global(AgentPool::default());
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            updates::init(cx, watching);
             open_desk(db, path, resume, cx);
             #[cfg(feature = "dev-reload")]
             if watching {

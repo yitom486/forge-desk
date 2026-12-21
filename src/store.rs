@@ -29,6 +29,11 @@ pub fn fresh_id() -> String {
         .as_millis();
     format!("{ms:020}-{}", Uuid::new_v4())
 }
+/// Initial hot-tail window loaded when opening a conversation from SQLite.
+pub const HOT_TAIL_TURNS: usize = 36;
+/// Number of older turns fetched per incremental upward pagination step.
+pub const OLDER_PAGE_TURNS: usize = 36;
+
 #[derive(Clone)]
 pub struct Workspace {
     pub root: PathBuf,
@@ -55,7 +60,11 @@ impl Workspace {
             .unwrap_or(&self.scope)
             .to_owned()
     }
+    #[cfg(test)]
     pub fn load(&self, db: &Path, selected: &str) -> Result<Snapshot> {
+        self.load_tail(db, selected, HOT_TAIL_TURNS)
+    }
+    pub fn load_tail(&self, db: &Path, selected: &str, limit: usize) -> Result<Snapshot> {
         let store = Harness::open(db)?;
         let mut titles = store
             .summaries(&self.scope, "local", Channel::Topic)?
@@ -69,10 +78,14 @@ impl Workspace {
                 .or_insert_with(|| "未完成的任务".to_owned());
         }
         let sessions = titles.into_iter().rev().collect();
-        let turns = store.history(&self.key(selected))?;
+        let page = store.history_page(&self.key(selected), None, limit)?;
+        let timeline = load_timeline(&store, &self.key(selected), &page.turns)?;
         Ok(Snapshot {
+            timeline: std::sync::Arc::new(timeline),
             sessions,
-            turns: std::sync::Arc::new(turns),
+            turns: std::sync::Arc::new(page.turns),
+            total_turns: page.total,
+            oldest_cursor: page.next_before,
             pending: pending
                 .iter()
                 .any(|p| p.name == selected && !matches!(p.state, turnforge::State::Queued)),
@@ -83,13 +96,42 @@ impl Workspace {
                 .collect(),
         })
     }
+    pub fn load_older_page(
+        &self,
+        db: &Path,
+        selected: &str,
+        before: i64,
+        limit: usize,
+    ) -> Result<(turnforge::HistoryPage, Timeline)> {
+        let store = Harness::open(db)?;
+        let key = self.key(selected);
+        let page = store.history_page(&key, Some(before), limit)?;
+        let timeline = load_timeline(&store, &key, &page.turns)?;
+        Ok((page, timeline))
+    }
+    pub fn load_all_turns(&self, db: &Path, selected: &str) -> Result<Vec<Turn>> {
+        Ok(Harness::open(db)?.history(&self.key(selected))?)
+    }
+}
+
+pub(crate) type Timeline = std::collections::HashMap<String, turnforge::TurnParts>;
+
+fn load_timeline(store: &Harness, key: &Key, turns: &[Turn]) -> Result<Timeline> {
+    let requests = turns
+        .iter()
+        .map(|turn| turn.request.as_str())
+        .collect::<Vec<_>>();
+    Ok(store.turn_parts(key, &requests)?)
 }
 
 #[derive(Default)]
 pub struct Snapshot {
+    pub timeline: std::sync::Arc<Timeline>,
     pub queued: Vec<String>,
     pub sessions: Vec<(String, String)>,
     pub turns: std::sync::Arc<Vec<Turn>>,
+    pub total_turns: usize,
+    pub oldest_cursor: Option<i64>,
     pub pending: bool,
 }
 

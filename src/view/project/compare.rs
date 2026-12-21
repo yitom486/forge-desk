@@ -186,9 +186,9 @@ impl Project {
                 .w_full()
                 .px_2()
                 .gap_2()
-                .bg(rgb(CARD))
+                .bg(rgb(palette().surface))
                 .text_size(px(13.))
-                .text_color(rgb(DIM))
+                .text_color(rgb(palette().muted))
         };
         let pane = || resizable_panel().size_range(px(180.)..Pixels::MAX);
         let body = || div().flex_1().min_h_0().w_full().overflow_hidden();

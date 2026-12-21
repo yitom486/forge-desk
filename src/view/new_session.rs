@@ -120,7 +120,12 @@ impl Draft {
 fn field(label: &'static str, control: impl IntoElement) -> impl IntoElement {
     v_flex()
         .gap_1()
-        .child(div().text_color(rgb(DIM)).text_size(px(12.)).child(label))
+        .child(
+            div()
+                .text_color(rgb(palette().muted))
+                .text_size(px(12.))
+                .child(label),
+        )
         .child(control)
 }
 impl Render for Draft {
@@ -151,7 +156,7 @@ impl Render for Draft {
             .when(self.profile(cx).is_none(), |el| {
                 el.child(
                     div()
-                        .text_color(rgb(PEACH))
+                        .text_color(rgb(palette().accent))
                         .child("请先在智能体管理中检测程序或配置 ACP。"),
                 )
             })
@@ -159,7 +164,7 @@ impl Render for Draft {
                 el.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(palette().muted))
                         .child("模型由智能体提供，收到会话选项后可调整。外部程序使用本机权限。"),
                 )
             })
@@ -219,7 +224,7 @@ impl Render for Draft {
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(rgb(DIM))
+                    .text_color(rgb(palette().muted))
                     .child(if native {
                         if self.ask {
                             "Codex 申请额外权限时，可核对请求并仅允许本次或拒绝。"
@@ -231,7 +236,7 @@ impl Render for Draft {
                     }),
             )
             .when_some(self.error.clone(), |el, e| {
-                el.child(div().text_color(rgb(PEACH)).child(e))
+                el.child(div().text_color(rgb(palette().accent)).child(e))
             })
     }
 }
@@ -255,7 +260,7 @@ impl Desk {
     ) {
         if w.has_active_dialog(cx)
             || self.picking
-            || (!separate && (self.job.is_some() || self.queue.editing || self.queue.steering))
+            || (!separate && (self.queue.editing || self.queue.steering || self.loading_changes))
         {
             return;
         }
@@ -432,7 +437,7 @@ impl Desk {
                     })
                     .detach_and_log_err(cx);
                 } else {
-                    if s.job.is_some() || s.queue.editing || s.queue.steering {
+                    if s.queue.editing || s.queue.steering || s.loading_changes {
                         return false;
                     }
                     s.install_session(config, w, cx);

@@ -54,7 +54,7 @@ impl Desk {
             )
             .child(
                 div()
-                    .text_color(rgb(DIM))
+                    .text_color(rgb(palette().muted))
                     .child("只打开受信任的目录。移除记录会保留文件和会话。"),
             );
         let mut list = v_flex()
@@ -64,7 +64,12 @@ impl Desk {
             .min_h_0()
             .gap_2();
         if prefs.recent.is_empty() {
-            list = list.child(div().py_4().text_color(rgb(DIM)).child("还没有打开过项目"));
+            list = list.child(
+                div()
+                    .py_4()
+                    .text_color(rgb(palette().muted))
+                    .child("还没有打开过项目"),
+            );
         }
         for (i, root) in prefs.recent.iter().enumerate() {
             let current = self.workspace.as_ref().is_some_and(|ws| ws.root == *root);
@@ -95,11 +100,15 @@ impl Desk {
                     .flex_shrink_0()
                     .gap_2()
                     .p_3()
-                    .bg(rgb(CARD))
+                    .bg(rgb(palette().surface))
                     .rounded_lg()
                     .child(icon(
                         I::FolderOpen,
-                        if current { GREEN } else { PEACH },
+                        if current {
+                            palette().success
+                        } else {
+                            palette().accent
+                        },
                         18.,
                     ))
                     .child(
@@ -111,7 +120,7 @@ impl Desk {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_color(rgb(DIM))
+                                    .text_color(rgb(palette().muted))
                                     .text_size(px(12.))
                                     .child(full.clone()),
                             ),
@@ -119,7 +128,7 @@ impl Desk {
                     .when(drafts > 0, |el| {
                         el.child(
                             div()
-                                .text_color(rgb(PEACH))
+                                .text_color(rgb(palette().accent))
                                 .text_size(px(12.))
                                 .child(format!("{drafts} 份草稿")),
                         )
@@ -176,19 +185,43 @@ impl Desk {
                 el.child(self.window_group(ws, cx))
             })
             .when_some(prefs.error.clone(), |el, e| {
-                el.child(div().text_color(rgb(PEACH)).child(e))
+                el.child(div().text_color(rgb(palette().accent)).child(e))
             })
             .child(
                 div()
                     .pt_3()
                     .border_t_1()
-                    .border_color(rgb(LINE))
-                    .text_color(rgb(DIM))
+                    .border_color(rgb(palette().border))
+                    .text_color(rgb(palette().muted))
                     .child("应用偏好"),
-            );
+            )
+            .child({
+                use crate::preferences::Appearance;
+                let mut choices = h_flex().gap_1();
+                for (id, label, mode) in [
+                    ("theme-system", "跟随系统", Appearance::System),
+                    ("theme-light", "浅色", Appearance::Light),
+                    ("theme-dark", "深色", Appearance::Dark),
+                ] {
+                    choices = choices.child(
+                        Button::new(id)
+                            .small()
+                            .outline()
+                            .label(label)
+                            .when(prefs.appearance == mode, |b| {
+                                b.icon(icon(I::Check, palette().success, 14.))
+                            })
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.update_preferences(cx, |p| p.appearance = mode);
+                                theme::apply(mode, w.appearance(), cx);
+                            })),
+                    );
+                }
+                h_flex().justify_between().child("外观").child(choices)
+            });
         panel = panel
             .when_some(lib.error.clone(), |el, e| {
-                el.child(div().text_color(rgb(PEACH)).child(e))
+                el.child(div().text_color(rgb(palette().accent)).child(e))
             })
             .child(
                 h_flex()
@@ -235,7 +268,7 @@ impl Desk {
                         .small()
                         .outline()
                         .w(px(76.))
-                        .when(enabled, |b| b.icon(icon(I::Check, GREEN, 14.)))
+                        .when(enabled, |b| b.icon(icon(I::Check, palette().success, 14.)))
                         .label(if enabled { "开启" } else { "关闭" })
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.update_preferences(cx, |p| {
@@ -248,6 +281,57 @@ impl Desk {
                             })
                         })),
                 ),
+            );
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(state) = cx.try_global::<updates::State>() {
+            let (status, action) = state.label();
+            panel = panel.child(
+                h_flex()
+                    .gap_2()
+                    .child(format!("ForgeDesk {}", env!("CARGO_PKG_VERSION")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgb(if matches!(state, updates::State::Failed(_)) {
+                                palette().danger
+                            } else {
+                                palette().muted
+                            }))
+                            .child(status.clone()),
+                    )
+                    .when(!matches!(state, updates::State::Disabled), |row| {
+                        row.child(
+                            Button::new("startup-update-check")
+                                .small()
+                                .ghost()
+                                .label("启动检查")
+                                .tooltip(if prefs.check_updates {
+                                    "已开启，点击关闭启动检查"
+                                } else {
+                                    "点击开启启动检查"
+                                })
+                                .when(prefs.check_updates, |b| {
+                                    b.icon(icon(I::Check, palette().success, 14.))
+                                })
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.update_preferences(cx, |p| p.check_updates = !p.check_updates)
+                                })),
+                        )
+                    })
+                    .when_some(action, |row, (action, label)| {
+                        row.child(
+                            Button::new("update-action")
+                                .small()
+                                .outline()
+                                .label(label)
+                                .tooltip(status)
+                                .on_click(move |_, _, cx| updates::run(action, cx)),
+                        )
+                    }),
             );
         }
         panel

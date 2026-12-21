@@ -75,12 +75,20 @@ impl Desk {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().text_color(rgb(DIM)).child(format!("{:02}", ix + 1)))
+                            .child(
+                                div()
+                                    .text_color(rgb(palette().muted))
+                                    .child(format!("{:02}", ix + 1)),
+                            )
                             .child(div().flex_1().min_w_0().child(f.label.clone()))
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(rgb(if f.required { PEACH } else { DIM }))
+                                    .text_color(rgb(if f.required {
+                                        palette().accent
+                                    } else {
+                                        palette().muted
+                                    }))
                                     .child(if f.required { "必填" } else { "选填" }),
                             ),
                     )
@@ -95,12 +103,12 @@ impl Desk {
             .p_5()
             .w_full()
             .max_w(px(790.))
-            .child(div().text_color(rgb(PEACH)).child(format!(
+            .child(div().text_color(rgb(palette().accent)).child(format!(
                 "{name} 请求输入 · 答案将发送给当前智能体，请勿填写凭据。"
             )))
             .child(rows.child(div().h(px(4.))))
             .when_some(view.error.clone(), |el, e| {
-                el.child(div().text_color(rgb(PEACH)).child(e))
+                el.child(div().text_color(rgb(palette().accent)).child(e))
             })
             .child(
                 h_flex()

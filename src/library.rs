@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::Write, path::Path};
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Label {
     // A confirmed session exists locally before TurnForge has a first turn.
@@ -15,7 +15,7 @@ pub struct Label {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Library {
     labels: BTreeMap<String, BTreeMap<String, Label>>,
@@ -28,6 +28,10 @@ pub struct Library {
     pub error: Option<String>,
     #[serde(skip)]
     broken: bool,
+    #[serde(skip)]
+    revision: std::sync::Arc<std::sync::Mutex<u64>>,
+    #[serde(skip)]
+    pub(crate) saving: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,26 +122,90 @@ impl Library {
             labels.remove(id);
         }
     }
+    fn next_revision(&self) -> u64 {
+        let mut revision = self.revision.lock().unwrap();
+        *revision += 1;
+        *revision
+    }
+
+    fn persist(&self, db: &Path, revision: u64) -> anyhow::Result<()> {
+        if *self.revision.lock().unwrap() != revision {
+            return Ok(());
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(db.parent().unwrap_or(Path::new(".")))?;
+        serde_json::to_writer(&mut tmp, self)?;
+        tmp.flush()?;
+        // A later edit (including disabling backup) must win over a slower writer.
+        let current = self.revision.lock().unwrap();
+        if *current == revision {
+            tmp.persist(db.with_file_name("local-sessions.json"))?;
+        }
+        Ok(())
+    }
+
     pub fn save(&mut self, db: &Path) {
         if self.broken {
             return;
         }
-        let save = || -> anyhow::Result<()> {
-            let mut tmp = tempfile::NamedTempFile::new_in(db.parent().unwrap_or(Path::new(".")))?;
-            serde_json::to_writer(&mut tmp, &self)?;
-            tmp.flush()?;
-            tmp.persist(db.with_file_name("local-sessions.json"))?;
-            Ok(())
-        };
-        self.error = save()
+        self.saving = false;
+        self.error = self
+            .persist(db, self.next_revision())
             .err()
             .map(|_| "会话设置保存失败，磁盘可能仍有旧备份。".into());
+    }
+
+    pub fn finish_backup(&mut self, db: &Path) {
+        if self.saving {
+            self.save(db);
+        }
+    }
+
+    pub fn backup(&mut self, db: &Path, cx: &mut gpui_kit::App) {
+        use gpui_kit::{AppContext, BorrowAppContext};
+        if self.broken {
+            return;
+        }
+        let revision = self.next_revision();
+        self.saving = true;
+        let snapshot = self.clone();
+        let db = db.to_owned();
+        let task = cx.background_spawn(async move { snapshot.persist(&db, revision) });
+        cx.spawn(async move |cx| {
+            let result = task.await;
+            cx.update(|cx| {
+                cx.update_global::<Library, _>(|lib, _| {
+                    if *lib.revision.lock().unwrap() == revision {
+                        lib.saving = false;
+                        lib.error = result
+                            .err()
+                            .map(|_| "草稿备份失败，磁盘可能仍有旧备份。".into());
+                    }
+                });
+            });
+        })
+        .detach();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn older_backup_cannot_restore_removed_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.sqlite");
+        let mut lib = Library {
+            drafts: Some(Default::default()),
+            ..Default::default()
+        };
+        let rev = lib.next_revision();
+        let snapshot = lib.clone();
+        lib.drafts = None;
+        lib.save(&db);
+        snapshot.persist(&db, rev).unwrap();
+        assert!(Library::load(&db).drafts.is_none());
+    }
+
     #[test]
     fn labels_and_opt_in_drafts_survive_restart_without_touching_history() {
         let tmp = tempfile::tempdir().unwrap();

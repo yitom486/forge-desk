@@ -15,10 +15,10 @@ pub(crate) struct ToolView {
 
 fn status(state: State) -> (&'static str, u32) {
     match state {
-        State::Running => ("进行中", PEACH),
-        State::Failed => ("失败或拒绝", 0xff9890),
-        State::Unconfirmed => ("结果未确认", PEACH),
-        State::Done => ("已完成", GREEN),
+        State::Running => ("进行中", palette().accent),
+        State::Failed => ("失败或拒绝", palette().danger),
+        State::Unconfirmed => ("结果未确认", palette().accent),
+        State::Done => ("已完成", palette().success),
     }
 }
 
@@ -182,7 +182,7 @@ fn tool_row(number: usize, step: &Step, inline: bool) -> impl IntoElement {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_color(rgb(FG))
+                .text_color(rgb(palette().text))
                 .child(step.label.clone()),
         )
         .when_some(step.files, |el, n| el.child(format!("{n} 个文件")))
@@ -203,9 +203,11 @@ impl Desk {
             Button::new("usage-details")
                 .small()
                 .ghost()
-                .text_color(rgb(DIM))
+                .text_color(rgb(palette().muted))
                 .label(label)
-                .when(!live, |b| b.child(icon(I::ChevronRight, DIM, 12.)))
+                .when(!live, |b| {
+                    b.child(icon(I::ChevronRight, palette().muted, 12.))
+                })
                 .tooltip(tip)
                 .on_click(move |_, w, cx| {
                     desk.update(cx, |s, cx| {
@@ -237,14 +239,14 @@ impl Desk {
             .p_3()
             .gap_3()
             .text_size(px(12.))
-            .text_color(rgb(DIM))
+            .text_color(rgb(palette().muted))
             .when(
                 !report.model.is_empty() && report.model != self.agent_name(),
                 |el| {
                     el.child(
                         div()
                             .truncate()
-                            .text_color(rgb(FG))
+                            .text_color(rgb(palette().text))
                             .child(report.model.clone()),
                     )
                 },
@@ -261,7 +263,7 @@ impl Desk {
                         .child(
                             Progress::new("context")
                                 .small()
-                                .color(rgb(GREEN))
+                                .color(rgb(palette().success))
                                 .accessibility_label("上下文占用")
                                 .value((100. * used as f64 / limit as f64).min(100.) as f32),
                         )
@@ -293,7 +295,7 @@ impl Desk {
                                 h_flex()
                                     .justify_between()
                                     .child(label)
-                                    .child(div().text_color(rgb(FG)).child(n))
+                                    .child(div().text_color(rgb(palette().text)).child(n))
                             }))
                             .when(
                                 self.native()
@@ -319,11 +321,11 @@ impl Desk {
             .child(
                 h_flex()
                     .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(palette().border))
                     .pt_3()
                     .child(
                         div()
-                            .text_color(rgb(FG))
+                            .text_color(rgb(palette().text))
                             .child(format!("工具调用 · {total}")),
                     )
                     .child(div().flex_1())
@@ -348,7 +350,9 @@ impl Desk {
                             .small()
                             .ghost()
                             .label(label)
-                            .when(view.mode == mode, |b| b.bg(rgb(CARD)).text_color(rgb(FG)))
+                            .when(view.mode == mode, |b| {
+                                b.bg(rgb(palette().surface)).text_color(rgb(palette().text))
+                            })
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.tool_view.mode = mode;
                                 s.tool_view.through = None;
@@ -446,9 +450,9 @@ impl Desk {
             .pl_3()
             .gap_2()
             .border_l_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(palette().border))
             .text_size(px(12.))
-            .text_color(rgb(DIM))
+            .text_color(rgb(palette().muted))
             .children(
                 report
                     .steps
@@ -464,7 +468,8 @@ impl Desk {
                     .child(link(Filter::All, "all-calls", "查看全部"))
                     .when(issues, |el| {
                         el.child(
-                            link(Filter::Issues, "issue-calls", "只看异常").text_color(rgb(PEACH)),
+                            link(Filter::Issues, "issue-calls", "只看异常")
+                                .text_color(rgb(palette().accent)),
                         )
                     }),
             )
@@ -490,7 +495,7 @@ impl Desk {
         Button::new("activity")
             .small()
             .ghost()
-            .text_color(rgb(DIM))
+            .text_color(rgb(palette().muted))
             .icon(if self.tool_view.expanded {
                 I::ChevronDown
             } else {
@@ -500,9 +505,7 @@ impl Desk {
             .tooltip("展开或收起最近三次工具调用")
             .on_click(move |_, _, cx| {
                 desk.update(cx, |s, cx| {
-                    s.tool_view.expanded = !s.tool_view.expanded;
-                    s.remeasure_header(ix);
-                    cx.notify();
+                    s.toggle_inline_tools(ix, cx);
                 })
             })
     }

@@ -2,12 +2,8 @@ use super::*;
 use gpui_kit::component::input::Input;
 impl Desk {
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let locked = self.job.is_some()
-            || self.loading_changes
-            || self.picking
-            || self.loading
-            || self.queue.editing
-            || self.queue.steering;
+        let locked =
+            self.loading_changes || self.picking || self.queue.editing || self.queue.steering;
         let ws = self.workspace.as_ref();
         let mut projects = cx.global::<Preferences>().recent.clone();
         if let Some(ws) = ws {
@@ -15,12 +11,10 @@ impl Desk {
             projects.insert(0, ws.root.clone());
         }
         v_flex()
-            .w(px(242.))
-            .flex_shrink_0()
-            .h_full()
-            .bg(rgb(SIDE))
+            .size_full()
+            .bg(rgb(palette().sidebar))
             .border_r_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(palette().border))
             .child(
                 h_flex()
                     .px_3()
@@ -64,7 +58,7 @@ impl Desk {
                     .mt_2()
                     .px_3()
                     .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(palette().border))
                     .pt_2()
                     .child(
                         h_flex()
@@ -86,6 +80,17 @@ impl Desk {
                             .child(div().flex_1())
                             .when(ws.is_some(), |el| {
                                 el.child(
+                                    Button::new("switcher")
+                                        .small()
+                                        .ghost()
+                                        .icon(I::SquareTerminal)
+                                        .tooltip("快速切换 · Ctrl / ⌘ Shift P")
+                                        .disabled(locked)
+                                        .on_click(
+                                            cx.listener(|s, _, w, cx| s.open_switcher(w, cx)),
+                                        ),
+                                )
+                                .child(
                                     Button::new("search-sessions")
                                         .small()
                                         .ghost()
@@ -146,25 +151,29 @@ impl Desk {
                                         } else {
                                             I::ChevronRight
                                         },
-                                        DIM,
+                                        palette().muted,
                                         12.,
                                     ))
                                     .child(icon(
                                         if expanded { I::FolderOpen } else { I::Folder },
-                                        if active { FG } else { DIM },
+                                        if active {
+                                            palette().text
+                                        } else {
+                                            palette().muted
+                                        },
                                         16.,
                                     ))
                                     .disabled(locked)
                                     .tooltip(full)
                                     .child(div().flex_1().truncate().child(title.clone()))
                                     .when(!active && self.dock.running(&path, cx), |b| {
-                                        b.child(icon(I::SquareTerminal, GREEN, 14.))
+                                        b.child(icon(I::SquareTerminal, palette().success, 14.))
                                     })
                                     .when(active, |b| {
                                         b.child(
                                             div()
                                                 .text_size(px(11.))
-                                                .text_color(rgb(DIM))
+                                                .text_color(rgb(palette().muted))
                                                 .child("当前"),
                                         )
                                     })
@@ -180,6 +189,8 @@ impl Desk {
                                                 s.history.collapsed = false;
                                             } else {
                                                 s.history.collapsed = !s.history.collapsed;
+                                                s.notify_sidebar(cx);
+                                                return;
                                             }
                                             cx.notify();
                                         }
@@ -208,7 +219,7 @@ impl Desk {
             .child(
                 h_flex()
                     .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(palette().border))
                     .px_3()
                     .py_2()
                     .child(
@@ -240,9 +251,12 @@ impl Desk {
             )
     }
 
-    fn workspace_sessions(&self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn session_rows<'a>(
+        &'a self,
+        current: &'a str,
+        cx: &'a App,
+    ) -> Vec<drafts::Row<'a>> {
         let ws = self.workspace.as_ref();
-        let query = self.session_filter.read(cx).value().trim().to_lowercase();
         let mut rows = ws
             .map(|ws| self.drafts.rows(&ws.root, &self.data.sessions))
             .unwrap_or_default();
@@ -260,7 +274,6 @@ impl Desk {
                 }
             }
         }
-        let current = self.input.read(cx).value();
         if !current.is_empty() && ws.is_some() && self.job.is_none() && !self.loading {
             if let Some(row) = rows.iter_mut().find(|r| r.id == self.selected) {
                 row.draft = true;
@@ -281,6 +294,17 @@ impl Desk {
                 title: "新会话",
                 draft: false,
             });
+        }
+        if let Some(ws) = ws {
+            for (topic, title) in self.sessions.active_titles(&ws.root) {
+                if known.insert(topic) {
+                    rows.push(drafts::Row {
+                        id: topic,
+                        title,
+                        draft: false,
+                    });
+                }
+            }
         }
         if let Some(labels) = labels {
             for (id, note) in labels {
@@ -313,6 +337,16 @@ impl Desk {
                 !self.data.turns.is_empty() || row.id != self.selected,
             )
         });
+        rows
+    }
+
+    fn workspace_sessions(&self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = self.workspace.as_ref();
+        let current = self.input.read(cx).value();
+        let mut rows = self.session_rows(&current, cx);
+        let query = self.session_filter.read(cx).value().trim().to_lowercase();
+        let labels = ws.and_then(|ws| cx.global::<Library>().labels(&ws.root));
+        let pinned = |id: &str| labels.and_then(|m| m.get(id)).is_some_and(|n| n.pinned);
         let archived = |id: &str| labels.and_then(|m| m.get(id)).is_some_and(|l| l.archived);
         let count = rows.iter().filter(|r| archived(r.id)).count();
         rows.retain(|r| archived(r.id) == self.history.archived);
@@ -331,7 +365,7 @@ impl Desk {
             .ml_4()
             .pl_1()
             .border_l_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(palette().border))
             .py_1()
             .child(
                 h_flex()
@@ -339,7 +373,7 @@ impl Desk {
                     .mb_1()
                     .justify_between()
                     .text_size(px(12.))
-                    .text_color(rgb(DIM))
+                    .text_color(rgb(palette().muted))
                     .child(if self.history.archived {
                         "已归档"
                     } else {
@@ -370,7 +404,8 @@ impl Desk {
                                 .small()
                                 .ghost()
                                 .when(self.history.full, |b| {
-                                    b.bg(rgb(CARD)).text_color(rgb(PEACH))
+                                    b.bg(rgb(palette().surface))
+                                        .text_color(rgb(palette().accent))
                                 })
                                 .label("全文")
                                 .tooltip("切换标题筛选与正文查找 (Ctrl/⌘+K)")
@@ -400,19 +435,23 @@ impl Desk {
                     .flex_shrink_0()
                     .gap_1()
                     .when(rows.is_empty(), |el| {
-                        el.child(div().p_2().text_color(rgb(DIM)).text_size(px(13.)).child(
-                            if self.loading {
-                                "正在读取会话…"
-                            } else if let Some(status) = self.history.status {
-                                status
-                            } else if !query.is_empty() {
-                                "没有匹配的会话"
-                            } else if self.history.archived {
-                                "暂无归档"
-                            } else {
-                                "暂无会话"
-                            },
-                        ))
+                        el.child(
+                            div()
+                                .p_2()
+                                .text_color(rgb(palette().muted))
+                                .text_size(px(13.))
+                                .child(if self.loading {
+                                    "正在读取会话…"
+                                } else if let Some(status) = self.history.status {
+                                    status
+                                } else if !query.is_empty() {
+                                    "没有匹配的会话"
+                                } else if self.history.archived {
+                                    "暂无归档"
+                                } else {
+                                    "暂无会话"
+                                }),
+                        )
                     })
                     .children(rows.into_iter().enumerate().map(|(ix, row)| {
                         let id = row.id;
@@ -425,7 +464,10 @@ impl Desk {
                             Some((window, phase)) if window != self.window => {
                                 format!("{phase} · 打开任务窗口")
                             }
-                            Some((_, phase)) => format!("{phase} · 当前任务"),
+                            Some((_, phase)) if id == self.selected => {
+                                format!("{phase} · 当前任务")
+                            }
+                            Some((_, phase)) => format!("{phase} · 后台运行"),
                             None => agent.to_owned(),
                         };
                         let excerpt = self.history.hits.get(id);
@@ -438,12 +480,12 @@ impl Desk {
                             .disabled(locked)
                             .w_full()
                             .flex_shrink_0()
-                            .when(id == self.selected, |b| b.bg(rgb(CARD)))
+                            .when(id == self.selected, |b| b.bg(rgb(palette().surface)))
                             .when(pinned(id), |b| {
                                 b.child(
                                     div()
                                         .text_size(px(11.))
-                                        .text_color(rgb(GREEN))
+                                        .text_color(rgb(palette().success))
                                         .child("置顶"),
                                 )
                             })
@@ -451,7 +493,7 @@ impl Desk {
                                 b.child(
                                     div()
                                         .text_size(px(11.))
-                                        .text_color(rgb(PEACH))
+                                        .text_color(rgb(palette().accent))
                                         .child("草稿"),
                                 )
                             })
@@ -465,7 +507,7 @@ impl Desk {
                                             div()
                                                 .truncate()
                                                 .text_size(px(12.))
-                                                .text_color(rgb(DIM))
+                                                .text_color(rgb(palette().muted))
                                                 .child(text.clone()),
                                         )
                                     }),
@@ -475,12 +517,26 @@ impl Desk {
                                     .max_w(px(68.))
                                     .truncate()
                                     .text_size(px(11.))
-                                    .text_color(rgb(if active.is_some() { GREEN } else { DIM }))
+                                    .text_color(rgb(if active.is_some() {
+                                        palette().success
+                                    } else {
+                                        palette().muted
+                                    }))
                                     .child(detail),
                             )
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                if let Some((window, _)) = active {
-                                    Tasks::activate(window, w, cx);
+                                if let Some((window, _)) = active
+                                    && window != s.window
+                                {
+                                    if let Some(ws) = &s.workspace {
+                                        Tasks::activate_session(
+                                            window,
+                                            ws.root.clone(),
+                                            key.clone(),
+                                            w,
+                                            cx,
+                                        );
+                                    }
                                 } else {
                                     let locate = s.history.hits.contains_key(&key);
                                     s.select(key.clone(), w, cx);
@@ -517,13 +573,12 @@ impl Desk {
             ),
         ];
         v_flex()
-            .flex_1()
-            .w_full()
+            .size_full()
             .items_center()
             .justify_center()
             .pb_6()
             .gap_3()
-            .child(icon(I::SquareTerminal, PEACH, 46.))
+            .child(icon(I::SquareTerminal, palette().accent, 46.))
             .child(
                 div()
                     .text_size(px(28.))
@@ -534,7 +589,7 @@ impl Desk {
                         "从一个项目开始"
                     }),
             )
-            .child(div().text_color(rgb(DIM)).child(if has_ws {
+            .child(div().text_color(rgb(palette().muted)).child(if has_ws {
                 "输入任务，或从以下操作开始"
             } else {
                 "选择受信任的本地目录，开始与智能体协作"
@@ -550,7 +605,7 @@ impl Desk {
                                     .outline()
                                     .h(px(44.))
                                     .px_4()
-                                    .icon(icon(glyph, PEACH, 17.))
+                                    .icon(icon(glyph, palette().accent, 17.))
                                     .label(label)
                                     .disabled(
                                         self.data.pending

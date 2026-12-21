@@ -267,7 +267,9 @@ impl Desk {
                             .w_full()
                             .h(px(52.))
                             .rounded_md()
-                            .when(patch.selected == Some(i), |el| el.bg(rgb(CARD)))
+                            .when(patch.selected == Some(i), |el| {
+                                el.bg(rgb(palette().surface))
+                            })
                             .child(
                                 Button::new(("patch-file", i))
                                     .ghost()
@@ -283,7 +285,7 @@ impl Desk {
                                             .child(
                                                 div()
                                                     .text_size(px(11.))
-                                                    .text_color(rgb(DIM))
+                                                    .text_color(rgb(palette().muted))
                                                     .child(detail),
                                             ),
                                     )
@@ -378,7 +380,7 @@ impl Desk {
                     .small()
                     .ghost()
                     .w_full()
-                    .when(patch.selected.is_none(), |b| b.bg(rgb(CARD)))
+                    .when(patch.selected.is_none(), |b| b.bg(rgb(palette().surface)))
                     .label(if truncated {
                         "全部可见文件".into()
                     } else {
@@ -483,11 +485,13 @@ impl Desk {
                     .on_click(cx.listener(move |s, _, w, cx| s.run_git(action.clone(), w, cx))),
             );
         } else {
-            row = row.child(div().text_color(rgb(DIM)).child(if group == Group::Staged {
-                "选择文件可取消暂存"
-            } else {
-                "选择文件可暂存全部修改"
-            }));
+            row = row.child(div().text_color(rgb(palette().muted)).child(
+                if group == Group::Staged {
+                    "选择文件可取消暂存"
+                } else {
+                    "选择文件可暂存全部修改"
+                },
+            ));
         }
         if group != Group::Staged {
             return row;
@@ -495,7 +499,7 @@ impl Desk {
         if patch.selected.is_some() && count > 1 {
             return row.child(
                 div()
-                    .text_color(rgb(DIM))
+                    .text_color(rgb(palette().muted))
                     .child("回到「全部文件」后可提交整个暂存区"),
             );
         }
@@ -628,7 +632,7 @@ impl Desk {
                     )
                     .child(
                         div()
-                            .text_color(rgb(DIM))
+                            .text_color(rgb(palette().muted))
                             .child("本地 Git 变更 · 包含已有修改"),
                     )
                     .child(div().flex_1())
@@ -699,7 +703,7 @@ impl Desk {
                                 .small()
                                 .ghost()
                                 .label(t.name.clone())
-                                .when(i == review.index, |b| b.bg(rgb(LINE)))
+                                .when(i == review.index, |b| b.bg(rgb(palette().border)))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     if let Some(review) = &mut s.changes {
                                         review.index = i;
@@ -713,7 +717,7 @@ impl Desk {
                 .when(tab.truncated, |el| {
                     el.child(
                         div()
-                            .text_color(rgb(PEACH))
+                            .text_color(rgb(palette().accent))
                             .child("仅预览前 128 KiB，完整变更请在 Git 中查看。"),
                     )
                 });
@@ -737,7 +741,7 @@ impl Desk {
                             .min_w_0()
                             .truncate()
                             .text_size(px(13.))
-                            .text_color(rgb(PEACH))
+                            .text_color(rgb(palette().accent))
                             .child(hint),
                     )
                     .when(matches!(focus, LineFocus::Found { .. }), |el| {
@@ -772,12 +776,12 @@ impl Desk {
             );
         }
         if let Some(msg) = &self.git_notice {
-            panel = panel.child(div().text_color(rgb(PEACH)).child(msg.clone()));
+            panel = panel.child(div().text_color(rgb(palette().accent)).child(msg.clone()));
         }
         if !self.write && tab.group.is_some() {
             panel = panel.child(
                 div()
-                    .text_color(rgb(DIM))
+                    .text_color(rgb(palette().muted))
                     .child("只读预览 · 在对话权限菜单中开启“允许本地写入”后可暂存和提交"),
             );
         } else if self.write
@@ -793,7 +797,7 @@ impl Desk {
                     panel = panel.child(
                         h_flex()
                             .gap_3()
-                            .child(div().flex_1().min_w_0().text_color(rgb(PEACH)).child(
+                            .child(div().flex_1().min_w_0().text_color(rgb(palette().accent)).child(
                                 "将提交整个暂存区，包括已有修改。可能运行 Git 钩子，仅本地提交。",
                             ))
                             .child(
@@ -821,7 +825,7 @@ impl Desk {
             } else {
                 panel = panel.child(
                     div()
-                        .text_color(rgb(PEACH))
+                        .text_color(rgb(palette().accent))
                         .child("无法完整核对变更，请在终端处理。"),
                 );
             }
@@ -869,7 +873,7 @@ impl Desk {
                     .flex_1()
                     .min_h_0()
                     .rounded_lg()
-                    .bg(rgb(SIDE))
+                    .bg(rgb(palette().sidebar))
                     .p_3()
                     .text_size(px(13.))
                     .child(text.clone()),

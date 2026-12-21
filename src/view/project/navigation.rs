@@ -205,7 +205,7 @@ impl Project {
             .px_3()
             .py_1()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(palette().border))
             .children(
                 [
                     (false, "后退", "Alt+←", self.trail.back.is_empty()),

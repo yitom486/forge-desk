@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Drafts(BTreeMap<PathBuf, BTreeMap<String, String>>);
 
 pub struct Row<'a> {
@@ -14,7 +14,7 @@ pub struct Row<'a> {
 }
 
 impl Drafts {
-    #[cfg(feature = "dev-reload")]
+    #[cfg(any(feature = "dev-reload", all(windows, target_arch = "x86_64")))]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

@@ -1,14 +1,33 @@
 use super::*;
-use crate::shell::Shell;
+use crate::shell::{Output, Shell};
+use portable_pty::PtySize;
+mod grid;
+mod input;
+mod selection;
+use grid::{Grid, LINE_HEIGHT};
+use input::Composition;
+use selection::{Event, Position, Selection};
+
+// Count discarded rows as well as changes in scrollback length. Once the
+// history buffer fills, its length alone no longer tracks moving selections.
+struct Discarded(usize);
+impl vt100::Callbacks for Discarded {
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, _: bool) {
+        self.0 += 1;
+    }
+}
 
 pub(super) struct ShellChanged;
 impl EventEmitter<ShellChanged> for Terminal {}
 
 pub(super) struct Terminal {
     focus: FocusHandle,
-    cols: u16,
+    grid: Grid,
+    selection: Selection,
+    ime: Composition,
+    wheel: f32,
     shell: Option<Shell>,
-    parser: vt100::Parser,
+    parser: vt100::Parser<Discarded>,
     root: PathBuf,
     notice: String,
     output: Option<Task<()>>,
@@ -16,16 +35,27 @@ pub(super) struct Terminal {
 impl Terminal {
     pub fn open(root: PathBuf, cx: &mut App) {
         let options = window_options("ForgeDesk · 本机终端", cx);
-        gpui_kit::open_window(options, cx, move |_, cx| Self::new(root, 80, cx))
-            .detach_and_log_err(cx);
+        gpui_kit::open_window(options, cx, move |w, cx| {
+            crate::view::theme::watch(w);
+            Self::new(root, cx)
+        })
+        .detach_and_log_err(cx);
     }
-    pub(super) fn new(root: PathBuf, cols: u16, cx: &mut App) -> Entity<Self> {
+    pub(super) fn new(root: PathBuf, cx: &mut App) -> Entity<Self> {
         cx.new(|cx| Self {
             focus: cx.focus_handle(),
             shell: None,
             root,
-            cols,
-            parser: vt100::Parser::new(vt100::Parser::DEFAULT_ROWS, cols.try_into().unwrap(), 2000),
+            grid: Grid::default(),
+            selection: Selection::Idle,
+            ime: Composition::default(),
+            wheel: 0.,
+            parser: vt100::Parser::new_with_callbacks(
+                vt100::Parser::DEFAULT_ROWS,
+                vt100::Parser::DEFAULT_COLS,
+                0,
+                Discarded(0),
+            ),
             notice: String::new(),
             output: None,
         })
@@ -38,13 +68,18 @@ impl Terminal {
             return;
         }
         self.notice.clear();
-        match Shell::start(&self.root, self.cols) {
+        let (rows, cols) = self.parser.screen().size();
+        match Shell::start(
+            &self.root,
+            PtySize {
+                rows: rows.get(),
+                cols: cols.get(),
+                ..Default::default()
+            },
+        ) {
             Ok((shell, mut rx)) => {
-                self.parser = vt100::Parser::new(
-                    vt100::Parser::DEFAULT_ROWS,
-                    self.cols.try_into().unwrap(),
-                    2000,
-                );
+                self.parser = vt100::Parser::new_with_callbacks(rows, cols, 2000, Discarded(0));
+                self.selection = Selection::Idle;
                 self.shell = Some(shell);
                 cx.emit(ShellChanged);
                 self.focus.focus(w, cx);
@@ -52,10 +87,28 @@ impl Terminal {
                     while let Some(chunk) = rx.recv().await {
                         if this
                             .update(cx, |s, cx| {
-                                s.parser.process(&chunk);
-                                for _ in 0..12 {
-                                    let Ok(extra) = rx.try_recv() else { break };
-                                    s.parser.process(&extra);
+                                let screen = s.parser.screen();
+                                let before = (screen.alternate_screen(), screen.scrollback_len());
+                                s.parser.callbacks_mut().0 = 0;
+                                for event in std::iter::once(chunk)
+                                    .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(12))
+                                {
+                                    match event {
+                                        Output::Bytes(bytes) => s.parser.process(&bytes),
+                                        Output::ResizeFailed => {
+                                            s.notice = "系统未能调整终端尺寸，请再次缩放窗口".into()
+                                        }
+                                    }
+                                }
+                                let screen = s.parser.screen();
+                                let history = screen.scrollback_len();
+                                if screen.alternate_screen() != before.0 || history < before.1 {
+                                    s.selection = Selection::Idle;
+                                } else {
+                                    s.selection.shift(
+                                        (history - before.1 + s.parser.callbacks().0) as i32,
+                                        history,
+                                    );
                                 }
                                 cx.notify();
                             })
@@ -67,98 +120,104 @@ impl Terminal {
                             .timer(Duration::from_millis(16))
                             .await;
                     }
-                    let _ = this.update(cx, |s, cx| {
-                        s.shell = None;
-                        cx.emit(ShellChanged);
-                        s.notice = "终端连接已结束".into();
-                        cx.notify();
-                    });
+                    let _ = this.update(cx, |s, cx| s.finish("终端连接已结束", cx));
                 }));
             }
             Err(e) => self.notice = format!("无法启动终端 · {e}"),
         }
         cx.notify();
     }
+    fn finish(&mut self, notice: &str, cx: &mut Context<Self>) {
+        self.shell = None;
+        self.ime = Composition::default();
+        self.notice = notice.into();
+        cx.emit(ShellChanged);
+        cx.notify();
+    }
     fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         if let Some(shell) = &self.shell {
             self.parser.screen_mut().set_scrollback(0);
-            self.notice = if shell.keys.try_send(bytes).is_err() {
-                "终端暂时无法接收输入".into()
-            } else {
+            self.selection = Selection::Idle;
+            self.notice = if shell.send(bytes) {
                 String::new()
+            } else {
+                "终端暂时无法接收输入".into()
             };
             cx.notify();
         }
     }
-    fn input(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if self.shell.is_none() {
-            return;
-        }
-        let k = &e.keystroke;
-        let key = k.key.as_str();
-        let mods = k.modifiers;
-        let bytes = if key == "v" && (mods.platform || (mods.control && mods.shift)) {
-            let Some(s) = cx.read_from_clipboard().and_then(|v| v.text()) else {
-                return;
-            };
-            if s.len() > 4096 || s.chars().any(char::is_control) {
-                self.notice = "仅支持粘贴 4 KiB 以内的单行纯文本".into();
-                cx.notify();
-                return;
-            }
-            s.into_bytes()
-        } else if mods.platform {
-            return;
-        } else if mods.control && key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() {
-            vec![key.as_bytes()[0] & 31]
-        } else {
-            match key {
-                "enter" => "\r",
-                "backspace" => "\x7f",
-                "tab" => "\t",
-                "escape" => "\x1b",
-                "space" => " ",
-                "up" => "\x1b[A",
-                "down" => "\x1b[B",
-                "left" => "\x1b[D",
-                "right" => "\x1b[C",
-                "home" => "\x1b[H",
-                "end" => "\x1b[F",
-                "delete" => "\x1b[3~",
-                "pageup" | "pagedown" => {
-                    let offset = self.parser.screen().scrollback();
-                    self.parser.screen_mut().set_scrollback(if key == "pageup" {
-                        offset + 20
-                    } else {
-                        offset.saturating_sub(20)
-                    });
+
+    fn surface(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.entity();
+        let paint = view.clone();
+        div()
+            .id("shell-screen")
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(rgb(palette().background))
+            .rounded_lg()
+            .p_2()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                    s.focus.focus(w, cx);
+                    s.selection
+                        .step(Event::Down(s.grid.hit(e.position, s.parser.screen())));
+                    s.notice.clear();
                     cx.notify();
-                    return;
+                }),
+            )
+            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                if e.pressed_button == Some(MouseButton::Left)
+                    && s.selection
+                        .step(Event::Move(s.grid.hit(e.position, s.parser.screen())))
+                {
+                    cx.notify();
                 }
-                _ => match k.key_char.as_deref() {
-                    Some(ch) => ch,
-                    None if key.chars().count() == 1 => key,
-                    _ => return,
-                },
-            }
-            .as_bytes()
-            .to_vec()
-        };
-        w.prevent_default();
-        cx.stop_propagation();
-        self.send(bytes, cx);
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::end_selection))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::end_selection))
+            .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
+                s.wheel += e.delta.pixel_delta(px(LINE_HEIGHT)).y / px(LINE_HEIGHT);
+                let delta = s.wheel.trunc() as i32;
+                s.wheel -= delta as f32;
+                s.scroll(delta, cx);
+                if matches!(s.selection, Selection::Drag(..)) {
+                    s.selection
+                        .step(Event::Move(s.grid.hit(e.position, s.parser.screen())));
+                }
+                cx.stop_propagation();
+            }))
+            .child(
+                canvas(
+                    move |bounds, w, cx| view.update(cx, |s, cx| s.layout_grid(bounds, w, cx)),
+                    move |_, _, w, cx| paint.update(cx, |s, cx| s.paint_grid(w, cx)),
+                )
+                .size_full(),
+            )
+    }
+    fn end_selection(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.selection, Selection::Drag(..)) {
+            self.selection
+                .step(Event::Move(self.grid.hit(e.position, self.parser.screen())));
+            self.selection.step(Event::Up);
+            cx.notify();
+        }
     }
 }
 impl Render for Terminal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let live = self.shell.is_some();
         let screen = self.parser.screen();
-        let (y, x) = screen.cursor_position();
-        let compact = self.cols < 80;
+        let (rows, cols) = screen.size();
+        let compact = cols.get() < 80;
+        let selected = self.selection.range().is_some();
         v_flex()
             .size_full()
-            .bg(rgb(SIDE))
-            .text_color(rgb(FG))
+            .bg(rgb(palette().sidebar))
+            .text_color(rgb(palette().text))
             .p_2()
             .gap_2()
             .track_focus(&self.focus)
@@ -167,7 +226,7 @@ impl Render for Terminal {
                 h_flex()
                     .gap_1()
                     .flex_wrap()
-                    .child(icon(I::SquareTerminal, PEACH, 16.))
+                    .child(icon(I::SquareTerminal, palette().accent, 16.))
                     .child(
                         div()
                             .flex_1()
@@ -181,22 +240,15 @@ impl Render for Terminal {
                                 .small()
                                 .ghost()
                                 .icon(I::Copy)
-                                .when(!compact, |b| b.label("复制当前屏"))
-                                .tooltip("仅复制可见的终端文本，粘贴前请检查敏感信息")
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    let text = s
-                                        .parser
-                                        .screen()
-                                        .rows(0, s.cols)
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        text.trim_end().to_owned(),
-                                    ));
-                                    s.notice = "已复制可见内容，粘贴前请检查敏感信息。".into();
-                                    s.focus.focus(w, cx);
-                                    cx.notify();
-                                })),
+                                .when(!compact, |b| {
+                                    b.label(if selected {
+                                        "复制选区"
+                                    } else {
+                                        "复制当前屏"
+                                    })
+                                })
+                                .tooltip("复制选区或可见文本 · Ctrl+Shift+C")
+                                .on_click(cx.listener(|s, _, w, cx| s.copy(w, cx))),
                         )
                     })
                     .when(live, |el| {
@@ -218,10 +270,7 @@ impl Render for Terminal {
                                 .label("结束终端")
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.output = None;
-                                    s.shell = None;
-                                    cx.emit(ShellChanged);
-                                    s.notice = "已结束终端".into();
-                                    cx.notify();
+                                    s.finish("已结束终端", cx);
                                 })),
                         )
                     })
@@ -238,69 +287,122 @@ impl Render for Terminal {
             )
             .child(
                 div()
-                    .text_color(rgb(PEACH))
+                    .text_color(rgb(palette().accent))
                     .text_size(px(13.))
                     .child("本机权限 · 不受智能体沙箱限制。隐藏面板不会结束终端。"),
             )
-            .child(
-                v_flex()
-                    .id("shell-screen")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_scroll()
-                    .bg(rgb(INK))
-                    .rounded_lg()
-                    .p_2()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _, w, cx| s.focus.focus(w, cx)),
-                    )
-                    .font_family(if cfg!(target_os = "windows") {
-                        "Consolas"
-                    } else if cfg!(target_os = "macos") {
-                        "Menlo"
-                    } else {
-                        "DejaVu Sans Mono"
-                    })
-                    .text_size(px(if compact { 12. } else { 14. }))
-                    .line_height(px(19.))
-                    .children(screen.rows(0, self.cols).enumerate().map(|(row, text)| {
-                        let cursor = live
-                            && !screen.hide_cursor()
-                            && screen.scrollback() == 0
-                            && row == y as usize;
-                        div()
-                            .h(px(19.))
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .relative()
-                            .child(text)
-                            .when(cursor, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(x as f32 * if compact { 7.23 } else { 8.43 }))
-                                        .bottom_0()
-                                        .h(px(2.))
-                                        .w(px(8.))
-                                        .bg(rgb(PEACH)),
-                                )
-                            })
-                    })),
-            )
+            .child(self.surface(cx))
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(rgb(DIM))
+                    .text_color(rgb(palette().muted))
                     .child(if self.notice.is_empty() {
-                        format!(
-                            "{} × 24 · PgUp / PgDn · 回滚 {} 行 · Ctrl+Shift+V 粘贴",
-                            self.cols,
-                            screen.scrollback()
-                        )
+                        let hint = if selected {
+                            "Ctrl+Shift+C 复制选区"
+                        } else {
+                            "Ctrl+Shift+V 粘贴"
+                        };
+                        format!("{cols} × {rows} · 回滚 {} 行 · {hint}", screen.scrollback())
                     } else {
                         self.notice.clone()
                     }),
             )
+    }
+}
+#[cfg(all(test, feature = "ui-tests"))]
+mod tests {
+    use super::{
+        AppContext, ClipboardItem, Duration, EntityInputHandler, Terminal, TestAppContext, point,
+        px, size,
+    };
+    use gpui_kit::{base::Root, component::WindowExt as _, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn terminal_grid_drag_copy_and_paste_confirmation(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let mut term = None;
+        let handle = cx.open_window(size(px(870.), px(630.)), |w, cx| {
+            let view = Terminal::new(tmp.path().canonicalize().unwrap(), cx);
+            term = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        let term = term.unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            term.update(cx, |s, cx| {
+                s.parser.process("x中文z".as_bytes());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let grid = term.read(cx).grid;
+            assert!(grid.size().rows > 1);
+            w.drag(
+                grid.origin(0, 4) + point(px(1.), px(2.)),
+                grid.origin(0, 1) + point(px(1.), px(2.)),
+                cx,
+            );
+            w.render_frame(cx);
+            w.press("ctrl-shift-c", cx);
+            assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "中文");
+            w.click("launch", cx);
+            w.render_frame(cx);
+            assert!(term.read(cx).running());
+            term.update(cx, |s, cx| {
+                s.replace_and_mark_text_in_range(None, "zhong", Some(5..5), w, cx);
+                assert_eq!(s.marked_text_range(w, cx), Some(0..5));
+                s.replace_text_in_range(None, "", w, cx);
+                assert_eq!(s.marked_text_range(w, cx), None);
+            });
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                "echo NO > rejected.txt\n".to_string(),
+            ));
+            w.press("ctrl-shift-v", cx);
+            w.render_frame(cx);
+            assert!(w.has_active_dialog(cx));
+            w.click("paste-cancel", cx);
+            w.render_frame(cx);
+            assert!(!w.has_active_dialog(cx));
+            w.input("echo ", cx);
+            term.update(cx, |s, cx| {
+                s.replace_and_mark_text_in_range(None, "pending", Some(7..7), w, cx);
+                s.replace_text_in_range(None, "OK", w, cx);
+            });
+            w.input(">ime.txt", cx);
+            w.press("enter", cx);
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                "echo YES> accepted.txt\r\n".to_owned(),
+            ));
+            w.press("ctrl-shift-v", cx);
+            w.render_frame(cx);
+            w.click("paste-confirm", cx);
+            w.render_frame(cx);
+            assert!(!w.has_active_dialog(cx));
+        })
+        .unwrap();
+        let start = std::time::Instant::now();
+        while !std::fs::read_to_string(tmp.path().join("accepted.txt"))
+            .is_ok_and(|s| s.trim() == "YES")
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "confirmed input was not delivered"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("ime.txt"))
+                .unwrap()
+                .trim(),
+            "OK"
+        );
+        assert!(!tmp.path().join("rejected.txt").exists());
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.click("quit-shell", cx);
+            assert!(!term.read(cx).running());
+        })
+        .unwrap();
     }
 }

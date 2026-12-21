@@ -197,7 +197,7 @@ impl Project {
                         let preview = StyledText::new(hit.preview.clone()).with_highlights([(
                             hit.highlight.clone(),
                             HighlightStyle {
-                                color: Some(rgb(PEACH).into()),
+                                color: Some(rgb(palette().accent).into()),
                                 ..Default::default()
                             },
                         )]);
@@ -211,7 +211,7 @@ impl Project {
                                 .small()
                                 .w_full()
                                 .h(px(62.))
-                                .when(here, |b| b.bg(rgb(LINE)))
+                                .when(here, |b| b.bg(rgb(palette().border)))
                                 .tooltip(format!("{} · 第 {} 行", hit.path.display(), hit.line))
                                 .child(
                                     v_flex()
@@ -228,13 +228,13 @@ impl Project {
                                                         .flex_1()
                                                         .min_w_0()
                                                         .text_size(px(11.))
-                                                        .text_color(rgb(DIM))
+                                                        .text_color(rgb(palette().muted))
                                                         .truncate()
                                                         .child(folder),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_color(rgb(DIM))
+                                                        .text_color(rgb(palette().muted))
                                                         .text_size(px(11.))
                                                         .child(format!("第 {} 行", hit.line)),
                                                 ),
@@ -243,7 +243,7 @@ impl Project {
                                             div()
                                                 .w_full()
                                                 .truncate()
-                                                .text_color(rgb(DIM))
+                                                .text_color(rgb(palette().muted))
                                                 .text_size(px(12.))
                                                 .child(preview),
                                         ),
@@ -276,7 +276,8 @@ impl Project {
                             .label("Aa")
                             .tooltip("区分大小写")
                             .when(search.exact_case, |b| {
-                                b.bg(rgb(LINE)).text_color(rgb(PEACH))
+                                b.bg(rgb(palette().border))
+                                    .text_color(rgb(palette().accent))
                             })
                             .on_click(cx.listener(|s, _, _, cx| {
                                 if let Some(search) = &mut s.search {
@@ -286,12 +287,17 @@ impl Project {
                             })),
                     ),
             )
-            .child(div().text_size(px(12.)).text_color(rgb(DIM)).child(status))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette().muted))
+                    .child(status),
+            )
             .when(results.skipped > 0 || self.incomplete, |el| {
                 el.child(
                     div()
                         .text_size(px(11.))
-                        .text_color(rgb(PEACH))
+                        .text_color(rgb(palette().accent))
                         .child(format!(
                             "{}跳过 {} 个不可读或不支持的文件",
                             if self.incomplete {

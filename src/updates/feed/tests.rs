@@ -1,0 +1,179 @@
+use super::*;
+use crate::updates::install;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde_json::{Value, json};
+use std::{fs, io};
+
+fn manifest() -> Value {
+    let obj = json!({"size":1,"sha256":"aa".repeat(32)});
+    json!({"product":"forge-desk","target":TARGET,"channel":channel(),"version":"99.0.0",
+        "schema":11,"expires":4102444800u64,"exe":obj,"full":obj})
+}
+
+fn signed(meta: &Value) -> Result<Option<Release>> {
+    let key = Ed25519KeyPair::from_seed_unchecked(&[19; 32]).unwrap();
+    let bytes = serde_json::to_vec(meta)?;
+    verify(
+        &bytes,
+        key.sign(&bytes).as_ref(),
+        key.public_key().as_ref(),
+        VERSION,
+    )
+}
+
+#[test]
+fn rejects_tampered_wrong_platform_expired_and_schema_changes() {
+    let mut meta = manifest();
+    assert!(signed(&meta).unwrap().is_some());
+    let key = Ed25519KeyPair::from_seed_unchecked(&[19; 32]).unwrap();
+    let sig = key.sign(&serde_json::to_vec(&meta).unwrap());
+    meta["version"] = json!("98.0.0");
+    assert!(
+        verify(
+            &serde_json::to_vec(&meta).unwrap(),
+            sig.as_ref(),
+            key.public_key().as_ref(),
+            VERSION
+        )
+        .is_err()
+    );
+    for (field, bad) in [
+        ("target", json!("linux")),
+        ("channel", json!("other")),
+        ("expires", json!(0)),
+        ("schema", json!(12)),
+        ("product", json!("other")),
+    ] {
+        let mut meta = manifest();
+        meta[field] = bad;
+        assert!(signed(&meta).is_err());
+    }
+    meta["version"] = json!(VERSION);
+    assert!(signed(&meta).unwrap().is_none());
+    meta["version"] = json!("0.0.1");
+    assert!(signed(&meta).unwrap().is_none());
+    let mut meta = manifest();
+    meta["full"]["size"] = json!(MAX_BYTES + 1);
+    assert!(signed(&meta).is_err());
+}
+
+fn object(data: &[u8]) -> Value {
+    json!({"size":data.len(),"sha256":digest(data)})
+}
+
+#[test]
+fn patch_reconstructs_identical_bytes_and_other_bases_use_full_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("forge-desk.exe");
+    let old = (0..4096u32)
+        .flat_map(|v| v.to_le_bytes())
+        .collect::<Vec<_>>();
+    let mut new = old.clone();
+    new.extend_from_slice(b"next version");
+    let mut encoder = zstd::stream::write::Encoder::with_ref_prefix(Vec::new(), 3, &old).unwrap();
+    encoder.write_all(&new).unwrap();
+    let patch = encoder.finish().unwrap();
+    let full = zstd::encode_all(&new[..], 3).unwrap();
+    assert!(patch.len() < full.len());
+    let mut meta = manifest();
+    meta["full"] = object(&full);
+    meta["delta"] = json!({"base":digest(&old),"patch":object(&patch)});
+    meta["exe"] = object(&new);
+    let release = signed(&meta).unwrap().unwrap();
+    fs::write(&exe, &old).unwrap();
+    let staged = stage(&release, &exe, |_| Ok(patch.clone())).unwrap();
+    assert!(staged.incremental);
+    assert_eq!(fs::read(&staged.path).unwrap(), new);
+    fs::write(&exe, b"another release").unwrap();
+    assert!(install::prepare(staged, &exe).is_err());
+    let staged = stage(&release, &exe, |_| Ok(full.clone())).unwrap();
+    assert!(!staged.incremental);
+    assert_eq!(fs::read(&staged.path).unwrap(), new);
+    fs::write(&staged.path, b"tampered").unwrap();
+    assert!(install::prepare(staged, &exe).is_err());
+}
+
+#[test]
+fn interrupted_or_corrupt_transfers_and_launch_failure_keep_old_exe() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("forge-desk.exe");
+    fs::write(&exe, b"previous").unwrap();
+    let new = b"updated";
+    let full = zstd::encode_all(&new[..], 3).unwrap();
+    let mut meta = manifest();
+    meta["full"] = object(&full);
+    meta["exe"] = object(new);
+    let release = signed(&meta).unwrap().unwrap();
+    assert!(stage(&release, &exe, |_| anyhow::bail!("offline")).is_err());
+    assert!(stage(&release, &exe, |_| Ok(full[..3].to_vec())).is_err());
+    assert!(stage(&release, &exe, |_| Ok(vec![0; full.len()])).is_err());
+    let mut wrong = release.clone();
+    wrong.exe.size = 2;
+    assert!(stage(&wrong, &exe, |_| Ok(full.clone())).is_err());
+    let prepare =
+        || install::prepare(stage(&release, &exe, |_| Ok(full.clone())).unwrap(), &exe).unwrap();
+    assert!(
+        prepare()
+            .install(&exe, |_| Err(io::Error::other("failed")))
+            .is_err()
+    );
+    assert_eq!(fs::read(&exe).unwrap(), b"previous");
+    prepare()
+        .install(&exe, |path| {
+            assert_eq!(fs::read(path)?, new);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(fs::read(&exe).unwrap(), new);
+    assert!(
+        dir.path()
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|e| fs::read(e.path()).unwrap() == b"previous")
+    );
+}
+
+// scripts/test-update.py creates a disposable HTTPS server and signing key.
+// The test never executes the downloaded file or modifies the running binary.
+#[test]
+fn publisher_round_trip() {
+    let Some(dir) = std::env::var_os("FORGEDESK_TEST_FEED") else {
+        // Ordinary CI still checks a real signed release with the current version.
+        let mut meta = manifest();
+        meta["version"] = json!(VERSION);
+        assert!(signed(&meta).unwrap().is_none());
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let root = Url::parse(&fs::read_to_string(dir.join("url")).unwrap()).unwrap();
+    assert_eq!(root.host_str(), Some("127.0.0.1"));
+    let key = hex::decode(fs::read_to_string(dir.join("test.pub")).unwrap().trim()).unwrap();
+    let ca = reqwest::Certificate::from_pem(&fs::read(dir.join("ca.pem")).unwrap()).unwrap();
+    let client = Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .add_root_certificate(ca)
+        .build()
+        .unwrap();
+    let feed = Feed { root, key, client };
+    let bytes = feed.get("windows-x64.json", MANIFEST_LIMIT).unwrap();
+    let sig = feed.get("windows-x64.sig", 64).unwrap();
+    assert!(verify(&bytes, &sig, &feed.key, VERSION).unwrap().is_none());
+    let release = verify(&bytes, &sig, &feed.key, "0.0.0").unwrap().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = tmp.path().join("forge-desk.exe");
+    fs::copy(dir.join("base.exe"), &exe).unwrap();
+    let get = |obj: &Object| feed.get(&format!("{}.zst", obj.sha256), obj.size);
+    let staged = stage(&release, &exe, get).unwrap();
+    assert!(staged.incremental);
+    let bytes = fs::read(&staged.path).unwrap();
+    assert_eq!(bytes, fs::read(dir.join("target.exe")).unwrap());
+    fs::write(&exe, b"other").unwrap();
+    assert_eq!(
+        fs::read(&stage(&release, &exe, get).unwrap().path).unwrap(),
+        bytes
+    );
+}

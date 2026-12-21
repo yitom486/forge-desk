@@ -5,9 +5,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
+    pub appearance: Appearance,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub check_updates: bool,
     pub split_diff: bool,
     pub installed_only: bool,
     pub remember: bool,
@@ -63,6 +75,8 @@ impl Preferences {
             return;
         }
         let saved = Self {
+            appearance: self.appearance,
+            check_updates: self.check_updates,
             split_diff: self.split_diff,
             installed_only: self.installed_only,
             remember: self.remember,
@@ -89,6 +103,23 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_preferences_keep_dark_and_system_choice_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.sqlite");
+        std::fs::write(db.with_file_name("desktop.json"), r#"{"split_diff":true}"#).unwrap();
+        let mut prefs = Preferences::load(&db);
+        assert_eq!(prefs.appearance, Appearance::Dark);
+        assert!(!prefs.check_updates);
+        prefs.check_updates = true;
+        prefs.appearance = Appearance::System;
+        prefs.save(&db);
+        let restored = Preferences::load(&db);
+        assert_eq!(restored.appearance, Appearance::System);
+        assert!(restored.split_diff);
+        assert!(restored.check_updates);
+    }
+
     #[test]
     fn recent_projects_are_bounded_and_persistence_is_opt_in() {
         let dir = tempfile::tempdir().unwrap();

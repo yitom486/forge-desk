@@ -130,7 +130,7 @@ pub fn create_file(root: &Path, path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve(root: &Path, path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve(root: &Path, path: &Path) -> Result<PathBuf> {
     let mut full = root.to_owned();
     ensure!(root.canonicalize()? == root, "工作区位置已改变，请重新打开");
     for part in path.components() {

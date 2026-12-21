@@ -1,6 +1,6 @@
 [package]
 name = "forge-desk"
-version = "0.1.0-beta.1"
+version = "0.1.0-beta.2"
 edition = "2024"
 publish = false
 repository = "https://github.com/yitom486/forge-desk"
@@ -12,12 +12,18 @@ ui-tests = ["gpui-kit/test-support"]
 
 [dependencies]
 markdown = "=1.0.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+url = "2"
+percent-encoding = "2"
+mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts"] }
 syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
 infer = { version = "0.19", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+flate2 = "1.1"
 turnforge = { path = "../turnforge", version = "=0.1.5", features = ["native", "chord"] }
 gpui-kit = { version = "=1.0.0", features = ["syntect"] }
 tokio = { version = "1", features = ["macros", "io-util", "rt", "sync", "time", "process"] }
@@ -31,6 +37,13 @@ portable-pty = "=0.9.0"
 vt100 = "=0.18.1"
 tempfile = "3"
 dunce = "=1.0.5"
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+ring = "0.17"
+semver = "1"
+zstd = { version = "0.14.5", default-features = false, features = ["vendored"] }
 
 [profile.dev]
 debug = 0

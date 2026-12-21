@@ -1,0 +1,422 @@
+//! Markdown integration uses the existing parser and GPUI's native dialog.
+mod assets;
+use super::*;
+use assets::Source;
+use gpui_kit::{
+    base::text::{MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin},
+    component::WindowExt as _,
+};
+use markdown::mdast::Node;
+use std::sync::Arc;
+use url::Url;
+
+fn external(raw: &str) -> Option<Url> {
+    if raw.len() > 4096
+        || raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+        || rest.starts_with('/')
+        || rest.split(['/', '?', '#']).next()?.contains('@')
+    {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    (url.has_host() && url.username().is_empty() && url.password().is_none()).then_some(url)
+}
+
+fn confirm(url: Url, w: &mut Window, cx: &mut App) {
+    if w.has_active_dialog(cx) {
+        return;
+    }
+    w.open_dialog(cx, move |d, _, _| {
+        let target = url.clone();
+        d.title("在默认浏览器中打开？")
+            .w(px(500.))
+            .child(
+                div()
+                    .text_color(rgb(palette().accent))
+                    .child(url.origin().ascii_serialization()),
+            )
+            .child(
+                div()
+                    .id("url-preview")
+                    .max_h(px(134.))
+                    .overflow_scroll()
+                    .text_size(px(13.))
+                    .child(url.to_string()),
+            )
+            .footer(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("cancel-url")
+                            .ghost()
+                            .label("取消")
+                            .on_click(|_, w, cx| w.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("open-url")
+                            .primary()
+                            .label("打开浏览器")
+                            .on_click(move |_, w, cx| {
+                                w.close_dialog(cx);
+                                cx.open_url(target.as_str());
+                            }),
+                    ),
+            )
+            .on_ok(|_, _, _| false)
+    });
+}
+
+fn enlarge(title: SharedString, image: Arc<RenderImage>, w: &mut Window, cx: &mut App) {
+    w.open_dialog(cx, move |d, w, _| {
+        let viewport = w.viewport_size();
+        d.title(div().truncate().child(title.clone()))
+            .w((viewport.width - px(72.)).min(px(1260.)))
+            .child(
+                img(image.clone())
+                    .w_full()
+                    .h(viewport.height * 0.65)
+                    .object_fit(ObjectFit::Contain),
+            )
+            .footer(
+                h_flex().justify_end().child(
+                    Button::new("close-preview")
+                        .outline()
+                        .label("关闭")
+                        .on_click(|_, w, cx| w.close_dialog(cx)),
+                ),
+            )
+    });
+}
+
+#[derive(Clone)]
+struct Pictures(Arc<PathBuf>);
+
+enum Media {
+    Picture {
+        src: SharedString,
+        alt: SharedString,
+    },
+    Diagram(SharedString),
+}
+fn picture(image: &markdown::mdast::Image) -> MarkdownNode {
+    let alt = if image.alt.is_empty() {
+        SharedString::from("图片")
+    } else {
+        image.alt.clone().into()
+    };
+    MarkdownNode::new(
+        "picture",
+        Media::Picture {
+            src: image.url.clone().into(),
+            alt: alt.clone(),
+        },
+    )
+    .text(alt)
+}
+
+impl MarkdownPlugin for Pictures {
+    fn name(&self) -> &str {
+        "picture"
+    }
+    fn parse(&self, node: &Node, _: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        match node {
+            Node::Image(image) => Some(picture(image)),
+            _ => None,
+        }
+    }
+    fn render(&self, node: &MarkdownNode, w: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.render_media(node, true, w, cx)
+    }
+}
+
+impl Pictures {
+    fn render_media(
+        &self,
+        node: &MarkdownNode,
+        inline: bool,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let index = node.source_range().map_or(0, |r| r.start);
+        let Some(media) = node.data::<Media>() else {
+            return div().into_any_element();
+        };
+        let (source, label) = match media {
+            Media::Picture { src, alt } => {
+                if let Some(url) = external(src) {
+                    return Button::new(("remote-image", index))
+                        .small()
+                        .outline()
+                        .label(if inline {
+                            alt.clone()
+                        } else {
+                            format!("外部图片 · {alt}").into()
+                        })
+                        .tooltip("确认后在默认浏览器中打开")
+                        .on_click(move |_, w, cx| confirm(url.clone(), w, cx))
+                        .into_any_element();
+                }
+                (Source::Local(self.0.clone(), src.clone()), alt.clone())
+            }
+            Media::Diagram(code) => (
+                Source::Diagram(code.clone(), theme::dark()),
+                SharedString::from("Mermaid"),
+            ),
+        };
+        let mut panel = v_flex()
+            .gap_1()
+            .min_w_0()
+            .text_color(rgb(palette().muted))
+            .text_size(px(12.));
+        if !inline {
+            panel = panel.w_full();
+        }
+        let mut header = h_flex()
+            .gap_2()
+            .w_full()
+            .child(div().flex_1().min_w_0().truncate().child(label.clone()));
+        if let Media::Diagram(code) = media {
+            header = header.child(
+                Clipboard::new(("copy-mermaid", index))
+                    .value(code.clone())
+                    .tooltip("复制 Mermaid 源码")
+                    .accessibility_label("复制 Mermaid 源码"),
+            );
+        }
+        if matches!(media, Media::Picture { .. }) && !inline {
+            let target = source.clone();
+            header = header.child(
+                Button::new(("refresh-media", index))
+                    .small()
+                    .ghost()
+                    .label("刷新")
+                    .on_click(move |_, w, cx| {
+                        target.invalidate(w, cx);
+                        w.refresh();
+                    }),
+            );
+        }
+        let body = match source.fetch(w, cx) {
+            None => div().child("加载中…").into_any_element(),
+            Some(Err(reason)) => {
+                let mut fallback = v_flex().gap_1().child(reason);
+                if let Media::Diagram(code) = media {
+                    fallback =
+                        fallback.child(div().text_color(rgb(palette().text)).child(code.clone()));
+                }
+                fallback.into_any_element()
+            }
+            Some(Ok(image)) => {
+                let dims = image.size(0);
+                let height = if inline {
+                    px(36.)
+                } else {
+                    px((dims.height.0 as f32 * 510. / dims.width.0.max(1) as f32).clamp(86., 260.))
+                };
+                let full = image.clone();
+                let name = label.clone();
+                header = header.child(
+                    Button::new(("expand-media", index))
+                        .small()
+                        .ghost()
+                        .label("放大")
+                        .on_click(move |_, w, cx| enlarge(name.clone(), full.clone(), w, cx)),
+                );
+                div()
+                    .id(("preview-media", index))
+                    .cursor_pointer()
+                    .bg(rgb(palette().background))
+                    .rounded_md()
+                    .when(inline, |el| el.w(px(56.)))
+                    .when(!inline, |el| el.w_full())
+                    .child(
+                        img(image.clone())
+                            .object_fit(ObjectFit::Contain)
+                            .w_full()
+                            .h(height),
+                    )
+                    .on_click(move |_, w, cx| {
+                        cx.stop_propagation();
+                        enlarge(label.clone(), image.clone(), w, cx);
+                    })
+                    .into_any_element()
+            }
+        };
+        if inline {
+            return body;
+        }
+        panel.child(header).child(body).into_any_element()
+    }
+}
+
+fn block(node: &Node, ctx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+    let custom = match node {
+        Node::Paragraph(p) => {
+            let [Node::Image(image)] = p.children.as_slice() else {
+                return None;
+            };
+            picture(image)
+        }
+        Node::Code(code)
+            if code
+                .lang
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("mermaid")) =>
+        {
+            let src = ctx.node_source(node)?.trim();
+            let marker = src.chars().next()?;
+            let n = src.chars().take_while(|c| *c == marker).count();
+            let end = src.lines().last()?.trim();
+            if !matches!(marker, '`' | '~')
+                || n < 3
+                || end.len() < n
+                || !end.chars().all(|c| c == marker)
+                || code.value.len() > 8192
+            {
+                return None;
+            }
+            MarkdownNode::new("picture", Media::Diagram(code.value.clone().into()))
+                .text(code.value.clone())
+        }
+        _ => return None,
+    };
+    Some(custom.markdown(ctx.node_source(node)?.to_string()))
+}
+
+pub(super) fn attach(text: TextView, root: Option<PathBuf>) -> TextView {
+    let text = text
+        .link(|link, _| external(&link.url).map(|url| link.clone().url(url.to_string())))
+        .on_link_click(|target, _, w, cx| {
+            if let Some(url) = external(target) {
+                confirm(url, w, cx);
+            }
+        });
+    let Some(root) = root else {
+        // Don't install media AST converters for ordinary prose or code. Keep
+        // the default image loader disabled even if markup escapes detection.
+        return text.image_source(|_| ImageSource::from("icons/file.svg"));
+    };
+    let root = Arc::new(root);
+    let pictures = Pictures(root.clone());
+    let extensions = MarkdownExtensions::default()
+        .raw_html(false)
+        .plugin(pictures.clone())
+        .block_parser(block)
+        .block_renderer("picture", move |node, w, cx| {
+            pictures.render_media(node, false, w, cx)
+        });
+    text.markdown_extensions(extensions)
+        // Reference-style images also go through the workspace reader. The
+        // document URI is never handed to GPUI's default network loader.
+        .image_source(move |uri| {
+            let source = Source::Local(root.clone(), uri.to_string().into());
+            ImageSource::Custom(Arc::new(move |w, cx| {
+                source.fetch(w, cx).map(|result| {
+                    result.map_err(|msg| ImageCacheError::Other(Arc::new(anyhow::anyhow!(msg))))
+                })
+            }))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::external;
+    #[test]
+    fn external_links_require_a_web_origin_without_credentials() {
+        assert_eq!(
+            external("https://EXAMPLE.org:443/path?q=test")
+                .unwrap()
+                .as_str(),
+            "https://example.org/path?q=test"
+        );
+        for bad in [
+            "javascript:alert(1)",
+            "file:///C:/x",
+            "data:text/html,x",
+            "//server/path",
+            "https://user@example.org/",
+            "https://example.org\\@evil.org",
+            "http:///empty",
+            "https://exam\nple.org",
+        ] {
+            assert!(external(bad).is_none(), "{bad}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "ui-tests"))]
+mod ui_tests {
+    use super::{TextView, attach};
+    use gpui_kit::{
+        AppContext, Context, IntoElement, Render, TestAppContext, Window, base::Root,
+        component::WindowExt as _, px, size, test::TestWindowExt,
+    };
+
+    struct Sample(std::path::PathBuf);
+    impl Render for Sample {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            attach(
+                TextView::markdown(
+                    "sample",
+                    "![本机](test.png)\n\n![在线](https://example.org/preview.png)",
+                ),
+                Some(self.0.clone()),
+            )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn preview_and_external_confirmation_are_distinct(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        image::RgbaImage::new(32, 24)
+            .save(root.join("test.png"))
+            .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let handle = cx.open_window(size(px(870.), px(630.)), |w, cx| {
+            let view = cx.new(|_| Sample(root));
+            Root::new(view, w, cx)
+        });
+        let remote = ("remote-image", "![本机](test.png)\n\n".len());
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, w, cx| w.render_frame(cx))
+                .unwrap();
+        }
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.click(("expand-media", 0usize), cx);
+            w.render_frame(cx);
+            assert!(w.has_active_dialog(cx));
+            w.click("close-preview", cx);
+            w.render_frame(cx);
+            assert!(!w.has_active_dialog(cx));
+            w.click(remote, cx);
+            w.render_frame(cx);
+            w.click("cancel-url", cx);
+            w.render_frame(cx);
+            assert!(!w.has_active_dialog(cx));
+        })
+        .unwrap();
+        assert_eq!(cx.opened_url(), None);
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.click(remote, cx);
+            w.render_frame(cx);
+            w.click("open-url", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.org/preview.png")
+        );
+    }
+}

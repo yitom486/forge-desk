@@ -277,7 +277,7 @@ impl Desk {
             .w_full()
             .flex_shrink_0()
             .rounded_lg()
-            .bg(rgb(CARD))
+            .bg(rgb(palette().surface))
             .p_2()
             .gap_1()
             .child(
@@ -311,7 +311,7 @@ impl Desk {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(DIM))
+                            .text_color(rgb(palette().muted))
                             .text_size(px(12.))
                             .child(hint),
                     )

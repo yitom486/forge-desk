@@ -1,5 +1,6 @@
 //! Keep a single GPUI scroll surface. Only the final part of a live answer
 //! changes; completed parts are ordinary virtual list rows.
+mod cursor;
 mod fence;
 use super::*;
 
@@ -9,16 +10,14 @@ pub(crate) struct AnswerParts {
     cuts: Vec<usize>,
     source_cuts: Vec<usize>,
     raw: bool,
-    gaps: usize,
-    lines: usize,
+    pub(super) has_media: bool,
+    // Saved turns are immutable. A mode change invalidates just this turn's height.
+    height: std::cell::Cell<Option<(bool, bool, f32)>>,
+    cursor: cursor::Cursor,
+    pending_fence: Option<fence::PendingFence>,
     fences: Vec<fence::Fence>,
-    skip_probes: bool,
+    disabled: bool,
 }
-
-// Probe groups of blocks, never individual tokens. Bound the parser input on
-// the UI thread even for pathological output (e.g. a giant open code fence).
-const GAPS_PER_PROBE: usize = 12;
-const MAX_PROBE_BYTES: usize = 16 * 1024;
 
 impl AnswerParts {
     pub(crate) fn from_source(source: &str) -> Self {
@@ -48,6 +47,10 @@ impl AnswerParts {
         }
     }
 
+    pub(super) fn first_cut(&self) -> Option<usize> {
+        self.boundaries().first().copied()
+    }
+
     fn tail(&self) -> usize {
         self.cuts.last().copied().unwrap_or(0)
     }
@@ -56,80 +59,55 @@ impl AnswerParts {
         // Reference and footnote definitions can affect *earlier* blocks.
         // Include the previous byte in case the marker straddled two deltas.
         let bytes = source.as_bytes();
+        // Overlap only enough bytes to catch a media marker split across updates.
+        if !self.has_media {
+            self.has_media = bytes[old_len.saturating_sub(1)..]
+                .windows(2)
+                .any(|s| s == b"![")
+                || bytes[old_len.saturating_sub(6)..]
+                    .windows(7)
+                    .any(|s| s.eq_ignore_ascii_case(b"mermaid"));
+        }
         if bytes[old_len.saturating_sub(1)..]
             .windows(2)
             .any(|w| w == b"]:")
         {
             self.cuts.clear();
             self.fences.clear();
-            self.skip_probes = true;
+            self.pending_fence = None;
+            self.cursor.reset();
+            self.disabled = true;
             return;
         }
-        if self.skip_probes {
+        if self.disabled {
             return;
         }
-        for i in old_len..bytes.len() {
-            if i > 0 && bytes[i - 1] == b'\n' && self.code_line(source, i) {
-                continue;
-            }
-            if !after_blank_line(&bytes[..i]) || matches!(bytes[i], b'\n' | b'\r') {
-                continue;
-            }
-            self.gaps += 1;
-            if self.gaps < GAPS_PER_PROBE {
-                continue;
-            }
-            self.gaps = 0;
-            let start = self.tail();
-            if i - start > MAX_PROBE_BYTES {
-                // Leave the rest to TextView's incremental parser.
-                self.skip_probes = true;
-                break;
-            }
-            if let Some(offset) = block_boundary(&source[start..i]) {
-                self.cuts.push(start + offset);
+        while let Some(action) = self.cursor.next_action(source) {
+            match action {
+                cursor::LineAction::Continue => {}
+                cursor::LineAction::OpenTopFence {
+                    start,
+                    body,
+                    lang,
+                    can_cut_before,
+                } => {
+                    self.open_top_fence(source, start, body, lang, can_cut_before);
+                }
+                cursor::LineAction::TopFenceLine {
+                    line_start,
+                    line_end,
+                    closes,
+                } => {
+                    self.step_top_fence_line(source, line_start, line_end, closes);
+                }
+                cursor::LineAction::CutBefore(cut) => {
+                    if cut > self.tail() {
+                        self.cuts.push(cut);
+                    }
+                }
             }
         }
     }
-}
-
-fn after_blank_line(bytes: &[u8]) -> bool {
-    bytes.ends_with(b"\n\n") || bytes.ends_with(b"\n\r\n")
-}
-
-// Use the same GFM parser as GPUI Kit. Keep the final top-level block in
-// the mutable tail: it can still be an open fence, list, table or quote.
-fn parse(source: &str) -> Option<markdown::mdast::Node> {
-    use markdown::ParseOptions;
-    // As in GPUI Kit, malformed input must not unwind through the UI.
-    std::panic::catch_unwind(|| {
-        let mut options = ParseOptions::gfm();
-        options.constructs.math_flow = true;
-        options.constructs.math_text = true;
-        markdown::to_mdast(source, &options)
-    })
-    .ok()?
-    .ok()
-}
-
-fn block_boundary(source: &str) -> Option<usize> {
-    use markdown::mdast::Node;
-    let root = parse(source)?;
-    let children = root.children()?;
-    let [.., previous, last] = children.as_slice() else {
-        return None;
-    };
-    if !matches!(
-        previous,
-        Node::Paragraph(_) | Node::Heading(_) | Node::Code(_) | Node::Table(_)
-    ) {
-        return None;
-    }
-    let offset = last.position()?.start.offset;
-    let before = source.get(..offset)?;
-    let line = before.rfind('\n')? + 1;
-    (after_blank_line(&source.as_bytes()[..line]) && line >= previous.position()?.end.offset)
-        .then_some(line)
 }
 
 #[derive(Default)]
@@ -165,7 +143,7 @@ impl Transcript {
         (turn, start, cuts.get(index).copied())
     }
 
-    fn index(&mut self, mut mode: impl FnMut(usize) -> (bool, bool)) {
+    pub(super) fn index(&mut self, mut mode: impl FnMut(usize) -> (bool, bool)) {
         let mut row = 0;
         for (turn, parts) in self.saved.iter_mut().enumerate() {
             parts.first_row = row;
@@ -177,6 +155,113 @@ impl Transcript {
             }
         }
         self.live.first_row = row;
+    }
+
+    pub(super) fn row_count(&self, has_live_question: bool) -> usize {
+        self.live.first_row
+            + if has_live_question {
+                1 + self.live.cuts.len()
+            } else {
+                0
+            }
+    }
+
+    pub(crate) fn apply_saved(
+        &mut self,
+        keep: usize,
+        saved: Vec<AnswerParts>,
+        completed: bool,
+    ) -> bool {
+        let replaced = keep < self.saved.len();
+        self.saved.truncate(keep);
+        self.saved.extend(saved);
+        if completed {
+            self.live = AnswerParts::default();
+        }
+        replaced
+    }
+
+    pub(super) fn prepend_saved(&mut self, older: Vec<AnswerParts>) {
+        self.saved.splice(0..0, older);
+    }
+
+    pub(super) fn estimated_row_height(
+        &self,
+        turns: &[turnforge::Turn],
+        live_question: &str,
+        live_answer: &str,
+        folded: &HashSet<String>,
+        full_questions: &HashSet<String>,
+    ) -> Pixels {
+        let mut total = 0f32;
+        let mut rows = 0usize;
+        for (ix, parts) in self.saved.iter().enumerate() {
+            let Some(turn) = turns.get(ix) else { break };
+            let is_folded = folded.contains(&turn.request);
+            let q_expanded = full_questions.contains(&turn.request);
+            if is_folded {
+                total += estimate::slice_height(
+                    &turn.output,
+                    false,
+                    true,
+                    true,
+                    true,
+                    Some((&turn.input, q_expanded)),
+                );
+                rows += 1;
+                continue;
+            }
+            let cuts = parts.boundaries();
+            let pages = 1 + cuts.len();
+            if let Some((raw, expanded, height)) = parts.height.get()
+                && raw == parts.raw
+                && expanded == q_expanded
+            {
+                total += height;
+                rows += pages;
+                continue;
+            }
+            let mut height = 0.;
+            for page in 0..pages {
+                let start = if page == 0 { 0 } else { cuts[page - 1] };
+                let end = cuts.get(page).copied().unwrap_or(turn.output.len());
+                let slice = turn.output.get(start..end).unwrap_or("");
+                height += estimate::slice_height(
+                    slice,
+                    parts.raw,
+                    false,
+                    page == 0,
+                    page + 1 == pages,
+                    (page == 0).then_some((turn.input.as_str(), q_expanded)),
+                );
+                rows += 1;
+            }
+            parts.height.set(Some((parts.raw, q_expanded, height)));
+            total += height;
+        }
+        if !live_question.is_empty() {
+            let cuts = self.live.boundaries();
+            let pages = 1 + cuts.len();
+            for page in 0..pages {
+                let start = if page == 0 { 0 } else { cuts[page - 1] };
+                let end = cuts
+                    .get(page)
+                    .copied()
+                    .unwrap_or(live_answer.len())
+                    .min(live_answer.len());
+                let slice = live_answer.get(start..end).unwrap_or("");
+                total += estimate::slice_height(
+                    slice,
+                    false,
+                    false,
+                    page == 0,
+                    page + 1 == pages,
+                    (page == 0).then_some((live_question, false)),
+                );
+                rows += 1;
+            }
+        }
+        estimate::uniform_hint(total, rows)
     }
 }
 
@@ -194,6 +279,19 @@ impl Reading {
 }
 
 impl Desk {
+    pub(crate) fn displayed_partial(&self) -> &str {
+        let len = self.reading.committed.min(self.partial.len());
+        &self.partial[..len]
+    }
+
+    fn current_row_hint(&self) -> Pixels {
+        if self.reading.row_hint > px(0.) {
+            self.reading.row_hint
+        } else {
+            estimate::DEFAULT_ROW_HINT
+        }
+    }
+
     pub(crate) fn start_reply(&mut self, queued: bool) {
         let rows = &mut self.reading.rows;
         let start = rows.live.first_row;
@@ -210,20 +308,49 @@ impl Desk {
             first_row: start,
             ..Default::default()
         };
+        self.reading.drip.reset();
+        self.reading.drip_epoch = Some(std::time::Instant::now());
+        self.reading.drip_wake = None;
+        self.reading.drip_wake_at = None;
+        self.reading.drip_next_wake = None;
+        self.reading.reply_frame = Default::default();
+        self.reading.committed = 0;
+        self.reading.finish_after_drain = None;
+        let row_hint = self.current_row_hint();
         self.reading
             .navigation
-            .start_reply(&self.transcript_list, start, queued);
+            .start_reply(&self.transcript_list, start, queued, row_hint);
     }
 
-    pub(crate) fn append_reply(&mut self, delta: &str, cx: &mut Context<Self>) {
-        if !self.transcript_list.is_following_tail() {
-            self.reading.navigation.new_content = true;
+    fn drip_now(&mut self) -> f64 {
+        self.reading
+            .drip_epoch
+            .get_or_insert_with(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f64()
+    }
+
+    fn should_pace_stream(&self, cx: &App) -> bool {
+        !cx.reduce_motion()
+            && !self.cancelling
+            && self.reading.window_active
+            && self.transcript_list.is_following_tail()
+            && self.transcript_visible()
+            && (self.job.is_some() || self.reading.finish_after_drain.is_some())
+    }
+
+    fn commit_revealed(&mut self, target_shown: usize, cx: &mut Context<Self>) {
+        let target_shown = target_shown.min(self.partial.len());
+        let old_len = self.reading.committed;
+        if target_shown <= old_len {
+            return;
         }
-        let old_len = self.partial.len();
-        self.partial.push_str(delta);
+        let shown_text = &self.partial[..target_shown];
+        let delta = &shown_text[old_len..];
+        let row_hint = self.current_row_hint();
         let parts = &mut self.reading.rows.live;
         let old_count = parts.cuts.len();
-        parts.extend(&self.partial, old_len);
+        parts.extend(shown_text, old_len);
         if old_count == parts.cuts.len() {
             self.reply.update(cx, |state, cx| state.push_str(delta, cx));
         } else {
@@ -233,25 +360,342 @@ impl Desk {
                 &self.transcript_list,
                 start + common..start + old_count,
                 parts.cuts.len() - common,
+                row_hint,
             );
-            let tail = parts.display(&self.partial, parts.tail(), None);
+            let tail = parts.display(shown_text, parts.tail(), None);
             self.reply = cx.new(|cx| TextViewState::markdown(&tail, cx));
             let changed = parts.first_row + common;
             self.transcript_list.remeasure_items(changed..changed + 1);
         }
         let last = parts.first_row + parts.cuts.len();
         self.transcript_list.remeasure_items(last..last + 1);
+        self.reading.committed = target_shown;
+        self.turn_bar.last_delta = Some(std::time::Instant::now());
+    }
+
+    fn schedule_drip_timer(
+        &mut self,
+        delay: Duration,
+        fallback_drain: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let deadline = std::time::Instant::now() + delay;
+        if !fallback_drain
+            && self.reading.drip_wake.is_some()
+            && self
+                .reading
+                .drip_wake_at
+                .is_some_and(|existing| existing <= deadline)
+        {
+            return;
+        }
+        self.reading.drip_wake_at = Some(deadline);
+        self.reading.drip_wake = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |desk, cx| {
+                desk.reading.drip_wake = None;
+                desk.reading.drip_wake_at = None;
+                if fallback_drain {
+                    desk.flush_revealed(cx);
+                    desk.complete_drained_turn(cx);
+                    cx.notify();
+                } else {
+                    desk.step_drip_without_window(cx);
+                }
+            });
+        }));
+    }
+
+    fn step_drip_without_window(&mut self, cx: &mut Context<Self>) {
+        if self.partial.is_empty() || self.reading.committed >= self.partial.len() {
+            self.reading.drip_next_wake = None;
+            if self.reading.finish_after_drain.is_some() {
+                self.complete_drained_turn(cx);
+                cx.notify();
+            }
+            return;
+        }
+        let live = self.job.is_some();
+        let instant = !self.should_pace_stream(cx);
+        let now = self.drip_now();
+        let step = self.reading.drip.step(&self.partial, live, instant, now);
+        if step.changed {
+            self.commit_revealed(step.shown, cx);
+        }
+        self.reading.drip_next_wake = step.next_wake;
+        if !live && self.reading.committed >= self.partial.len() {
+            self.complete_drained_turn(cx);
+            cx.notify();
+            return;
+        }
+        if let Some(wait) = step.next_wake
+            && wait > DRIP_FRAME_THRESHOLD
+        {
+            self.schedule_drip_timer(wait, false, cx);
+        }
+        self.notify_timeline(cx);
+    }
+
+    pub(super) fn schedule_reply_frame(
+        &self,
+        window: &mut Window,
+        target: WeakEntity<Desk>,
+        next: ReplyFrame,
+    ) {
+        let slot = &self.reading.reply_frame;
+        if !ReplyFrame::request(slot, next) {
+            return;
+        }
+        let slot = slot.clone();
+        window.on_next_frame(move |window, cx| {
+            let request = slot.take();
+            let _ = target.update(cx, |desk, cx| {
+                if !std::rc::Rc::ptr_eq(&slot, &desk.reading.reply_frame) {
+                    return;
+                }
+                let committed = desk.reading.committed;
+                if request == ReplyFrame::Reveal {
+                    desk.tick_drip(window, cx);
+                }
+                // A held Markdown boundary can leave the text unchanged while
+                // the last word is still fading.
+                if desk.reading.committed == committed
+                    && window.is_visible()
+                    && window.is_window_active()
+                    && desk.should_pace_stream(cx)
+                    && desk
+                        .turn_bar
+                        .last_delta
+                        .is_some_and(|t| t.elapsed() < REPLY_FADE * 2)
+                {
+                    App::notify(cx, desk.reply.entity_id());
+                }
+            });
+        });
+    }
+
+    fn tick_drip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reading.window_active = window.is_visible() && window.is_window_active();
+        if self.partial.is_empty() || self.reading.committed >= self.partial.len() {
+            self.reading.drip_next_wake = None;
+            if self.reading.finish_after_drain.is_some() {
+                self.complete_drained_turn(cx);
+                cx.notify();
+            }
+            return;
+        }
+        let live = self.job.is_some();
+        let instant = !self.should_pace_stream(cx);
+        let now = self.drip_now();
+        let step = self.reading.drip.step(&self.partial, live, instant, now);
+        if step.changed {
+            self.commit_revealed(step.shown, cx);
+        }
+        self.reading.drip_next_wake = step.next_wake;
+        if !live && self.reading.committed >= self.partial.len() {
+            self.complete_drained_turn(cx);
+            cx.notify();
+            return;
+        }
+        if let Some(wait) = step.next_wake {
+            if wait <= DRIP_FRAME_THRESHOLD {
+                if live {
+                    self.reading.drip_wake = None;
+                    self.reading.drip_wake_at = None;
+                }
+                self.schedule_reply_frame(window, cx.weak_entity(), ReplyFrame::Reveal);
+            } else {
+                self.schedule_drip_timer(wait, false, cx);
+            }
+        }
+        if step.changed {
+            self.notify_timeline(cx);
+        }
+    }
+
+    /// Synchronizes window visibility and schedules the next Adaptive Drip frame or timer
+    /// without mutating child entities inside `Render::render`.
+    pub(in crate::view) fn sync_drip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reading.window_active = window.is_visible() && window.is_window_active();
+        let has_buffered = self.reading.committed < self.partial.len();
+        if !has_buffered && self.reading.finish_after_drain.is_none() {
+            return;
+        }
+        if !self.should_pace_stream(cx) {
+            self.schedule_reply_frame(window, cx.weak_entity(), ReplyFrame::Reveal);
+            return;
+        }
+        match self.reading.drip_next_wake {
+            Some(wait) if wait > DRIP_FRAME_THRESHOLD => {
+                self.schedule_drip_timer(wait, false, cx);
+            }
+            Some(_) => {
+                self.schedule_reply_frame(window, cx.weak_entity(), ReplyFrame::Reveal);
+            }
+            None if has_buffered || self.reading.finish_after_drain.is_some() => {
+                self.schedule_reply_frame(window, cx.weak_entity(), ReplyFrame::Reveal);
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn flush_revealed(&mut self, cx: &mut Context<Self>) {
+        self.reading.drip_wake = None;
+        self.reading.drip_wake_at = None;
+        self.reading.drip_next_wake = None;
+        let now = self.drip_now();
+        let step = self
+            .reading
+            .drip
+            .flush_to(self.partial.len(), now, self.job.is_some());
+        if step.shown > self.reading.committed {
+            self.commit_revealed(step.shown, cx);
+        }
+    }
+
+    pub(crate) fn complete_drained_turn(&mut self, cx: &mut Context<Self>) {
+        let Some(completed) = self.reading.finish_after_drain.take() else {
+            return;
+        };
+        self.reading.drip_wake = None;
+        self.reading.drip_wake_at = None;
+        self.reading.drip_next_wake = None;
+        if self.reading.committed < self.partial.len() {
+            self.flush_revealed(cx);
+        }
+        if self.queue.editing {
+            self.queue.reload_after = Some(completed);
+        } else {
+            self.reload(completed, cx);
+        }
+    }
+
+    pub(crate) fn finish_or_drain_reply(&mut self, completed: bool, cx: &mut Context<Self>) {
+        let can_drain = completed
+            && !self.queue.editing
+            && !self.partial.is_empty()
+            && self.reading.committed < self.partial.len()
+            && self.reading.window_active
+            && !cx.reduce_motion()
+            && self.transcript_list.is_following_tail()
+            && self.transcript_visible();
+        if !can_drain {
+            self.flush_revealed(cx);
+            if self.queue.editing {
+                self.queue.reload_after = Some(completed);
+            } else {
+                self.reload(completed, cx);
+            }
+            return;
+        }
+        self.reading.finish_after_drain = Some(completed);
+        let now = self.drip_now();
+        let step = self.reading.drip.step(&self.partial, false, false, now);
+        if step.changed {
+            self.commit_revealed(step.shown, cx);
+        }
+        self.reading.drip_next_wake = step.next_wake;
+        if self.reading.committed >= self.partial.len() {
+            self.complete_drained_turn(cx);
+            return;
+        }
+        // Hard fallback guarantees reload completes even if the window hides or suspends frames.
+        self.schedule_drip_timer(DRAIN_FALLBACK_TIMEOUT, true, cx);
+    }
+
+    pub(crate) fn append_reply(&mut self, delta: &str, cx: &mut Context<Self>) {
+        if !self.transcript_list.is_following_tail() {
+            self.reading.navigation.new_content = true;
+        }
+        self.partial.push_str(delta);
+        let instant = !self.should_pace_stream(cx);
+        let now = self.drip_now();
+        let step = self
+            .reading
+            .drip
+            .step(&self.partial, self.job.is_some(), instant, now);
+        if step.changed {
+            self.commit_revealed(step.shown, cx);
+        }
+        self.reading.drip_next_wake = step.next_wake;
+        if let Some(wait) = step.next_wake {
+            if wait > DRIP_FRAME_THRESHOLD {
+                self.schedule_drip_timer(wait, false, cx);
+            } else {
+                self.reading.drip_wake = None;
+                self.reading.drip_wake_at = None;
+            }
+        } else {
+            self.reading.drip_wake = None;
+            self.reading.drip_wake_at = None;
+        }
     }
 
     fn index_answers(&mut self) {
-        let reading = &mut self.reading;
-        reading.rows.index(|turn| {
-            let id = &self.data.turns[turn].request;
-            (
-                reading.folded.contains(id),
-                reading.raw_answers.contains(id),
-            )
-        });
+        self.reading
+            .reindex(&self.data.turns, &self.question, &self.partial);
+    }
+
+    pub(crate) fn restore_warm_list(&mut self, anchor: ListOffset, follow_tail: bool) {
+        self.index_answers();
+        let row_hint = self.current_row_hint();
+        let count = self.reading.row_count(&self.question);
+        scroll::restore_anchor(&self.transcript_list, count, row_hint, anchor, follow_tail);
+        self.reading
+            .navigation
+            .sync_from_list(&self.transcript_list);
+    }
+
+    /// Prepends an older page of completed turns above the current hot window while
+    /// shifting the virtual list's top anchor by the exact inserted row count so
+    /// the user's reading position stays completely motionless.
+    pub(crate) fn prepend_older_turns(
+        &mut self,
+        page: turnforge::HistoryPage,
+        older_refs: Vec<Vec<Reference>>,
+        older_parts: Vec<AnswerParts>,
+    ) {
+        self.data.oldest_cursor = page.next_before;
+        self.data.total_turns = page.total.max(self.data.turns.len() + page.turns.len());
+        if page.turns.is_empty() {
+            return;
+        }
+        let was_tail = self.transcript_list.is_following_tail();
+        let old_anchor = self.transcript_list.logical_scroll_top();
+        let old_rows = self.reading.row_count(&self.question);
+
+        let mut combined = page.turns;
+        let existing = std::mem::take(&mut self.data.turns);
+        match std::sync::Arc::try_unwrap(existing) {
+            Ok(mut tail) => combined.append(&mut tail),
+            Err(shared) => {
+                for turn in shared.iter() {
+                    combined.push(turnforge::Turn {
+                        images: turn.images.clone(),
+                        audio: turn.audio.clone(),
+                        request: turn.request.clone(),
+                        input: turn.input.clone(),
+                        output: turn.output.clone(),
+                    });
+                }
+            }
+        }
+        self.data.turns = std::sync::Arc::new(combined);
+        self.reading.references.splice(0..0, older_refs);
+        self.reading.rows.prepend_saved(older_parts);
+        self.index_answers();
+
+        let new_rows = self.reading.row_count(&self.question);
+        let added_rows = new_rows.saturating_sub(old_rows);
+        let row_hint = self.current_row_hint();
+        let shifted = ListOffset {
+            item_ix: old_anchor.item_ix + added_rows,
+            offset_in_item: old_anchor.offset_in_item,
+        };
+        scroll::restore_anchor(&self.transcript_list, new_rows, row_hint, shifted, was_tail);
+        self.reading
+            .navigation
+            .sync_from_list(&self.transcript_list);
     }
 
     pub(crate) fn restore_rows(&mut self, keep: usize, saved: Vec<AnswerParts>, completed: bool) {
@@ -265,6 +709,7 @@ impl Desk {
             self.reading.rows.live = AnswerParts::default();
         }
         self.index_answers();
+        let row_hint = self.current_row_hint();
         let live = &self.reading.rows.live;
         let count = live.first_row
             + if self.question.is_empty() {
@@ -273,7 +718,7 @@ impl Desk {
                 1 + live.cuts.len()
             };
         if replaced || self.transcript_list.item_count() != count {
-            scroll::restore(&self.transcript_list, count);
+            scroll::restore(&self.transcript_list, count, row_hint);
         } else if count > 0 {
             let last = self
                 .reading
@@ -290,9 +735,15 @@ impl Desk {
         let start = self.reading.rows.first(turn);
         let old_end = self.reading.rows.first(turn + 1);
         self.index_answers();
+        let row_hint = self.current_row_hint();
         let end = self.reading.rows.first(turn + 1);
         if end != old_end {
-            scroll::splice(&self.transcript_list, start + 1..old_end, end - start - 1);
+            scroll::splice(
+                &self.transcript_list,
+                start + 1..old_end,
+                end - start - 1,
+                row_hint,
+            );
         }
         // Source and preview can have the same row count but different heights.
         self.transcript_list.remeasure_items(start..end);
@@ -358,6 +809,23 @@ mod tests {
         assert_eq!(keep(&old, &new), 501);
         new[0].request.push('x');
         assert_eq!(keep(&old, &new), 0);
+    }
+
+    #[test]
+    fn media_markers_split_across_deltas_match_reopened_answers() {
+        assert!(!AnswerParts::from_source("plain [text](https://example.org)").has_media);
+        for source in [
+            "示例 ![图](plot.png)",
+            "~~~Mermaid\ngraph LR\nA --> B\n~~~",
+            "[a]: b\n\n![x][a]",
+        ] {
+            let mut live = AnswerParts::default();
+            for (pos, ch) in source.char_indices() {
+                live.extend(&source[..pos + ch.len_utf8()], pos);
+            }
+            assert!(live.has_media);
+            assert!(AnswerParts::from_source(source).has_media);
+        }
     }
 
     #[test]
@@ -443,5 +911,85 @@ mod tests {
             assert_eq!(layout.answer_row(1, cut - 1), first);
             assert_eq!(layout.answer_row(1, cut), first + 1);
         }
+    }
+
+    #[test]
+    fn very_long_reply_beyond_16kib_keeps_splitting_incrementally() {
+        let chunk = "这是一段超过十六千字节后仍需持续增量分段的正文内容，确保流式尾块始终保持有界大小。\n\n";
+        let source = chunk.repeat(400) + "结尾段落";
+        assert!(source.len() > 40 * 1024);
+        let saved = AnswerParts::from_source(&source);
+        assert!(saved.cuts.len() >= 25);
+        assert!(saved.tail() > 35 * 1024);
+
+        let mut live = AnswerParts::default();
+        let mut pos = 0;
+        while pos < source.len() {
+            let mut next = (pos + 97).min(source.len());
+            while next < source.len() && !source.is_char_boundary(next) {
+                next += 1;
+            }
+            live.extend(&source[..next], pos);
+            pos = next;
+        }
+        assert_eq!(live.cuts, saved.cuts);
+    }
+
+    #[test]
+    fn display_math_and_html_blocks_stay_intact() {
+        let math_body = "x_i = y_i + 1\n\n".repeat(20);
+        let math_doc = format!("$$\n{math_body}$$\n\n后续");
+        let math_parts = AnswerParts::from_source(&math_doc);
+        let math_end = math_doc.find("$$\n\n后续").unwrap();
+        assert!(!math_parts.cuts.iter().any(|&c| c > 0 && c < math_end));
+
+        let html_body = "inside comment\n\n".repeat(20);
+        let html_doc = format!("<!--\n{html_body}-->\n\n后续");
+        let html_parts = AnswerParts::from_source(&html_doc);
+        let html_end = html_doc.find("-->").unwrap();
+        assert!(!html_parts.cuts.iter().any(|&c| c > 0 && c < html_end));
+    }
+
+    #[test]
+    fn transcript_row_height_adapts_to_short_folded_and_long_sessions() {
+        use std::collections::HashSet;
+        let short_turn = turnforge::Turn {
+            request: "s".into(),
+            input: "hi".into(),
+            output: "hello".into(),
+            audio: vec![],
+            images: vec![],
+        };
+        let short_rows = Transcript {
+            saved: vec![AnswerParts::from_source(&short_turn.output)],
+            ..Default::default()
+        };
+        let empty = HashSet::new();
+        let short_hint = short_rows.estimated_row_height(&[short_turn], "", "", &empty, &empty);
+
+        let code = format!("```rust\n{}```", "let v = 1;\n".repeat(16));
+        let long_turn = turnforge::Turn {
+            request: "l".into(),
+            input: "请写一段代码".into(),
+            output: code.clone(),
+            audio: vec![],
+            images: vec![],
+        };
+        let long_rows = Transcript {
+            saved: vec![AnswerParts::from_source(&code)],
+            ..Default::default()
+        };
+        let long_hint = long_rows.estimated_row_height(
+            std::slice::from_ref(&long_turn),
+            "",
+            "",
+            &empty,
+            &empty,
+        );
+        let folded: HashSet<String> = ["l".to_owned()].into_iter().collect();
+        let folded_hint = long_rows.estimated_row_height(&[long_turn], "", "", &folded, &empty);
+
+        assert!(long_hint > short_hint);
+        assert!(long_hint > folded_hint);
     }
 }

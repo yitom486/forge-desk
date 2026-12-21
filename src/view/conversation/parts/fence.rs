@@ -1,16 +1,24 @@
 //! Display long top-level fences in bounded pieces of the existing transcript.
 //! All offsets refer to the original Markdown. A repeated opening fence is
 //! only supplied to TextView; it never enters the conversation or clipboard.
-use super::{AnswerParts, MAX_PROBE_BYTES, parse};
+use super::AnswerParts;
 use std::borrow::Cow;
 
 const LINES: usize = 12;
+const MAX_SYNTECT_PROBE_BYTES: usize = 16 * 1024;
 
 pub(super) struct Fence {
     start: usize,
     body: usize,
-    language: Option<String>,
     end: Option<usize>,
+}
+
+pub(super) struct PendingFence {
+    start: usize,
+    body: usize,
+    language: Option<String>,
+    lines: usize,
+    promoted: bool,
 }
 
 fn strip_newline(s: &str) -> &str {
@@ -20,39 +28,6 @@ fn strip_newline(s: &str) -> &str {
 }
 
 impl Fence {
-    // Ask the same Markdown parser as the main view. Only split column-zero
-    // fences whose code is a literal slice (no list or quote indentation).
-    fn open(source: &str, start: usize, next: usize) -> Option<Self> {
-        let prefix = &source[start..next];
-        if prefix.len() > MAX_PROBE_BYTES || !(prefix.contains("```") || prefix.contains("~~~")) {
-            return None;
-        }
-        let root = parse(prefix)?;
-        let markdown::mdast::Node::Code(code) = root.children()?.last()? else {
-            return None;
-        };
-        let pos = &code.position.as_ref()?.start;
-        if pos.column != 1 {
-            return None;
-        }
-        let start = start + pos.offset;
-        let block = source.get(start..next)?;
-        if !block.starts_with("```") && !block.starts_with("~~~") {
-            return None;
-        }
-        let body = start + block.find('\n')? + 1;
-        let text = strip_newline(&source[body..next]);
-        if text != code.value || text.lines().count() < LINES {
-            return None;
-        }
-        Some(Self {
-            start,
-            body,
-            language: code.lang.clone(),
-            end: None,
-        })
-    }
-
     fn closes(&self, source: &str, line: &str) -> bool {
         let opener = &source[self.start..self.body];
         let marker = opener.as_bytes()[0] as char;
@@ -80,55 +55,79 @@ impl Fence {
 }
 
 impl AnswerParts {
-    // Only examine lines once the next byte exists. This makes the cut
-    // positions independent of whether the CLI sends one byte or one turn.
-    pub(super) fn code_line(&mut self, source: &str, next: usize) -> bool {
-        self.lines += 1;
-        if let Some(fence) = self.fences.last_mut().filter(|f| f.end.is_none()) {
-            let line = source[..next - 1].rfind('\n').map_or(0, |i| i + 1);
-            if fence.closes(source, &source[line..next]) {
-                fence.end = Some(line);
-                self.cuts.push(next);
-                self.gaps = 0;
-                self.lines = 0;
-            } else if self.lines >= LINES {
-                // Keep a real line in the new tail even if the next delta
-                // contains only the closing fence.
+    pub(super) fn open_top_fence(
+        &mut self,
+        source: &str,
+        start: usize,
+        body: usize,
+        lang: Option<(usize, usize)>,
+        can_cut_before: bool,
+    ) {
+        if can_cut_before && start > self.tail() {
+            self.cuts.push(start);
+            self.cursor.note_cut(start);
+        }
+        self.pending_fence = Some(PendingFence {
+            start,
+            body,
+            language: lang.map(|(a, b)| source[a..b].to_owned()),
+            lines: 0,
+            promoted: false,
+        });
+    }
+
+    pub(super) fn step_top_fence_line(
+        &mut self,
+        source: &str,
+        line_start: usize,
+        line_end: usize,
+        closes: bool,
+    ) {
+        let Some(mut pending) = self.pending_fence.take() else {
+            return;
+        };
+        if closes {
+            if pending.promoted {
+                if let Some(fence) = self.fences.last_mut() {
+                    fence.end = Some(line_start);
+                }
+                self.cuts.push(line_end);
+                self.cursor.note_cut(line_end);
+            }
+            return;
+        }
+        pending.lines += 1;
+        if pending.lines >= LINES {
+            pending.lines = 0;
+            if pending.promoted {
                 let start = *self.cuts.last().unwrap();
                 if can_restart(
-                    fence.language.as_deref(),
-                    &source[start..line],
-                    &source[line..next],
+                    pending.language.as_deref(),
+                    &source[start..line_start],
+                    &source[line_start..line_end],
                 ) {
-                    self.cuts.push(line);
+                    self.cuts.push(line_start);
+                    self.cursor.note_cut(line_start);
                 }
-                self.lines = 0;
+            } else if can_restart(
+                pending.language.as_deref(),
+                &source[pending.body..line_start],
+                &source[line_start..line_end],
+            ) {
+                if pending.start > self.tail() {
+                    self.cuts.push(pending.start);
+                }
+                self.cuts.push(line_start);
+                self.cursor.note_cut(line_start);
+                self.fences.push(Fence {
+                    start: pending.start,
+                    body: pending.body,
+                    end: None,
+                });
+                pending.promoted = true;
             }
-            return true;
         }
-        if self.lines < LINES {
-            return false;
-        }
-        self.lines = 0;
-        let start = self.tail();
-        let Some(fence) = Fence::open(source, start, next) else {
-            return false;
-        };
-        let line = source[..next - 1].rfind('\n').unwrap() + 1;
-        if !can_restart(
-            fence.language.as_deref(),
-            &source[fence.body..line],
-            &source[line..next],
-        ) {
-            return false;
-        }
-        if fence.start > start {
-            self.cuts.push(fence.start);
-        }
-        self.cuts.push(line);
-        self.fences.push(fence);
-        self.gaps = 0;
-        true
+        self.pending_fence = Some(pending);
     }
 
     fn fence(&self, start: usize) -> Option<&Fence> {
@@ -196,7 +195,7 @@ fn can_restart(language: Option<&str>, piece: &str, next: &str) -> bool {
     if matches!(language, "text" | "txt" | "plaintext") {
         return true;
     }
-    if piece.len() + next.len() > MAX_PROBE_BYTES {
+    if piece.len() + next.len() > MAX_SYNTECT_PROBE_BYTES {
         return false;
     }
     let Some(syntax) = SYNTAXES.find_syntax_by_token(language) else {

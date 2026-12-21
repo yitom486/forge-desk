@@ -14,7 +14,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::mpsc;
-pub(crate) use turnforge::native::{Phase, TurnObserver};
+#[cfg(test)]
+pub(crate) use turnforge::native::PoolConfig;
+pub(crate) use turnforge::native::{Phase, SessionPool, TurnObserver};
 use turnforge::{
     Harness, Key,
     native::{
@@ -28,6 +30,8 @@ pub struct Progress {
     pub claimed: Option<String>,
     pub status: String,
     pub text: String,
+    pub summary: String,
+    consumed: usize,
     pub report: Option<Report>,
     pub approval: Option<Approval>,
     pub controls: Option<Controls>,
@@ -190,9 +194,10 @@ pub struct Job {
     waiter: Option<std::thread::JoinHandle<()>>,
 }
 impl Job {
-    pub fn submit(
+    pub fn submit_pooled(
         request: Request,
         next: bool,
+        pool: Option<&SessionPool>,
         spawn: impl FnOnce(std::pin::Pin<Box<dyn Future<Output = ()> + Send>>),
     ) -> Result<(Self, mpsc::Receiver<()>), Error> {
         if request.cwd.as_os_str() != std::path::Path::new(request.key.parts()[0]).as_os_str() {
@@ -211,6 +216,7 @@ impl Job {
         let claim = feed.clone();
         let context = feed.clone();
         let tools = feed.clone();
+        let summary = feed.clone();
         let interactions = feed.clone();
         let text = feed.clone();
         let label = request
@@ -220,6 +226,7 @@ impl Job {
         let agent = request
             .agent()?
             .with_stop_note(note)
+            .with_summary(move |delta| summary.update(|p| p.summary.push_str(delta)))
             .with_queue_claim(move |input| claim.update(|p| p.claimed = Some(input.into())))
             .with_context(move |used, cap| context.observe(|r| r.context = Some((used, cap))))
             .with_tool_events(move |event| tools.observe(|r| r.record(event)));
@@ -239,13 +246,15 @@ impl Job {
         } else {
             Submission::Text(request.input)
         };
-        let worker = agent.start(
-            move || Harness::open(request.db),
-            request.key,
-            request.id,
-            submission,
-            move |chunk| text.update(|p| p.text.push_str(chunk)),
-        )?;
+        let db = request.db;
+        let open_store = move || Harness::open(db);
+        let emit = move |chunk: &str| text.update(|p| p.text.push_str(chunk));
+        let worker = match pool {
+            Some(pool) => {
+                agent.start_pooled(pool, open_store, request.key, request.id, submission, emit)?
+            }
+            None => agent.start(open_store, request.key, request.id, submission, emit)?,
+        };
         let mut phases = worker.observer();
         let job = Self {
             steering: worker.steering.clone().map(Steering),
@@ -317,8 +326,51 @@ impl Job {
     pub fn cancel(&self) {
         self.stop.cancel();
     }
-    pub fn take_progress(&self, available: bool) -> Progress {
-        let mut update = std::mem::take(&mut *self.pending.lock().unwrap());
+    /// Drains coalesced progress updates while bounding the text chunk taken in one frame.
+    /// Returns `(progress, has_more)` so the UI can resume remaining text on the next frame
+    /// without stalling input or scrolling during high-throughput bursts.
+    pub fn take_progress_bounded(
+        &self,
+        available: bool,
+        max_text_bytes: Option<usize>,
+    ) -> (Progress, bool) {
+        let (mut update, has_more) = {
+            let mut pending = self.pending.lock().unwrap();
+            let mut update = Progress {
+                form: pending.form.take(),
+                claimed: pending.claimed.take(),
+                status: std::mem::take(&mut pending.status),
+                text: String::new(),
+                summary: std::mem::take(&mut pending.summary),
+                consumed: 0,
+                report: pending.report.take(),
+                approval: pending.approval.take(),
+                controls: pending.controls.take(),
+                stop_note: pending.stop_note.take(),
+            };
+            let start = pending.consumed;
+            let tail = &pending.text[start..];
+            let n = max_text_bytes.map_or(tail.len(), |limit| {
+                crate::view::state::utf8_prefix_len(tail, limit)
+            });
+            let more = n < tail.len();
+            if more {
+                update.text = tail[..n].to_owned();
+                pending.consumed += n;
+                // Under sustained backpressure retain at most one extra backlog.
+                if pending.consumed >= pending.text.len() / 2 {
+                    let offset = pending.consumed;
+                    pending.text.drain(..offset);
+                    pending.consumed = 0;
+                }
+            } else {
+                update.text = std::mem::take(&mut pending.text);
+                update.text.drain(..start);
+                pending.consumed = 0;
+            }
+            (update, more)
+        };
+        let mut more_cards = false;
         if available {
             let mut cards = self.cards.lock().unwrap();
             while let Some(card) = cards.pop_front() {
@@ -331,8 +383,9 @@ impl Job {
                 }
                 break;
             }
+            more_cards = cards.iter().any(|c| !c.closed());
         }
-        update
+        (update, has_more || more_cards)
     }
     pub fn finish(self) -> Completion {
         self.result
@@ -354,9 +407,22 @@ impl Job {
     pub fn start(request: Request) -> Result<(Self, mpsc::Receiver<()>), Error> {
         Self::launch(request, false)
     }
+    pub fn start_pooled(
+        request: Request,
+        pool: &SessionPool,
+    ) -> Result<(Self, mpsc::Receiver<()>), Error> {
+        Self::launch_pooled(request, false, Some(pool))
+    }
     pub fn launch(request: Request, next: bool) -> Result<(Self, mpsc::Receiver<()>), Error> {
+        Self::launch_pooled(request, next, None)
+    }
+    pub fn launch_pooled(
+        request: Request,
+        next: bool,
+        pool: Option<&SessionPool>,
+    ) -> Result<(Self, mpsc::Receiver<()>), Error> {
         let mut waiter = None;
-        let (mut job, events) = Self::submit(request, next, |future| {
+        let (mut job, events) = Self::submit_pooled(request, next, pool, |future| {
             waiter = Some(std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .build()
@@ -371,6 +437,6 @@ impl Job {
         self.waiter.as_ref().is_some_and(|j| j.is_finished())
     }
     pub fn progress(&self) -> Progress {
-        self.take_progress(true)
+        self.take_progress_bounded(true, None).0
     }
 }

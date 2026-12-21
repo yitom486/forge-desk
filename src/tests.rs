@@ -404,6 +404,168 @@ fn streaming_actions_move_with_follow_mode(cx: &mut gpui_kit::TestAppContext) {
     .unwrap();
 }
 
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires the local codex-test-server"]
+fn adaptive_drip_paces_markdown_safely_and_flushes_for_handoff(cx: &mut gpui_kit::TestAppContext) {
+    use crate::{Desk, Library, Preferences, view::Tasks};
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("mode"), "desk-read").unwrap();
+    let workspace = Workspace::open(tmp.path()).unwrap();
+    let db = tmp.path().join("sessions.sqlite");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(870.), px(630.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db.clone(), Some(workspace.root.clone()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+    let (job, _events) = Job::start(stream_request(&workspace)).unwrap();
+    wait_for(|| job.done());
+    let burst = "第一段正文用于验证平滑流式吐字与安全边界。\n\n| 列1 | 列2";
+    cx.update_window(handle.into(), |_, w, _| w.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        assert!(w.is_visible() && w.is_window_active());
+        desk.update(cx, |s, cx| {
+            s.job = Some(job);
+            s.question = "stream".into();
+            s.report_id = "drip-request".into();
+            s.start_reply(false);
+            cx.notify();
+        });
+        w.render_frame(cx);
+        desk.update(cx, |s, cx| {
+            s.append_reply(burst, cx);
+            let shown = s.displayed_partial();
+            assert!(!shown.is_empty());
+            assert!(shown.len() < burst.len());
+            assert!(!shown.contains("| 列1"));
+            cx.notify();
+        });
+        w.render_frame(cx);
+        // Copy always returns full arrived Markdown even while drip is still pacing.
+        w.click(("copy", 0usize), cx);
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), burst);
+        // Closing the table row and flushing commits the complete byte-identical reply.
+        let tail = " |\n| --- | --- |\n";
+        let full = format!("{burst}{tail}");
+        desk.update(cx, |s, cx| {
+            s.append_reply(tail, cx);
+            s.flush_revealed(cx);
+            assert_eq!(s.displayed_partial(), full);
+            let saved = [turnforge::Turn {
+                request: "drip-request".into(),
+                input: "stream".into(),
+                output: full.clone(),
+                audio: vec![],
+                images: vec![],
+            }];
+            s.reading
+                .finish_stream(&saved, &s.report_id, &s.partial, &s.reply);
+            cx.notify();
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires the local codex-test-server"]
+fn switching_sessions_during_active_job_parks_stream_and_catches_up_on_return(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::{Desk, Library, Preferences, view::Tasks};
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("mode"), "desk-read").unwrap();
+    let workspace = Workspace::open(tmp.path()).unwrap();
+    let db = tmp.path().join("sessions.sqlite");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(1100.), px(720.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db.clone(), Some(workspace.root.clone()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+
+    let mut req = stream_request(&workspace);
+    req.key = workspace.key("live-topic");
+    req.id = "live-req-1".into();
+    let (job, _events) = Job::start(req).unwrap();
+    wait_for(|| job.done());
+
+    let live_key = (workspace.root.clone(), "live-topic".to_owned());
+    cx.update_window(handle.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| {
+            s.selected = "live-topic".into();
+            s.job = Some(job);
+            s.question = "后台流式提问".into();
+            s.report_id = "live-req-1".into();
+            s.task_serial = s.track(cx);
+            s.start_reply(false);
+            cx.notify();
+        });
+        w.render_frame(cx);
+
+        // Switch away to another topic WHILE live-topic's job is still active!
+        desk.update(cx, |s, cx| {
+            s.select("other-topic".into(), w, cx);
+            assert_eq!(s.selected, "other-topic");
+            assert!(s.job.is_none());
+            assert!(s.sessions.contains(&live_key));
+            // Drain streaming deltas while live-topic is parked in background.
+            let _ = s.apply_progress_slice_for(&live_key, false, cx);
+            assert_eq!(s.sessions.get_mut(&live_key).unwrap().partial, "abcdef");
+            // Edit a draft in other-topic without disturbing live-topic.
+            s.input.update(cx, |i, cx| i.set_value("草稿B", w, cx));
+        });
+        w.render_frame(cx);
+
+        // Switch back to live-topic: 0 ms warm unpark + instant catch-up of parked deltas!
+        desk.update(cx, |s, cx| {
+            s.select("live-topic".into(), w, cx);
+            assert!(!s.loading);
+            assert!(s.job.is_some());
+            assert_eq!(s.displayed_partial(), "abcdef");
+            assert_eq!(s.question, "后台流式提问");
+        });
+        w.render_frame(cx);
+
+        // Switch away once more and finish the turn while live-topic is parked.
+        desk.update(cx, |s, cx| {
+            let serial = s.task_serial;
+            s.select("other-topic".into(), w, cx);
+            assert_eq!(s.input.read(cx).value().as_ref(), "草稿B");
+            s.finish_turn_for(&live_key, serial, cx);
+            assert!(
+                cx.global::<Tasks>()
+                    .active(&workspace.root, "live-topic")
+                    .is_none()
+            );
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+}
+
 #[test]
 #[ignore = "requires the local codex-test-server"]
 fn slow_consumer_keeps_all_chunks_and_silent_replay_closes() {
@@ -651,4 +813,154 @@ fn task_receipts_are_scoped_read_only_and_do_not_return_message_text() {
     );
     assert_eq!(ws.load(&db, "b").unwrap().queued, ["same"]);
     assert_eq!(h.history(&ws.key("a")).unwrap()[0].output, "private output");
+}
+
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires the local codex-test-server"]
+fn desk_reuses_global_agent_pool_across_turns_and_updates_status(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::{AgentPool, Desk, Library, Preferences, turn::launch_status, view::Tasks};
+    use gpui_kit::{AppContext, base::Root, px, size};
+
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("mode"), "desk-read").unwrap();
+    let workspace = Workspace::open(tmp.path()).unwrap();
+    let db = tmp.path().join("sessions.sqlite");
+    let pool = AgentPool::default();
+    let pool_handle = pool.0.clone();
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+        cx.set_global(pool);
+    });
+
+    let mut desk = None;
+    let handle = cx.open_window(size(px(1080.), px(720.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db.clone(), Some(workspace.root.clone()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+
+    let topic = cx
+        .update_window(handle.into(), |_, _, cx| desk.read(cx).selected.clone())
+        .unwrap();
+    let key = workspace.key(&topic);
+    let make_req = |id: &str, input: &str| Request {
+        account: None,
+        db: db.clone(),
+        cwd: workspace.root.clone(),
+        key: key.clone(),
+        program: fixture(),
+        acp: None,
+        servers: vec![],
+        attachment: None,
+        plan: false,
+        write: false,
+        ask: false,
+        selection: None,
+        input: input.into(),
+        id: id.into(),
+    };
+
+    // Before Turn 1: pool is cold -> launch_status displays "正在连接 ...".
+    cx.update(|cx| {
+        let warm = cx.global::<AgentPool>().0.has_warm(&key);
+        assert!(!warm);
+        assert_eq!(launch_status("Codex", warm), "正在连接 Codex");
+    });
+
+    let (job1, _) = Job::start_pooled(make_req("1", "early"), &pool_handle).unwrap();
+    wait_for(|| job1.done());
+    assert_eq!(job1.finish().unwrap(), "abc");
+
+    // After Turn 1: global AgentPool reports warm for this topic (and cold for siblings).
+    cx.update(|cx| {
+        let global = &cx.global::<AgentPool>().0;
+        assert!(global.has_warm(&key));
+        assert!(!global.has_warm(&workspace.key("other-topic")));
+        assert_eq!(
+            launch_status("Codex", global.has_warm(&key)),
+            "正在发送给 Codex"
+        );
+        assert_eq!((global.stats().idle, global.stats().misses), (1, 1));
+    });
+
+    // Turn 2 hits the warm connection in the same global pool with zero thread/resume.
+    let (job2, _) = Job::start_pooled(make_req("2", "second"), &pool_handle).unwrap();
+    wait_for(|| job2.done());
+    assert_eq!(job2.finish().unwrap(), "second");
+    assert_eq!(
+        (pool_handle.stats().hits, pool_handle.stats().misses),
+        (1, 1)
+    );
+    let log = fs::read_to_string(tmp.path().join("log")).unwrap();
+    assert_eq!(log.matches("initialize\n").count(), 1);
+    assert_eq!(log.matches("thread/start").count(), 1);
+    assert_eq!(log.matches("thread/resume").count(), 0);
+    assert_eq!(log.matches("turn/start").count(), 2);
+
+    pool_handle.shutdown_and_wait(Duration::from_secs(2));
+    assert_eq!(pool_handle.stats().idle, 0);
+}
+
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+fn submit_during_drain_is_scoped_to_the_unchanged_draft(cx: &mut gpui_kit::TestAppContext) {
+    use crate::{Desk, Handoff, Library, Preferences, view::Tasks};
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+    let tmp = tempdir().unwrap();
+    let db = tmp.path().join("sessions.sqlite");
+    let workspace = Workspace::open(tmp.path()).unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(890.), px(660.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db.clone(), Some(workspace.root.clone()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+    for mode in ["edit", "switch", "unchanged"] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                // No CLI can launch. A forwarded submit opens agent setup.
+                s.agents.all.clear();
+                s.agents.panel = None;
+                s.input.update(cx, |i, cx| i.set_value("继续", w, cx));
+                s.reading.finish_after_drain = Some(true);
+                s.send(w, cx);
+                s.send(w, cx);
+                assert!(matches!(s.handoff, Handoff::Submit { .. }));
+                match mode {
+                    "edit" => s.input.update(cx, |i, cx| i.set_value("继续修改", w, cx)),
+                    "switch" => s.select("another-topic".to_owned(), w, cx),
+                    _ => {}
+                }
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let s = desk.read(cx);
+            assert!(matches!(s.handoff, Handoff::Idle), "mode={mode}");
+            assert_eq!(s.agents.panel.is_some(), mode == "unchanged");
+            if mode == "edit" {
+                assert_eq!(s.input.read(cx).value().as_ref(), "继续修改");
+            }
+        })
+        .unwrap();
+    }
 }

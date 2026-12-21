@@ -1,5 +1,11 @@
+mod disclosure;
+mod drip;
+mod estimate;
 mod parts;
+mod rich;
 mod scroll;
+mod snap;
+mod trace;
 use super::*;
 use gpui_kit::component::{
     bubble::{Bubble, BubbleContent, BubbleVariant},
@@ -16,13 +22,51 @@ use std::collections::HashSet;
 
 const REPLY_FADE: Duration = Duration::from_millis(150);
 const REPLY_STAGGER: Duration = Duration::from_millis(4);
+const DRIP_FRAME_THRESHOLD: Duration = Duration::from_millis(16);
+const DRAIN_FALLBACK_TIMEOUT: Duration = Duration::from_millis(140);
+
+// The list can lay out its tail more than once per frame. A pending reveal
+// also repaints the fade, so it takes priority over a fade-only request.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum ReplyFrame {
+    #[default]
+    Idle,
+    Fade,
+    Reveal,
+}
+
+impl ReplyFrame {
+    fn request(slot: &std::cell::Cell<Self>, next: Self) -> bool {
+        let current = slot.get();
+        if current == Self::Idle || next == Self::Reveal {
+            slot.set(next);
+        }
+        current == Self::Idle
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Reading {
+    pub(crate) live_summary: String,
+    trace_open: HashSet<(String, &'static str)>,
     pub(super) navigation: scroll::Navigation,
     pub(crate) rows: parts::Transcript,
+    pub(super) copy_token: std::sync::Arc<()>,
     pub(crate) load_token: std::sync::Arc<()>,
     pub(crate) references: Vec<Vec<Reference>>,
+    pub(super) drip: drip::Drip,
+    pub(super) drip_epoch: Option<std::time::Instant>,
+    pub(super) drip_wake: Option<Task<()>>,
+    pub(super) drip_wake_at: Option<std::time::Instant>,
+    pub(super) drip_next_wake: Option<Duration>,
+    reply_frame: std::rc::Rc<std::cell::Cell<ReplyFrame>>,
+    pub(crate) disclosures: disclosure::Disclosures,
+    pub(super) disclosure_frame_scheduled: std::rc::Rc<std::cell::Cell<bool>>,
+    pub(super) committed: usize,
+    pub(super) window_active: bool,
+    pub(super) row_hint: Pixels,
+    pub(crate) deferred_reload: bool,
+    pub(crate) finish_after_drain: Option<bool>,
     // Reuse one parsed reply across the stream-to-history handoff.
     streamed: Option<(String, Entity<TextViewState>)>,
     full_questions: HashSet<String>,
@@ -33,6 +77,83 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
+    pub(crate) fn prepare_for_park(&mut self) {
+        self.load_token = Default::default();
+        self.copy_token = Default::default();
+        self.drip_wake = None;
+        self.drip_wake_at = None;
+        self.drip_next_wake = None;
+        self.reply_frame = Default::default();
+        self.disclosures.clear();
+        self.disclosure_frame_scheduled = Default::default();
+        self.navigation.clear_transient();
+        self.deferred_reload = false;
+    }
+
+    /// Drops heavy derived caches (`AnswerParts`, `references`, `streamed`) when a
+    /// parked session is compressed into a [`super::cold_pack::ColdPack`], while keeping
+    /// user reading state (`folded`, `raw_answers`, `full_questions`, `located`, `row_hint`).
+    pub(crate) fn release_derived_for_cold_pack(&mut self) {
+        self.rows = Default::default();
+        self.references.clear();
+        self.references.shrink_to_fit();
+        self.streamed = None;
+    }
+
+    pub(crate) fn reindex(&mut self, turns: &[turnforge::Turn], question: &str, partial: &str) {
+        self.rows.index(|turn| {
+            let id = &turns[turn].request;
+            (self.folded.contains(id), self.raw_answers.contains(id))
+        });
+        let live_shown = &partial[..self.committed.min(partial.len())];
+        self.row_hint = self.rows.estimated_row_height(
+            turns,
+            question,
+            live_shown,
+            &self.folded,
+            &self.full_questions,
+        );
+    }
+
+    pub(crate) fn row_count(&self, question: &str) -> usize {
+        self.rows.row_count(!question.is_empty())
+    }
+
+    pub(crate) fn has_uncommitted(&self, partial_len: usize) -> bool {
+        self.committed < partial_len
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_reloaded_rows(
+        &mut self,
+        keep: usize,
+        references: Vec<Vec<Reference>>,
+        parts: Vec<AnswerParts>,
+        completed: bool,
+        turns: &[turnforge::Turn],
+        question: &str,
+        partial: &str,
+    ) {
+        self.references.truncate(keep);
+        self.references.extend(references);
+        let replaced = self.rows.apply_saved(keep, parts, completed);
+        if replaced && !completed {
+            self.streamed = None;
+        }
+        self.reindex(turns, question, partial);
+    }
+
+    pub(crate) fn reset_drip_after_reload(&mut self) {
+        self.drip.reset();
+        self.drip_epoch = None;
+        self.drip_wake = None;
+        self.drip_wake_at = None;
+        self.drip_next_wake = None;
+        self.reply_frame = Default::default();
+        self.committed = 0;
+        self.finish_after_drain = None;
+    }
+
     pub(crate) fn finish_stream(
         &mut self,
         turns: &[turnforge::Turn],
@@ -40,8 +161,9 @@ impl Reading {
         partial: &str,
         reply: &Entity<TextViewState>,
     ) {
-        self.streamed =
-            matching_reply(turns, request, partial).then(|| (request.to_owned(), reply.clone()));
+        self.streamed = (self.committed == partial.len()
+            && matching_reply(turns, request, partial))
+        .then(|| (request.to_owned(), reply.clone()));
     }
 }
 
@@ -186,6 +308,10 @@ impl Desk {
             self.reading.located = Some((number, request));
             self.remeasure_header(ix);
             self.show_row(self.reading.rows.first(ix));
+        } else if self.data.oldest_cursor.is_some() {
+            self.reading.requested = Some((number, request));
+            self.load_older_turns(crate::store::OLDER_PAGE_TURNS, cx);
+            return;
         } else if self.notice.is_none() {
             self.notice = Some(format!(
                 "任务 #{number} 没有已保存的对话轮次，可在任务中心查看回执。"
@@ -199,10 +325,151 @@ impl Desk {
     }
 
     pub(crate) fn transcript_visible(&self) -> bool {
-        !self.workspace_panel
-            && self.form.is_none()
-            && self.changes.is_none()
-            && self.agents.panel.is_none()
+        self.active_surface().is_transcript()
+    }
+
+    fn should_animate_disclosure(&self, cx: &App) -> bool {
+        !cx.reduce_motion() && self.reading.window_active && self.transcript_visible()
+    }
+
+    pub(super) fn toggle_inline_tools(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.tool_view.expanded = !self.tool_view.expanded;
+        let opening = self.tool_view.expanded;
+        if self.should_animate_disclosure(cx) {
+            let request = self
+                .data
+                .turns
+                .get(ix)
+                .map_or_else(|| self.report_id.clone(), |t| t.request.clone());
+            let shown_steps = self.report.steps.len().min(3);
+            let max_h = (shown_steps as f32) * 26.0 + 44.0;
+            self.reading.disclosures.toggle(
+                disclosure::DisclosureKey::InlineTools(request),
+                opening,
+                0.0,
+                max_h,
+                ix,
+                std::time::Instant::now(),
+            );
+        } else {
+            self.reading.disclosures.clear();
+        }
+        self.remeasure_header(ix);
+        self.anchor_disclosure_row(self.reading.rows.first(ix));
+        self.notify_timeline(cx);
+    }
+
+    pub(super) fn toggle_question_disclosure(
+        &mut self,
+        ix: usize,
+        id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let opening = if self.reading.full_questions.remove(&id) {
+            false
+        } else {
+            self.reading.full_questions.insert(id.clone());
+            true
+        };
+        if self.should_animate_disclosure(cx) {
+            let question = self
+                .data
+                .turns
+                .get(ix)
+                .map_or(self.question.as_str(), |t| t.input.as_str());
+            let min_h = estimate::question_height(question, false).min(200.0);
+            let max_h = estimate::question_height(question, true);
+            self.reading.disclosures.toggle(
+                disclosure::DisclosureKey::Question(id),
+                opening,
+                min_h,
+                max_h,
+                ix,
+                std::time::Instant::now(),
+            );
+        }
+        self.remeasure_header(ix);
+        self.anchor_disclosure_row(self.reading.rows.first(ix));
+        self.notify_timeline(cx);
+    }
+
+    fn toggle_answer_disclosure(&mut self, ix: usize, id: String, cx: &mut Context<Self>) {
+        let opening = if self.reading.folded.remove(&id) {
+            true
+        } else {
+            self.reading.folded.insert(id.clone());
+            false
+        };
+        if self.should_animate_disclosure(cx)
+            && let Some(turn) = self.data.turns.get(ix)
+        {
+            let parts = self.reading.rows.parts(ix);
+            let raw = self.reading.raw_answers.contains(&id);
+            let first_end = parts.first_cut().unwrap_or(turn.output.len());
+            let slice = turn.output.get(..first_end).unwrap_or(&turn.output);
+            let max_h = estimate::slice_height(slice, raw, false, false, false, None);
+            self.reading.disclosures.toggle(
+                disclosure::DisclosureKey::Answer(id),
+                opening,
+                28.0,
+                max_h,
+                ix,
+                std::time::Instant::now(),
+            );
+        }
+        self.resize_answer(ix);
+        self.anchor_disclosure_row(self.reading.rows.first(ix));
+        self.notify_timeline(cx);
+    }
+
+    fn schedule_disclosure_frame(&self, window: &mut Window, cx: &Context<Self>) {
+        if self.reading.disclosure_frame_scheduled.replace(true) {
+            return;
+        }
+        let flag = self.reading.disclosure_frame_scheduled.clone();
+        let target = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            flag.set(false);
+            let _ = target.update(cx, |desk, cx| {
+                if std::rc::Rc::ptr_eq(&flag, &desk.reading.disclosure_frame_scheduled) {
+                    desk.tick_disclosures(window, cx);
+                }
+            });
+        });
+    }
+
+    fn tick_disclosures(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reading.window_active = window.is_visible() && window.is_window_active();
+        if self.reading.disclosures.is_empty() {
+            return;
+        }
+        if !self.should_animate_disclosure(cx) {
+            let dirty = self.reading.disclosures.settle_all();
+            for ix in dirty {
+                if ix <= self.data.turns.len() {
+                    self.remeasure_header(ix);
+                }
+            }
+            self.notify_timeline(cx);
+            return;
+        }
+        let result = self.reading.disclosures.tick(std::time::Instant::now());
+        for ix in result.dirty_turns {
+            if ix <= self.data.turns.len() {
+                self.remeasure_header(ix);
+            }
+        }
+        if result.still_active {
+            self.schedule_disclosure_frame(window, cx);
+        }
+        self.notify_timeline(cx);
+    }
+
+    /// Schedules the next disclosure spring frame without mutating state inside `Render::render`.
+    pub(in crate::view) fn sync_disclosures(&mut self, window: &mut Window, cx: &Context<Self>) {
+        if !self.reading.disclosures.is_empty() {
+            self.schedule_disclosure_frame(window, cx);
+        }
     }
 
     pub(crate) fn refresh_find(&mut self, jump: bool, cx: &mut Context<Self>) {
@@ -222,8 +489,21 @@ impl Desk {
         // A new search, closing Find or changing session drops the token.
         // Never paint stale offsets against another snapshot.
         let token = std::sync::Arc::downgrade(find.pending.insert(std::sync::Arc::new(jump)));
-        let turns = self.data.turns.clone();
         let delay = cx.background_executor().timer(Duration::from_millis(65));
+        // Opening Find or cancelling a query should not materialize the full history.
+        if self.data.oldest_cursor.is_some() {
+            cx.spawn(async move |this, cx| {
+                delay.await;
+                let _ = this.update(cx, |desk, cx| {
+                    if token.strong_count() > 0 {
+                        desk.load_older_turns(usize::MAX, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        let turns = self.data.turns.clone();
         let search = cx.background_spawn(async move {
             delay.await;
             if token.strong_count() == 0 {
@@ -317,6 +597,7 @@ impl Desk {
                     && self.reading.full_questions.insert(turn.request.clone())
             };
             if changed {
+                self.reading.disclosures.clear();
                 self.resize_answer(ix);
             }
             self.show_row(self.reading.rows.answer_row(ix, offset.unwrap_or(0)));
@@ -358,7 +639,12 @@ impl Desk {
                                 .aria_label("查找对话"),
                         ),
                     )
-                    .child(div().text_size(px(12.)).text_color(rgb(DIM)).child(label))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(palette().muted))
+                            .child(label),
+                    )
                     .children([(-1, "上一处"), (1, "下一处")].map(|(delta, label)| {
                         Button::new(label)
                             .small()
@@ -385,9 +671,9 @@ impl Desk {
                         .px_2()
                         .py_1()
                         .rounded_md()
-                        .bg(rgb(SIDE))
+                        .bg(rgb(palette().sidebar))
                         .text_size(px(13.))
-                        .child(div().text_color(rgb(DIM)).child(if hit.answer {
+                        .child(div().text_color(rgb(palette().muted)).child(if hit.answer {
                             "回复"
                         } else {
                             "提问"
@@ -396,8 +682,8 @@ impl Desk {
                             StyledText::new(excerpt).with_highlights([(
                                 range,
                                 HighlightStyle {
-                                    color: Some(rgb(PEACH).into()),
-                                    background_color: Some(rgb(LINE).into()),
+                                    color: Some(rgb(palette().accent).into()),
+                                    background_color: Some(rgb(palette().border).into()),
                                     ..Default::default()
                                 },
                             )]),
@@ -417,7 +703,7 @@ impl Desk {
             if ix == state.data.turns.len()
                 && end.is_none()
                 && following
-                && state.job.is_some()
+                && (state.job.is_some() || state.reading.finish_after_drain.is_some())
                 && !state.cancelling
                 && !cx.reduce_motion()
                 && window.is_visible()
@@ -427,8 +713,7 @@ impl Desk {
                     .last_delta
                     .is_some_and(|t| t.elapsed() < REPLY_FADE * 2)
             {
-                let reply = state.reply.entity_id();
-                window.on_next_frame(move |_, cx| cx.notify(reply));
+                state.schedule_reply_frame(window, desk.downgrade(), ReplyFrame::Fade);
             }
             let folded = state
                 .data
@@ -493,9 +778,8 @@ impl Desk {
             )
             .vertical_scrollbar(&self.transcript_list);
         div()
-            .w_full()
+            .size_full()
             .min_h_0()
-            .flex_1()
             .relative()
             .overflow_hidden()
             .child(viewport)
@@ -510,8 +794,11 @@ impl Desk {
     ) -> Message {
         let preview = question_preview(question);
         let expanded = self.reading.full_questions.contains(request);
+        let q_key = disclosure::DisclosureKey::Question(request.to_owned());
+        let q_frame = self.reading.disclosures.frame(&q_key);
+        let show_full = expanded || self.reading.disclosures.is_shutting(&q_key);
         let shown = match preview {
-            Some(short) if !expanded => format!("{short}…"),
+            Some(short) if !show_full => format!("{short}…"),
             _ => question.to_owned(),
         };
         let source = desk.clone();
@@ -527,8 +814,8 @@ impl Desk {
                         .alignment(MessageAlignment::End)
                         .content(
                             BubbleContent::new()
-                                .bg(rgb(CARD))
-                                .text_color(rgb(FG))
+                                .bg(rgb(palette().surface))
+                                .text_color(rgb(palette().text))
                                 .px_4()
                                 .py_3()
                                 .text_size(px(14.))
@@ -536,7 +823,7 @@ impl Desk {
                                 .rounded_tr_sm()
                                 .when(
                                     self.find.as_ref().and_then(Find::current) == Some(ix),
-                                    |el| el.border_color(rgb(PEACH)),
+                                    |el| el.border_color(rgb(palette().accent)),
                                 )
                                 .when_some(
                                     self.reading
@@ -545,13 +832,21 @@ impl Desk {
                                         .filter(|(_, id)| id == request),
                                     |el, (number, _)| {
                                         el.child(
-                                            div().text_color(rgb(PEACH)).text_size(px(12.)).child(
-                                                format!("任务 #{number} · 第 {} 轮", ix + 1),
-                                            ),
+                                            div()
+                                                .text_color(rgb(palette().accent))
+                                                .text_size(px(12.))
+                                                .child(format!(
+                                                    "任务 #{number} · 第 {} 轮",
+                                                    ix + 1
+                                                )),
                                         )
                                     },
                                 )
-                                .child(shown),
+                                .child(disclosure::animated_clip(
+                                    div().child(shown),
+                                    q_frame,
+                                    palette().surface,
+                                )),
                         ),
                 ),
             )
@@ -577,12 +872,7 @@ impl Desk {
                                 })
                                 .on_click(move |_, _, cx| {
                                     handle.update(cx, |s, cx| {
-                                        if !s.reading.full_questions.remove(&id) {
-                                            s.reading.full_questions.insert(id.clone());
-                                        }
-                                        s.remeasure_header(ix);
-                                        s.show_row(s.reading.rows.first(ix));
-                                        cx.notify();
+                                        s.toggle_question_disclosure(ix, id.clone(), cx);
                                     })
                                 }),
                         )
@@ -625,7 +915,7 @@ impl Desk {
             .gap_2()
             .flex_wrap()
             .text_size(px(12.))
-            .text_color(rgb(DIM))
+            .text_color(rgb(palette().muted))
             .when(has_answer, |el| {
                 el.child(
                     Clipboard::new(("copy", ix))
@@ -657,7 +947,7 @@ impl Desk {
                         .small()
                         .ghost()
                         .icon(if raw { I::Eye } else { I::FileText })
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(palette().muted))
                         .tooltip(if raw {
                             "预览 Markdown"
                         } else {
@@ -675,9 +965,9 @@ impl Desk {
                                 if at_tail {
                                     s.transcript_list.set_follow_mode(FollowMode::Tail);
                                 } else {
-                                    s.show_row(s.reading.rows.first(ix));
+                                    s.anchor_disclosure_row(s.reading.rows.first(ix));
                                 }
-                                cx.notify();
+                                s.notify_timeline(cx);
                             })
                         }),
                 )
@@ -696,8 +986,8 @@ impl Desk {
                                 ShimmerText::new(label)
                                     .id(("reply-pulse", ix))
                                     .duration(Duration::from_millis(1450))
-                                    .highlight_color(rgb(PEACH))
-                                    .text_color(rgb(DIM)),
+                                    .highlight_color(rgb(palette().accent))
+                                    .text_color(rgb(palette().muted)),
                             )
                         } else {
                             slot.child(label)
@@ -713,7 +1003,7 @@ impl Desk {
                                 .on_click(move |_, _, cx| {
                                     handle.update(cx, |s, cx| {
                                         s.transcript_list.set_follow_mode(FollowMode::Normal);
-                                        cx.notify();
+                                        s.notify_timeline(cx);
                                     })
                                 }),
                         )
@@ -731,7 +1021,7 @@ impl Desk {
         Button::new(("fold-answer", ix))
             .small()
             .ghost()
-            .text_color(rgb(DIM))
+            .text_color(rgb(palette().muted))
             .icon(if folded { I::ChevronDown } else { I::ChevronUp })
             .when(folded, |b| b.label("展开回复"))
             .tooltip(if folded {
@@ -741,12 +1031,7 @@ impl Desk {
             })
             .on_click(move |_, _, cx| {
                 desk.update(cx, |s, cx| {
-                    if !s.reading.folded.remove(&id) {
-                        s.reading.folded.insert(id.clone());
-                    }
-                    s.resize_answer(ix);
-                    s.show_row(s.reading.rows.first(ix));
-                    cx.notify();
+                    s.toggle_answer_disclosure(ix, id.clone(), cx);
                 })
             })
     }
@@ -759,7 +1044,7 @@ impl Desk {
         desk: &Entity<Self>,
     ) -> Bubble {
         let saved = self.data.turns.get(ix);
-        let answer = saved.map_or(self.partial.as_str(), |t| t.output.as_str());
+        let answer = saved.map_or(self.displayed_partial(), |t| t.output.as_str());
         let parts = self.reading.rows.parts(ix);
         let (continuation, more) = parts.code_page(start, end);
         let tail = end.is_none();
@@ -783,7 +1068,8 @@ impl Desk {
                 parts.display(answer, start, end).into_owned(),
             ),
         };
-        let live = saved.is_none() && self.job.is_some();
+        let live =
+            saved.is_none() && (self.job.is_some() || self.reading.finish_after_drain.is_some());
         let code = || CodeCopy {
             desk: desk.downgrade(),
             turn: ix,
@@ -793,10 +1079,16 @@ impl Desk {
         Bubble::new().with_variant(BubbleVariant::Ghost).content(
             BubbleContent::new()
                 .w_full()
-                .text_color(rgb(FG))
+                .text_color(rgb(palette().text))
                 .text_size(px(14.))
                 .child(reply_markdown(
-                    text,
+                    rich::attach(
+                        text,
+                        self.workspace
+                            .as_ref()
+                            .filter(|_| parts.has_media)
+                            .map(|ws| ws.root.clone()),
+                    ),
                     live && tail,
                     continuation,
                     more,
@@ -844,8 +1136,8 @@ impl Desk {
             (
                 range,
                 HighlightStyle {
-                    color: Some(rgb(PEACH).into()),
-                    background_color: Some(rgb(LINE).into()),
+                    color: Some(rgb(palette().accent).into()),
+                    background_color: Some(rgb(palette().border).into()),
                     ..Default::default()
                 },
             )
@@ -856,7 +1148,7 @@ impl Desk {
             .px_3()
             .when(start == 0, |el| el.pt_3().rounded_t_lg())
             .when(end.is_none(), |el| el.pb_3().rounded_b_lg())
-            .bg(rgb(SIDE))
+            .bg(rgb(palette().sidebar))
             .font_family(Theme::global(cx).mono_font_family.clone())
             .text_size(px(13.))
             .line_height(px(20.))
@@ -884,9 +1176,10 @@ impl Desk {
             None => (
                 &self.report_id,
                 self.question.as_str(),
-                self.partial.as_str(),
+                self.displayed_partial(),
             ),
         };
+        let trace = self.data.timeline.get(request);
         let user = self.question_message(ix, request, question, desk.clone());
         let long = !active && long_answer(answer);
         let folded = long && self.reading.folded.contains(request);
@@ -896,27 +1189,49 @@ impl Desk {
             .flex_wrap()
             .gap_2()
             .content_inset(false)
-            .child(icon(I::SquareTerminal, PEACH, 18.))
+            .child(icon(I::SquareTerminal, palette().accent, 18.))
             .child(
                 div()
                     .text_size(px(14.))
-                    .text_color(rgb(FG))
+                    .text_color(rgb(palette().text))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.agent_name()),
             )
-            .when(show_report && !self.report.steps.is_empty(), |el| {
-                el.child(self.activity(ix, desk.clone()))
-            })
+            .when(
+                show_report && trace.is_none() && !self.report.steps.is_empty(),
+                |el| el.child(self.activity(ix, desk.clone())),
+            )
             .when(folded, |el| {
                 el.child(Self::fold_button(ix, desk.clone(), request, true))
             });
+        let tools_key = disclosure::DisclosureKey::InlineTools(request.to_owned());
+        let tools_frame = self.reading.disclosures.frame(&tools_key);
+        let show_tools = trace.is_none()
+            && show_report
+            && !self.report.steps.is_empty()
+            && (self.tool_view.expanded || self.reading.disclosures.is_shutting(&tools_key));
+        let ans_key = disclosure::DisclosureKey::Answer(request.to_owned());
+        let ans_frame = self.reading.disclosures.frame(&ans_key);
+        let shutting_answer = folded && self.reading.disclosures.is_shutting(&ans_key);
+        let body_end = if shutting_answer {
+            self.reading.rows.parts(ix).first_cut()
+        } else {
+            end
+        };
         let content = MessageContent::new()
             .items_stretch()
             .gap_2()
             .when(
-                show_report && self.tool_view.expanded && !self.report.steps.is_empty(),
-                |el| el.child(self.inline_tools(desk.clone())),
+                trace.is_some() || (active && !self.reading.live_summary.is_empty()),
+                |el| el.child(self.turn_trace(ix, request, trace, desk.clone())),
             )
+            .when(show_tools, |el| {
+                el.child(disclosure::animated_clip(
+                    self.inline_tools(desk.clone()),
+                    tools_frame,
+                    palette().background,
+                ))
+            })
             .when(
                 !active
                     && self
@@ -930,26 +1245,45 @@ impl Desk {
                 el.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(PEACH))
+                        .text_color(rgb(palette().accent))
                         .child("未能核实服务端实际使用的模型或推理强度。"),
                 )
             })
-            .when(folded, |el| {
+            .when(folded && !shutting_answer, |el| {
                 let excerpt = answer.trim_start().chars().take(100).collect::<String>();
                 let excerpt = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
                 el.child(
                     div()
                         .truncate()
-                        .text_color(rgb(DIM))
+                        .text_color(rgb(palette().muted))
                         .child(format!("{excerpt}…")),
                 )
             })
-            .when(raw && !folded, |el| {
-                el.child(self.source_page(ix, 0, end, cx))
+            .when(raw && (!folded || shutting_answer), |el| {
+                el.child(disclosure::animated_clip(
+                    self.source_page(ix, 0, body_end, cx),
+                    ans_frame,
+                    palette().background,
+                ))
             })
-            .when(!raw && !folded && !answer.is_empty(), |el| {
-                el.bubble(self.answer_bubble(ix, 0, end, &answer_desk))
-            });
+            .when(
+                !raw && (!folded || shutting_answer) && !answer.is_empty(),
+                |el| {
+                    if ans_frame.is_some() {
+                        el.child(disclosure::animated_clip(
+                            self.answer_bubble(ix, 0, body_end, &answer_desk),
+                            ans_frame,
+                            palette().background,
+                        ))
+                    } else {
+                        el.bubble(self.answer_bubble(ix, 0, end, &answer_desk))
+                    }
+                },
+            );
+        let hidden_older = (ix == 0 && self.data.oldest_cursor.is_some())
+            .then(|| self.data.total_turns.saturating_sub(self.data.turns.len()))
+            .filter(|&n| n > 0);
+        let older_desk = desk.clone();
         v_flex()
             .pt_3()
             .when(
@@ -963,6 +1297,59 @@ impl Desk {
             .w_full()
             .min_w_0()
             .gap_3()
+            .when_some(hidden_older, |el, hidden| {
+                let step = hidden.min(crate::store::OLDER_PAGE_TURNS);
+                let loading = self.loading_older;
+                let load_step = older_desk.clone();
+                let load_all = older_desk.clone();
+                el.child(
+                    h_flex()
+                        .id("older-history-banner")
+                        .test_support()
+                        .w_full()
+                        .justify_center()
+                        .gap_2()
+                        .py_1()
+                        .px_3()
+                        .rounded_lg()
+                        .bg(rgb(palette().sidebar))
+                        .border_1()
+                        .border_color(rgb(palette().border))
+                        .text_size(px(12.))
+                        .text_color(rgb(palette().muted))
+                        .child(if loading {
+                            "正在加载更早对话…".to_owned()
+                        } else {
+                            format!("还有 {hidden} 轮更早对话")
+                        })
+                        .child(
+                            Button::new("load-older-page")
+                                .small()
+                                .ghost()
+                                .disabled(loading)
+                                .label(format!("加载更早 {step} 轮"))
+                                .on_click(move |_, _, cx| {
+                                    load_step.update(cx, |s, cx| {
+                                        s.load_older_turns(crate::store::OLDER_PAGE_TURNS, cx);
+                                    });
+                                }),
+                        )
+                        .when(hidden > step, |bar| {
+                            bar.child(
+                                Button::new("load-older-all")
+                                    .small()
+                                    .ghost()
+                                    .disabled(loading)
+                                    .label("加载全部")
+                                    .on_click(move |_, _, cx| {
+                                        load_all.update(cx, |s, cx| {
+                                            s.load_older_turns(usize::MAX, cx);
+                                        });
+                                    }),
+                            )
+                        }),
+                )
+            })
             .child(user)
             .child(
                 Message::new()
@@ -989,7 +1376,7 @@ impl CodeCopy {
         match state.data.turns.get(self.turn) {
             Some(t) if t.request == self.request => Some(&t.output),
             None if self.turn == state.data.turns.len() && self.request == state.report_id => {
-                Some(&state.partial)
+                Some(state.displayed_partial())
             }
             _ => None,
         }
@@ -1043,7 +1430,7 @@ impl CodeCopy {
                         range.start
                     };
                     state.show_row(rows.answer_row(target.turn, offset));
-                    cx.notify();
+                    state.notify_timeline(cx);
                 });
             })
     }
@@ -1063,13 +1450,21 @@ fn markdown_style(code_style: StyleRefinement) -> TextViewStyle {
             })
         })
         .inline_code(HighlightStyle {
-            color: Some(rgb(PEACH).into()),
-            background_color: Some(rgb(CARD).into()),
+            color: Some(rgb(palette().accent).into()),
+            background_color: Some(rgb(palette().surface).into()),
             ..Default::default()
         })
         .table(table)
-        .table_head(StyleRefinement::default().bg(rgb(CARD)).text_color(rgb(FG)))
-        .code_block(code_style.bg(rgb(SIDE)).border_color(rgb(LINE)))
+        .table_head(
+            StyleRefinement::default()
+                .bg(rgb(palette().surface))
+                .text_color(rgb(palette().text)),
+        )
+        .code_block(
+            code_style
+                .bg(rgb(palette().sidebar))
+                .border_color(rgb(palette().border)),
+        )
 }
 
 fn reply_markdown(
@@ -1097,8 +1492,6 @@ fn reply_markdown(
     text.motion(motion)
         .scrollable(false)
         .selectable(true)
-        .image_source(|_| ImageSource::from("icons/file.svg"))
-        .link(|_, _| None)
         .style(markdown_style(code_style))
         .table_actions(|table, _, _| {
             h_flex()
@@ -1106,7 +1499,7 @@ fn reply_markdown(
                 .justify_end()
                 .gap_2()
                 .text_size(px(12.))
-                .text_color(rgb(DIM))
+                .text_color(rgb(palette().muted))
                 .child(format!(
                     "{} 行 · {} 列",
                     table.rows.len(),
@@ -1143,7 +1536,7 @@ fn reply_markdown(
                             .max_w(px(120.))
                             .truncate()
                             .text_size(px(12.))
-                            .text_color(rgb(DIM))
+                            .text_color(rgb(palette().muted))
                             .child(lang),
                     )
                 })
@@ -1157,6 +1550,21 @@ fn reply_markdown(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_reply_callback_per_frame_with_reveal_priority() {
+        use super::ReplyFrame;
+        let slot = std::cell::Cell::default();
+        assert!(ReplyFrame::request(&slot, ReplyFrame::Fade));
+        assert!(!ReplyFrame::request(&slot, ReplyFrame::Fade));
+        assert!(!ReplyFrame::request(&slot, ReplyFrame::Reveal));
+        assert!(!ReplyFrame::request(&slot, ReplyFrame::Fade));
+        assert_eq!(slot.take(), ReplyFrame::Reveal);
+        assert!(ReplyFrame::request(&slot, ReplyFrame::Reveal));
+        assert!(!ReplyFrame::request(&slot, ReplyFrame::Fade));
+        assert_eq!(slot.take(), ReplyFrame::Reveal);
+        assert!(ReplyFrame::request(&slot, ReplyFrame::Fade));
+    }
+
     use super::{MAX_HITS, matches, question_preview, task_index};
 
     #[test]

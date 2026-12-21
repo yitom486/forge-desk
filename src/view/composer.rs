@@ -29,6 +29,14 @@ impl Desk {
             || self.loading
     }
 
+    pub(super) fn show_turn_status(&self) -> bool {
+        let busy = self.job.is_some();
+        !self.question.is_empty()
+            && self.agents.approval.is_none()
+            && (busy || !self.loading)
+            && (!busy || !self.transcript_list.is_following_tail())
+    }
+
     pub(super) fn composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = self.active_pane().is_some() || window.viewport_size().width < px(1080.);
         let busy = self.job.is_some();
@@ -43,13 +51,7 @@ impl Desk {
             .flex_shrink_0()
             .gap_2()
             .py_3()
-            .when(
-                !self.question.is_empty()
-                    && self.agents.approval.is_none()
-                    && (busy || !self.loading)
-                    && (!busy || !self.transcript_list.is_following_tail()),
-                |el| el.child(self.turn_status(cx)),
-            )
+            .when(self.show_turn_status(), |el| el.child(self.turn_status(cx)))
             .when(!blocked, |el| el.child(self.suggestions(cx)))
             .when_some(self.attachment.as_ref(), |el, m| {
                 el.child(self.attachment_row(m, cx))
@@ -61,7 +63,12 @@ impl Desk {
                 el.child(self.permission_card(cx))
             })
             .when_some(setup, |el, hint| {
-                el.child(div().text_size(px(13.)).text_color(rgb(PEACH)).child(hint))
+                el.child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(palette().accent))
+                        .child(hint),
+                )
             })
             .when(
                 setup.is_none() && !self.native() && self.agents.approval.is_none(),
@@ -69,18 +76,18 @@ impl Desk {
                     el.child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(PEACH))
+                            .text_color(rgb(palette().accent))
                             .child("外部 ACP 程序使用本机权限，授权选项仅控制它主动发起的请求。"),
                     )
                 },
             )
             .when_some(self.notice.clone(), |el, msg| {
-                el.child(div().text_color(rgb(PEACH)).child(msg))
+                el.child(div().text_color(rgb(palette().accent)).child(msg))
             })
             .when(self.data.pending, |el| {
                 el.child(
                     div()
-                        .text_color(rgb(PEACH))
+                        .text_color(rgb(palette().accent))
                         .child("会话状态未确认，已暂停发送。请先核对文件，再新建对话。"),
                 )
             })
@@ -91,9 +98,13 @@ impl Desk {
                     .p_3()
                     .gap_2()
                     .rounded_xl()
-                    .bg(rgb(CARD))
+                    .bg(rgb(palette().surface))
                     .border_1()
-                    .border_color(rgb(if self.agent_write { PEACH } else { LINE }))
+                    .border_color(rgb(if self.agent_write {
+                        palette().accent
+                    } else {
+                        palette().border
+                    }))
                     .child(
                         Textarea::new(&self.input)
                             .appearance(false)
@@ -142,7 +153,7 @@ impl Desk {
                                             div()
                                                 .max_w(px(180.))
                                                 .truncate()
-                                                .text_color(rgb(DIM))
+                                                .text_color(rgb(palette().muted))
                                                 .child(self.model_selection(cx).map_or_else(
                                                     || "默认模型".into(),
                                                     |m| m.model,

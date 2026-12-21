@@ -1,4 +1,4 @@
-//! Search completed turns only. No additional history store or search index.
+//! Format TurnForge’s scoped, completed-turn matches for the sidebar and switcher.
 use super::*;
 use std::{collections::HashMap, sync::Arc};
 
@@ -14,39 +14,40 @@ pub(crate) struct History {
     token: Arc<()>,
 }
 
-fn scan(
+pub(super) fn scan(
     db: &Path,
     ws: &Workspace,
     query: &str,
     cancelled: impl Fn() -> bool,
 ) -> anyhow::Result<HashMap<String, String>> {
+    let mut hits = HashMap::new();
+    if cancelled() {
+        return Ok(hits);
+    }
     let pattern = conversation::pattern(query)?;
     let store = turnforge::Harness::open(db)?;
-    let mut hits = HashMap::new();
-    for topic in store.list(&ws.scope, "local", turnforge::Channel::Topic)? {
+    for hit in store.search_history(&ws.scope, "local", turnforge::Channel::Topic, query)? {
         if cancelled() {
             break;
         }
-        'turns: for (i, turn) in store.history(&ws.key(&topic))?.iter().enumerate() {
-            if cancelled() {
-                return Ok(hits);
-            }
-            for (kind, text) in [("问", &turn.input), ("答", &turn.output)] {
-                if let Some(found) = pattern.find(text) {
-                    let before = &text[..found.start()];
-                    let start = before.char_indices().rev().nth(7).map_or(0, |(i, _)| i);
-                    let excerpt: String = text[start..].chars().take(65).collect();
-                    hits.insert(
-                        topic,
-                        format!(
-                            "第{}轮 · {kind}  {}{}",
-                            i + 1,
-                            if start == 0 { "" } else { "…" },
-                            excerpt.replace(['\n', '\r', '\t'], " ")
-                        ),
-                    );
-                    break 'turns;
-                }
+        for (kind, text) in [("问", hit.input), ("答", hit.output)] {
+            if let Some(found) = pattern.find(&text) {
+                let start = text[..found.start()]
+                    .char_indices()
+                    .rev()
+                    .nth(7)
+                    .map_or(0, |(i, _)| i);
+                let excerpt: String = text[start..].chars().take(65).collect();
+                hits.insert(
+                    hit.name,
+                    format!(
+                        "第{}轮 · {kind}  {}{}",
+                        hit.ordinal,
+                        if start == 0 { "" } else { "…" },
+                        excerpt.replace(['\n', '\r', '\t'], " ")
+                    ),
+                );
+                break;
             }
         }
     }
@@ -58,7 +59,7 @@ impl Desk {
         self.history.token = Arc::new(());
         self.history.status = None;
         self.history.hits.clear();
-        cx.notify();
+        self.notify_sidebar(cx);
         if !self.history.full {
             return;
         }
@@ -76,7 +77,7 @@ impl Desk {
         self.history.status = Some("查找本项目会话…");
         let db = self.db.clone();
         let token = Arc::downgrade(&self.history.token);
-        let delay = cx.background_executor().timer(Duration::from_millis(220));
+        let delay = cx.background_executor().timer(Duration::from_millis(65));
         let task = cx.background_spawn(async move {
             delay.await;
             if token.strong_count() == 0 {
@@ -100,7 +101,7 @@ impl Desk {
                     }
                     Err(_) => s.history.status = Some("读取会话失败，请重试"),
                 }
-                cx.notify();
+                s.notify_sidebar(cx);
             });
         })
         .detach();

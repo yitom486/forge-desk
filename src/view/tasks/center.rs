@@ -114,7 +114,8 @@ impl Center {
                 return;
             }
             let options = window_options("ForgeDesk · 任务中心", cx);
-            gpui_kit::open_window(options, cx, move |_, cx| {
+            gpui_kit::open_window(options, cx, move |w, cx| {
+                crate::view::theme::watch(w);
                 cx.new(|cx| {
                     cx.observe_global::<Tasks>(|s: &mut Self, cx| {
                         s.watches = Self::subscriptions(cx);
@@ -190,9 +191,21 @@ impl Center {
             let _ = this.update(cx, |s, cx| {
                 let tasks = cx.global::<Tasks>();
                 if let Some(task) = tasks.running.iter().find(|r| r.info.number == number) {
-                    if task
-                        .window
-                        .update(cx, |_, w, _| w.activate_window())
+                    let window = task.window;
+                    let root = task.info.root.clone();
+                    let topic = task.info.topic.clone();
+                    let target = windows::<Desk>(cx)
+                        .find(|(handle, _)| *handle == window)
+                        .map(|(_, view)| view);
+                    if window
+                        .update(cx, |_, w, cx| {
+                            if let Some(view) = target {
+                                view.update(cx, |desk, cx| {
+                                    desk.focus_session(&root, topic, w, cx);
+                                });
+                            }
+                            w.activate_window();
+                        })
                         .is_err()
                     {
                         s.notice = Some("发起窗口已关闭，正在等待最终回执。".into());
@@ -263,9 +276,11 @@ impl Center {
         let phase = row.phase;
         let live = row.ended.is_none();
         let color = match phase {
-            Phase::CheckReceipt | Phase::WaitingForApproval | Phase::WaitingForInput => PEACH,
-            Phase::Executing | Phase::Completed | Phase::Replayed => GREEN,
-            _ => DIM,
+            Phase::CheckReceipt | Phase::WaitingForApproval | Phase::WaitingForInput => {
+                palette().accent
+            }
+            Phase::Executing | Phase::Completed | Phase::Replayed => palette().success,
+            _ => palette().muted,
         };
         let duration = elapsed(
             row.ended
@@ -291,8 +306,8 @@ impl Center {
             .flex_shrink_0()
             .rounded_lg()
             .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(SIDE))
+            .border_color(rgb(palette().border))
+            .bg(rgb(palette().sidebar))
             .gap_2()
             .p_4()
             .child(
@@ -303,7 +318,7 @@ impl Center {
                         div()
                             .w(px(58.))
                             .text_size(px(13.))
-                            .text_color(rgb(DIM))
+                            .text_color(rgb(palette().muted))
                             .child(format!("#{id}")),
                     )
                     .child(
@@ -335,7 +350,7 @@ impl Center {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .text_color(rgb(DIM))
+                                            .text_color(rgb(palette().muted))
                                             .text_size(px(12.))
                                             .child(info.access()),
                                     ),
@@ -344,11 +359,16 @@ impl Center {
                                 div()
                                     .truncate()
                                     .text_size(px(12.))
-                                    .text_color(rgb(DIM))
+                                    .text_color(rgb(palette().muted))
                                     .child(dunce::simplified(&info.root).display().to_string()),
                             ),
                     )
-                    .child(div().text_color(rgb(DIM)).text_size(px(12.)).child(time))
+                    .child(
+                        div()
+                            .text_color(rgb(palette().muted))
+                            .text_size(px(12.))
+                            .child(time),
+                    )
                     .when(!live && phase != Phase::SetupFailed, |el| {
                         el.child(
                             Button::new(("receipt", id))
@@ -383,9 +403,9 @@ impl Center {
                     div()
                         .pl(px(70.))
                         .text_color(rgb(if phase == Phase::CheckReceipt {
-                            PEACH
+                            palette().accent
                         } else {
-                            DIM
+                            palette().muted
                         }))
                         .text_size(px(13.))
                         .child(hint),
@@ -395,7 +415,7 @@ impl Center {
                 el.child(
                     div()
                         .rounded_md()
-                        .bg(rgb(CARD))
+                        .bg(rgb(palette().surface))
                         .px_3()
                         .py_2()
                         .text_size(px(13.))
@@ -427,8 +447,8 @@ impl Render for Center {
         let empty = visible.peek().is_none();
         v_flex()
             .size_full()
-            .bg(rgb(INK))
-            .text_color(rgb(FG))
+            .bg(rgb(palette().background))
+            .text_color(rgb(palette().text))
             .text_size(px(14.))
             .p_6()
             .gap_4()
@@ -443,7 +463,7 @@ impl Render for Center {
                             .child("任务中心"),
                     )
                     .child(div().flex_1())
-                    .child(div().text_color(rgb(DIM)).text_size(px(12.)).child(format!(
+                    .child(div().text_color(rgb(palette().muted)).text_size(px(12.)).child(format!(
                         "本次运行 · 最多保留最近 {HISTORY_LIMIT} 条结束记录"
                     ))),
             )
@@ -455,9 +475,9 @@ impl Render for Center {
                         Button::new(label)
                             .ghost()
                             .label(format!("{label}  {count}"))
-                            .when(self.filter == filter, |b| b.bg(rgb(LINE)))
+                            .when(self.filter == filter, |b| b.bg(rgb(palette().border)))
                             .when(filter == Filter::Attention && count > 0, |b| {
-                                b.text_color(rgb(PEACH))
+                                b.text_color(rgb(palette().accent))
                             })
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.filter = filter;
@@ -471,7 +491,7 @@ impl Render for Center {
                                 .outline()
                                 .small()
                                 .max_w(px(250.))
-                                .when(self.local, |b| b.bg(rgb(LINE)).text_color(rgb(PEACH)))
+                                .when(self.local, |b| b.bg(rgb(palette().border)).text_color(rgb(palette().accent)))
                                 .tooltip(path.display().to_string())
                                 .child(div().truncate().child(format!(
                                         "仅本项目 · {}",
@@ -487,7 +507,7 @@ impl Render for Center {
                     }),
             )
             .when_some(self.notice.clone(), |el, msg| {
-                el.child(div().text_color(rgb(PEACH)).child(msg))
+                el.child(div().text_color(rgb(palette().accent)).child(msg))
             })
             .child(
                 v_flex()
@@ -503,8 +523,8 @@ impl Render for Center {
                                 .justify_center()
                                 .items_center()
                                 .gap_3()
-                                .text_color(rgb(DIM))
-                                .child(icon(I::GalleryVerticalEnd, DIM, 28.))
+                                .text_color(rgb(palette().muted))
+                                .child(icon(I::GalleryVerticalEnd, palette().muted, 28.))
                                 .child(match self.filter {
                                     Filter::All => "这里会显示各对话窗口发起的任务",
                                     Filter::Live => "没有正在运行的任务",
@@ -515,7 +535,7 @@ impl Render for Center {
                     })
                     .children(visible.map(|row| self.row(row, cx))),
             )
-            .child(div().text_size(px(12.)).text_color(rgb(DIM)).child(
+            .child(div().text_size(px(12.)).text_color(rgb(palette().muted)).child(
                 "审批、回答和停止请回到发起窗口。历史记录显示结束时的状态，查看回执不会重试任务。",
             ))
     }

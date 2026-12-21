@@ -1,0 +1,67 @@
+"""Exercise a real Windows delta via disposable localhost HTTPS and the Rust client."""
+import argparse
+import functools
+import http.server
+import os
+from pathlib import Path
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import zipfile
+
+
+def run(*args):
+    subprocess.run(args, check=True)
+
+
+def test(work, base, target):
+    key = work / "sign.pem"
+    run("openssl", "genpkey", "-algorithm", "ED25519", "-out", key)
+    public = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])
+    (work / "test.pub").write_text(public[-32:].hex(), encoding="ascii")
+    if base.suffix.lower() == ".zip":
+        with zipfile.ZipFile(base) as archive:
+            (work / "base.exe").write_bytes(archive.read("forge-desk.exe"))
+    else:
+        shutil.copyfile(base, work / "base.exe")
+    shutil.copyfile(target, work / "target.exe")
+    output = work / "feed"
+    run(sys.executable, Path(__file__).with_name("build-update.py"), "--key", key,
+        "--base", work / "base.exe", "--exe", work / "target.exe", "--out", output)
+    folder, = output.iterdir()
+    run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-days", "1", "-keyout", work / "ca.key", "-out", work / "ca.pem",
+        "-subj", "/CN=ForgeDesk Test", "-addext", "basicConstraints=critical,CA:TRUE")
+    run("openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-keyout", work / "server.key", "-out", work / "server.csr", "-subj", "/CN=localhost")
+    (work / "san").write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n", encoding="ascii")
+    run("openssl", "x509", "-req", "-in", work / "server.csr", "-CA", work / "ca.pem",
+        "-CAkey", work / "ca.key", "-CAcreateserial", "-days", "1", "-out", work / "server.pem",
+        "-extfile", work / "san")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(work / "server.pem", work / "server.key")
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(folder))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        (work / "url").write_text(f"https://127.0.0.1:{server.server_port}/", encoding="ascii")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            subprocess.run(["cargo", "test", "--offline", "--locked", "--features", "ui-tests,dev-reload",
+                            "updates::feed::tests::publisher_round_trip", "--", "--exact"],
+                           env=dict(os.environ, FORGEDESK_TEST_FEED=str(work)), check=True)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("--base", type=Path, required=True)
+    args.add_argument("--exe", type=Path, required=True)
+    options = args.parse_args()
+    with tempfile.TemporaryDirectory() as directory:
+        test(Path(directory), options.base, options.exe)

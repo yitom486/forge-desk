@@ -15,6 +15,7 @@ impl Global for Tasks {}
 
 pub(crate) struct Finished {
     pub root: PathBuf,
+    pub topic: String,
     pub window: AnyWindowHandle,
 }
 impl Global for Finished {}
@@ -102,7 +103,7 @@ struct Record {
 }
 
 impl Tasks {
-    #[cfg(feature = "dev-reload")]
+    #[cfg(any(feature = "dev-reload", all(windows, target_arch = "x86_64")))]
     pub(crate) fn any_running(&self) -> bool {
         !self.running.is_empty()
     }
@@ -120,13 +121,33 @@ impl Tasks {
         }
         Ok(())
     }
-    // A window owns at most one live turn. Request IDs can repeat across workspaces.
+    // A window can own multiple background runs across different topics.
+    // Match by unique task serial when known, falling back to window handle for tests.
+    pub fn stop_tracking_task(number: usize, cx: &mut App) {
+        cx.update_global::<Self, _>(|tasks, cx| {
+            if let Some(i) = tasks.running.iter().position(|r| r.info.number == number) {
+                let task = tasks.running.remove(i);
+                cx.set_global(Finished {
+                    root: task.info.root.clone(),
+                    topic: task.info.topic.clone(),
+                    window: task.window,
+                });
+                tasks.remember(Record {
+                    info: task.info,
+                    phase: task.observer.snapshot(),
+                    ended: Instant::now(),
+                });
+            }
+        });
+    }
+
     pub fn stop_tracking(owner: AnyWindowHandle, cx: &mut App) {
         cx.update_global::<Self, _>(|tasks, cx| {
             if let Some(i) = tasks.running.iter().position(|r| r.window == owner) {
                 let task = tasks.running.remove(i);
                 cx.set_global(Finished {
                     root: task.info.root.clone(),
+                    topic: task.info.topic.clone(),
                     window: owner,
                 });
                 tasks.remember(Record {
@@ -154,23 +175,39 @@ impl Tasks {
             .map(|r| (r.window, r.observer.snapshot().label()))
     }
 
-    pub(super) fn activate(window: AnyWindowHandle, w: &mut Window, cx: &mut App) {
+    pub(super) fn activate_session(
+        window: AnyWindowHandle,
+        root: PathBuf,
+        topic: String,
+        w: &mut Window,
+        cx: &mut App,
+    ) {
         if w.window_handle() != window {
             cx.defer(move |cx| {
-                let _ = window.update(cx, |_, w, _| w.activate_window());
+                let view = windows::<Desk>(cx)
+                    .find(|(handle, _)| *handle == window)
+                    .map(|(_, view)| view);
+                let _ = window.update(cx, |_, w, cx| {
+                    if let Some(view) = view {
+                        view.update(cx, |desk, cx| desk.focus_session(&root, topic, w, cx));
+                    }
+                    w.activate_window();
+                });
             });
         }
     }
 }
 impl Desk {
-    pub(crate) fn track(&self, cx: &mut Context<Self>) {
+    pub(crate) fn track(&self, cx: &mut Context<Self>) -> Option<usize> {
         let (Some(ws), Some(job)) = (&self.workspace, &self.job) else {
-            return;
+            return None;
         };
         let agent = self.agent_name();
         let write = self.agent_write || !self.native();
+        let mut assigned = 0;
         cx.update_global::<Tasks, _>(|tasks, _| {
             tasks.serial += 1;
+            assigned = tasks.serial;
             tasks.running.push(Running {
                 info: Info {
                     number: tasks.serial,
@@ -186,11 +223,13 @@ impl Desk {
                 window: self.window,
             });
         });
+        Some(assigned)
     }
 
     pub(crate) fn watch_tasks(&mut self, cx: &mut Context<Self>) {
-        self.task_watches = watch_tasks(cx);
-        cx.notify();
+        self.task_watches = watch_tasks_with(cx, |s, cx| s.notify_sidebar(cx));
+        self.notify_sidebar(cx);
+        self.notify_header(cx);
     }
 
     pub(super) fn parallel(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -234,17 +273,25 @@ impl Desk {
                     .w_full()
                     .icon(icon(
                         I::GalleryVerticalEnd,
-                        if checks + waiting > 0 { PEACH } else { DIM },
+                        if checks + waiting > 0 {
+                            palette().accent
+                        } else {
+                            palette().muted
+                        },
                         16.,
                     ))
                     .child(div().flex_1().child("任务中心"))
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(rgb(if checks + waiting > 0 { PEACH } else { DIM }))
+                            .text_color(rgb(if checks + waiting > 0 {
+                                palette().accent
+                            } else {
+                                palette().muted
+                            }))
                             .child(summary),
                     )
-                    .child(icon(I::ChevronRight, DIM, 14.))
+                    .child(icon(I::ChevronRight, palette().muted, 14.))
                     .tooltip("查看运行中的任务、执行历史与回执")
                     .on_click(cx.listener(|s, _, _, cx| center::Center::open(s, cx))),
             )
@@ -255,9 +302,9 @@ impl Desk {
                         .text_size(px(12.))
                         .truncate()
                         .text_color(rgb(if last.phase == Phase::CheckReceipt {
-                            PEACH
+                            palette().accent
                         } else {
-                            DIM
+                            palette().muted
                         }))
                         .child(format!(
                             "#{} · {} · {} · {}",
@@ -282,13 +329,13 @@ impl Desk {
                                 .ghost()
                                 .flex_1()
                                 .label(name)
-                                .when(self.task_filter == filter, |b| b.bg(rgb(CARD)))
+                                .when(self.task_filter == filter, |b| b.bg(rgb(palette().surface)))
                                 .disabled(
                                     filter == TaskFilter::Workspace && self.workspace.is_none(),
                                 )
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.task_filter = filter;
-                                    cx.notify();
+                                    s.notify_sidebar(cx);
                                 }))
                         }),
                     ),
@@ -299,7 +346,7 @@ impl Desk {
                             .px_2()
                             .py_1()
                             .text_size(px(12.))
-                            .text_color(rgb(DIM))
+                            .text_color(rgb(palette().muted))
                             .child("此筛选下没有任务"),
                     )
                 })
@@ -318,7 +365,11 @@ impl Desk {
                                 .w_full()
                                 .icon(icon(
                                     I::SquareTerminal,
-                                    if r.info.write { PEACH } else { GREEN },
+                                    if r.info.write {
+                                        palette().accent
+                                    } else {
+                                        palette().success
+                                    },
                                     15.,
                                 ))
                                 .tooltip(format!("{} · {}", r.info.root.display(), r.info.access()))
@@ -350,9 +401,9 @@ impl Desk {
                                                 .child(
                                                     div()
                                                         .text_color(rgb(if phase.waiting() {
-                                                            PEACH
+                                                            palette().accent
                                                         } else {
-                                                            GREEN
+                                                            palette().success
                                                         }))
                                                         .child(phase.label()),
                                                 )
@@ -360,7 +411,7 @@ impl Desk {
                                                     div()
                                                         .flex_1()
                                                         .truncate()
-                                                        .text_color(rgb(DIM))
+                                                        .text_color(rgb(palette().muted))
                                                         .child(if window == self.window {
                                                             format!(
                                                                 "#{} · {}",
@@ -372,7 +423,23 @@ impl Desk {
                                                 ),
                                         ),
                                 )
-                                .on_click(move |_, w, cx| Tasks::activate(window, w, cx))
+                                .on_click(cx.listener({
+                                    let root = r.info.root.clone();
+                                    let topic = r.info.topic.clone();
+                                    move |s, _, w, cx| {
+                                        if window == s.window {
+                                            s.focus_session(&root, topic.clone(), w, cx);
+                                        } else {
+                                            Tasks::activate_session(
+                                                window,
+                                                root.clone(),
+                                                topic.clone(),
+                                                w,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                }))
                         })),
                 )
             })
@@ -381,6 +448,13 @@ impl Desk {
 
 // Every view owns its Chord cursors. Dropping a view releases only its subscriptions.
 fn watch_tasks<T: 'static>(cx: &mut Context<T>) -> Vec<Task<()>> {
+    watch_tasks_with(cx, |_, cx| cx.notify())
+}
+
+fn watch_tasks_with<T: 'static>(
+    cx: &mut Context<T>,
+    notify: fn(&mut T, &mut Context<T>),
+) -> Vec<Task<()>> {
     let observers: Vec<_> = cx
         .global::<Tasks>()
         .running
@@ -392,7 +466,7 @@ fn watch_tasks<T: 'static>(cx: &mut Context<T>) -> Vec<Task<()>> {
         .map(|mut observer| {
             cx.spawn(async move |this, cx| {
                 while observer.changed().await.is_ok() {
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    if this.update(cx, notify).is_err() {
                         break;
                     }
                 }
