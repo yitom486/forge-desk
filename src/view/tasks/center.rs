@@ -38,6 +38,16 @@ impl Tasks {
                 ended: None,
             })
             .collect();
+        rows.extend(
+            self.remote
+                .iter()
+                .filter(|r| matches(&r.info))
+                .map(|r| Row {
+                    info: &r.info,
+                    phase: r.phase,
+                    ended: None,
+                }),
+        );
         rows.sort_by_key(|r| !r.phase.waiting());
         rows.extend(
             self.history
@@ -77,8 +87,8 @@ fn advice(phase: Phase) -> &'static str {
     match phase {
         Phase::SetupFailed => "会话初始化失败，未发送提问。请在原窗口检查智能体、模型和权限设置。",
         Phase::CheckReceipt => "结果未确认，请先核对回执和工作区，避免重复执行。",
-        Phase::WaitingForApproval => "请在发起窗口核对工具请求并决定是否授权。",
-        Phase::WaitingForInput => "请回到发起窗口回答问题。",
+        Phase::WaitingForApproval => "打开会话核对工具请求并决定是否授权。",
+        Phase::WaitingForInput => "打开会话回答问题。",
         Phase::Stopping => "正在等待智能体确认停止。",
         Phase::Cancelled => "已确认取消，已经写入的文件会保留。",
         Phase::Replayed => "已复用保存的结果，没有重新执行。",
@@ -139,7 +149,11 @@ impl Center {
 
     fn subscriptions(cx: &mut Context<Self>) -> Vec<Task<()>> {
         let mut subscriptions = watch_tasks(cx);
-        let seconds = if subscriptions.is_empty() { 30 } else { 1 };
+        let seconds = if subscriptions.is_empty() && cx.global::<Tasks>().remote.is_empty() {
+            30
+        } else {
+            1
+        };
         subscriptions.push(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -210,16 +224,18 @@ impl Center {
                     {
                         s.notice = Some("发起窗口已关闭，正在等待最终回执。".into());
                     }
+                } else if let Some(task) = tasks.remote.iter().find(|r| r.info.number == number) {
+                    s.open_turn(task.info.clone(), true, cx);
                 } else if let Some(task) = tasks.history.iter().find(|r| r.info.number == number) {
                     let info = task.info.clone();
-                    s.open_turn(info, cx);
+                    s.open_turn(info, false, cx);
                 }
                 cx.notify();
             });
         });
     }
 
-    fn open_turn(&mut self, info: Info, cx: &mut Context<Self>) {
+    fn open_turn(&mut self, info: Info, live: bool, cx: &mut Context<Self>) {
         let existing = windows::<Desk>(cx)
             .filter(|(_, view)| {
                 let desk = view.read(cx);
@@ -234,7 +250,13 @@ impl Center {
                 !desk.question.is_empty() && desk.report_id == info.request
             });
         if let Some((window, view)) = existing {
-            view.update(cx, |s, cx| s.locate_task(info.number, info.request, cx));
+            view.update(cx, |s, cx| {
+                if !live {
+                    s.locate_task(info.number, info.request, cx);
+                } else if s.data.background.is_none() && s.job.is_none() {
+                    s.reload_silent(false, cx);
+                }
+            });
             let _ = window.update(cx, |_, w, _| w.activate_window());
             return;
         }
@@ -253,7 +275,9 @@ impl Center {
                 let mut desk = Desk::new(db, None, w, cx);
                 desk.workspace = Some(ws);
                 desk.show_topic(info.topic, w, cx);
-                desk.locate_task(info.number, info.request, cx);
+                if !live {
+                    desk.locate_task(info.number, info.request, cx);
+                }
                 desk
             })
         });

@@ -92,10 +92,39 @@ impl Follow {
 pub(in crate::view) struct Navigation {
     pub(crate) follow: Follow,
     returning: Option<Return>,
+    tail: TailMotion,
     return_frame_scheduled: std::rc::Rc<std::cell::Cell<bool>>,
     pub(super) new_content: bool,
     last_scroll_at: Option<Instant>,
     quiet_task: Option<Task<()>>,
+}
+
+// Keep the same logical follow state while the list briefly holds its
+// measured anchor. An explicit scroll or pause always hands it back to GPUI.
+#[derive(Default)]
+enum TailMotion {
+    #[default]
+    Native,
+    Tracking {
+        last: Instant,
+        speed: f32,
+    },
+}
+
+// Exact critically damped response to a moving target. Carry speed across
+// consecutive wraps, but never overshoot if Markdown shrinks on reflow.
+fn advance(distance: f32, speed: f32, dt: f32) -> (f32, f32) {
+    const OMEGA: f32 = 42.;
+    let decay = (-OMEGA * dt).exp();
+    let slope = OMEGA * distance - speed;
+    let left = (distance + slope * dt) * decay;
+    if left <= 1. {
+        return (distance, 0.);
+    }
+    (
+        (distance - left).max(0.),
+        ((speed + OMEGA * slope * dt) * decay).max(0.),
+    )
 }
 
 struct Return {
@@ -157,25 +186,32 @@ pub(in crate::view) fn restore_anchor(
     }
 }
 
-pub(super) fn splice(
-    list: &ListState,
-    old: std::ops::Range<usize>,
-    added: usize,
-    row_hint: Pixels,
-) {
-    // As in GPUI Kit's MessageScroller, offscreen appends otherwise have
-    // zero height. Avoid re-indexing on ordinary, visible tail updates.
-    let hint = added > old.len()
-        && (!list.is_following_tail()
-            || row_hint * added as f32 > list.viewport_bounds().size.height);
-    list.splice(old, added);
-    if hint {
-        list.clone().with_uniform_item_height(row_hint);
-    }
-}
-
 impl Navigation {
+    pub(super) fn splice(
+        &self,
+        list: &ListState,
+        old: std::ops::Range<usize>,
+        added: usize,
+        row_hint: Pixels,
+    ) {
+        // As in GPUI Kit's MessageScroller, offscreen appends otherwise have
+        // zero height. Avoid re-indexing on ordinary, visible tail updates.
+        let hint = added > old.len()
+            && (!self.following(list)
+                || row_hint * added as f32 > list.viewport_bounds().size.height);
+        list.splice(old, added);
+        if hint {
+            list.clone().with_uniform_item_height(row_hint);
+        }
+    }
+
+    fn following(&self, list: &ListState) -> bool {
+        list.is_following_tail()
+            || (matches!(self.tail, TailMotion::Tracking { .. }) && !list.is_scrollbar_dragging())
+    }
+
     pub(crate) fn clear_transient(&mut self) {
+        self.tail = TailMotion::Native;
         self.returning = None;
         self.return_frame_scheduled = Default::default();
         self.last_scroll_at = None;
@@ -191,12 +227,13 @@ impl Navigation {
     }
 
     pub(crate) fn note_scroll(&mut self) {
+        self.tail = TailMotion::Native;
         self.last_scroll_at = Some(Instant::now());
         self.returning = None;
     }
 
-    pub(super) fn sync_from_list(&mut self, list: &ListState) {
-        let at_end = list.is_following_tail();
+    pub(in crate::view) fn sync_from_list(&mut self, list: &ListState) {
+        let at_end = self.following(list);
         let (next, _) = self.follow.step(FollowEvent::AtEnd(at_end));
         self.follow = next;
         if at_end {
@@ -232,12 +269,15 @@ impl Navigation {
         let empty = list.item_count() == 0;
         let (next, effect) = self.follow.step(FollowEvent::StartReply { queued, empty });
         self.follow = next;
-        splice(list, start..list.item_count(), 1, row_hint);
+        self.splice(list, start..list.item_count(), 1, row_hint);
         match effect {
             Some(FollowEffect::EngageTail) => {
                 self.returning = None;
                 self.new_content = false;
-                list.set_follow_mode(FollowMode::Tail);
+                // Keep the previous viewport as the starting point for the new bubble.
+                if empty || !self.following(list) {
+                    list.set_follow_mode(FollowMode::Tail);
+                }
             }
             Some(FollowEffect::MarkNewContent) => {
                 self.new_content = true;
@@ -248,6 +288,92 @@ impl Navigation {
 }
 
 impl Desk {
+    pub(crate) fn follows_reply(&self) -> bool {
+        self.reading.navigation.following(&self.transcript_list)
+    }
+
+    pub(super) fn pause_reply_follow(&mut self) {
+        self.reading.navigation.tail = TailMotion::Native;
+        self.transcript_list.set_follow_mode(FollowMode::Normal);
+    }
+
+    // Hold the viewport before GPUI measures new rows. Reading the actual
+    // distance in the existing reply callback avoids predicting line heights.
+    pub(in crate::view) fn sync_tail(&mut self, window: &mut Window, cx: &Context<Self>) {
+        let list = &self.transcript_list;
+        let active = window.is_visible()
+            && window.is_window_active()
+            && !cx.reduce_motion()
+            && !self.cancelling
+            && self.find.is_none();
+        let nav = &mut self.reading.navigation;
+        if list.is_scrollbar_dragging() {
+            nav.tail = TailMotion::Native;
+            return;
+        }
+        if !active {
+            if matches!(nav.tail, TailMotion::Tracking { .. }) {
+                list.set_follow_mode(FollowMode::Tail);
+                nav.tail = TailMotion::Native;
+            }
+            return;
+        }
+        if list.is_following_tail() {
+            nav.tail = TailMotion::Native;
+            if !(self.job.is_some() || self.reading.finish_after_drain.is_some())
+                || list.viewport_bounds().size.height <= px(0.)
+                || list.logical_scroll_top().item_ix >= list.item_count()
+            {
+                return;
+            }
+            list.pause_following_tail();
+            nav.tail = TailMotion::Tracking {
+                last: Instant::now(),
+                speed: 0.,
+            };
+        }
+        if matches!(nav.tail, TailMotion::Tracking { .. }) {
+            self.schedule_reply_frame(window, cx.weak_entity(), ReplyFrame::Paint);
+        }
+    }
+
+    pub(super) fn tick_tail(&mut self, window: &Window, cx: &App) -> bool {
+        let list = &self.transcript_list;
+        let TailMotion::Tracking { last, speed } =
+            std::mem::take(&mut self.reading.navigation.tail)
+        else {
+            return false;
+        };
+        if list.is_following_tail() || list.is_scrollbar_dragging() {
+            return false;
+        }
+        let now = Instant::now();
+        let distance = remaining(list);
+        if !window.is_visible()
+            || !window.is_window_active()
+            || cx.reduce_motion()
+            || !self.transcript_visible()
+            || self.find.is_some()
+            || self.cancelling
+            || distance <= px(1.)
+            || distance > list.viewport_bounds().size.height
+        {
+            list.set_follow_mode(FollowMode::Tail);
+            return true;
+        }
+        // Bound the trailing gap inside the list's 300 px overdraw. Use the
+        // full change in height to accelerate through successive code blocks.
+        let max_gap = px(240.).min(list.viewport_bounds().size.height * 0.5);
+        let (step, speed) = advance(
+            distance.as_f32(),
+            speed,
+            now.duration_since(last).as_secs_f32(),
+        );
+        list.scroll_by(px(step).max(distance - max_gap));
+        self.reading.navigation.tail = TailMotion::Tracking { last: now, speed };
+        true
+    }
+
     pub(crate) fn transcript_state(cx: &Context<Self>) -> ListState {
         let list = ListState::new(0, ListAlignment::Top, px(300.));
         let desk = cx.weak_entity();
@@ -272,31 +398,31 @@ impl Desk {
                 cx.background_executor().timer(SCROLL_QUIET_WINDOW).await;
                 let _ = this.update(cx, |s, cx| {
                     s.reading.navigation.quiet_task = None;
+                    s.save_position(false, cx);
                     s.flush_deferred_after_scroll(cx);
                 });
             }));
-            let load_older = !s.transcript_list.is_following_tail()
-                && s.transcript_list.logical_scroll_top().item_ix == 0
-                && s.data.oldest_cursor.is_some()
-                && !s.loading_older;
-            if load_older {
-                s.load_older_turns(crate::store::OLDER_PAGE_TURNS, cx);
-            }
             s.job.is_some()
+                || s.data.turns.len() > 1
+                || s.data.oldest_cursor.is_some()
+                || s.reading.finish_after_drain.is_some()
         });
         if !matches!(refresh, Ok(true)) {
             return;
         }
         let desk = desk.clone();
         window.on_next_frame(move |_, cx| {
-            // The progress controls move between the footer and the pinned
-            // bar in both directions, including when no more deltas arrive.
-            if let Some(desk) = desk.upgrade() {
-                desk.update(cx, |s, cx| {
-                    s.reading.navigation.sync_from_list(&s.transcript_list);
-                    s.notify_timeline(cx);
-                });
-            }
+            let _ = desk.update(cx, |s, cx| {
+                s.reading.navigation.sync_from_list(&s.transcript_list);
+                if !s.follows_reply()
+                    && s.transcript_list.logical_scroll_top().item_ix == 0
+                    && s.data.oldest_cursor.is_some()
+                    && !s.loading_older
+                {
+                    s.load_older_turns(crate::store::OLDER_PAGE_TURNS, cx);
+                }
+                s.notify_timeline(cx);
+            });
         });
     }
 
@@ -306,6 +432,7 @@ impl Desk {
 
     pub(in crate::view) fn show_row(&mut self, row: usize) {
         self.reading.navigation.returning = None;
+        self.reading.navigation.tail = TailMotion::Native;
         self.transcript_list.scroll_to(ListOffset {
             item_ix: row,
             offset_in_item: px(0.),
@@ -332,6 +459,7 @@ impl Desk {
             self.close_find(window, cx);
         }
         let list = &self.transcript_list;
+        self.reading.navigation.tail = TailMotion::Native;
         if !list.is_following_tail()
             && animate(
                 remaining(list),
@@ -439,7 +567,7 @@ impl Desk {
         let list = &self.transcript_list;
         let nav = &mut self.reading.navigation;
         nav.sync_from_list(list);
-        if list.is_following_tail() {
+        if nav.following(list) {
             nav.returning = None;
             nav.new_content = false;
             return;
@@ -458,7 +586,7 @@ impl Desk {
 mod tests {
     use super::{
         FollowMode, ListAlignment, ListOffset, ListState, Navigation, RETURN_TIME, animate, px,
-        restore, splice, step,
+        restore, step,
     };
     use std::time::Duration;
 
@@ -474,7 +602,7 @@ mod tests {
         };
         list.scroll_to(position);
         nav.start_reply(&list, 60, true, hint);
-        splice(&list, 61..61, 24, hint);
+        nav.splice(&list, 61..61, 24, hint);
         assert_eq!(list.logical_scroll_top(), position);
         assert!(!list.is_following_tail());
         assert!(nav.new_content);
@@ -498,6 +626,52 @@ mod tests {
         nav.start_reply(&list, 2, true, hint);
         assert!(!list.is_following_tail());
         assert_eq!(list.item_count(), 3);
+    }
+
+    #[test]
+    fn one_wrapped_line_glides_to_rest_across_refresh_rates() {
+        for hz in [60, 90, 120, 144] {
+            let mut left = 24.;
+            let mut speed = 0.;
+            for i in 0..hz / 5 {
+                let (delta, velocity) = super::advance(left, speed, 1. / hz as f32);
+                assert!((0.0..=left).contains(&delta));
+                if i == 0 {
+                    assert!(delta > 0. && delta < 6.);
+                }
+                left -= delta;
+                speed = velocity;
+            }
+            assert_eq!((left, speed), (0., 0.));
+        }
+    }
+
+    #[test]
+    fn overlapping_wraps_preserve_velocity_without_overshooting_a_shrinking_row() {
+        let (first, speed) = super::advance(24., 0., 0.016);
+        let (next, speed) = super::advance(48. - first, speed, 0.016);
+        assert!(next > first && next < 48. - first);
+        assert_eq!(super::advance(2., speed, 0.016), (2., 0.));
+        assert_eq!(super::advance(60., 0., 1.), (60., 0.));
+    }
+
+    #[test]
+    fn explicit_scroll_cancels_follow_before_the_queued_frame_runs() {
+        let list = ListState::new(4, ListAlignment::Top, px(300.));
+        list.set_follow_mode(FollowMode::Tail);
+        list.pause_following_tail();
+        let mut nav = Navigation {
+            tail: super::TailMotion::Tracking {
+                last: std::time::Instant::now(),
+                speed: 42.,
+            },
+            ..Default::default()
+        };
+        assert!(nav.following(&list));
+        nav.note_scroll();
+        assert!(!nav.following(&list));
+        nav.sync_from_list(&list);
+        assert!(!nav.follow.is_following());
     }
 
     #[test]

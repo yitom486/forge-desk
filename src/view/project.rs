@@ -7,6 +7,7 @@ mod tabs;
 use disk::Disk;
 use std::sync::Arc;
 mod reference;
+pub(super) use reference::code_block;
 mod search;
 use super::*;
 use crate::files::{Document, Entry, scan};
@@ -404,6 +405,10 @@ impl Project {
         }
     }
     fn load(&mut self, path: PathBuf, discard: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if reader::Format::detect(&path) == Some(reader::Format::Pdf) {
+            reader::Reader::window(self.root.clone(), path, reader::Format::Pdf, 0, cx);
+            return;
+        }
         let existing = self.buffers.iter().position(|b| b.file.path == path);
         if !discard && let Some(index) = existing {
             self.select_tab(index, cx);
@@ -677,6 +682,12 @@ pub(super) fn file_tree(
 
 impl Render for Project {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = PanelSize::Tree.extent(
+            w,
+            cx,
+            if self.search.is_some() { 310. } else { 260. },
+            px(0.),
+        );
         self.align_comparison(w, cx);
         let owner = cx.weak_entity();
         let current = self.buffers.get(self.active);
@@ -732,7 +743,9 @@ impl Render for Project {
             .child(
                 v_flex()
                     .h_full()
-                    .w(px(if self.search.is_some() { 310. } else { 260. }))
+                    .w(width)
+                    .relative()
+                    .child(PanelSize::Tree.handle(width, px(0.), &self.db, cx))
                     .flex_shrink_0()
                     .bg(rgb(palette().sidebar))
                     .p_3()

@@ -13,13 +13,21 @@ use terminal::Terminal;
 pub(super) enum Pane {
     Tools,
     Files,
-    Terminal,
     Changes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Right(Pane),
+    Terminal,
 }
 
 #[derive(Default)]
 pub(crate) struct Dock {
     active: Option<Pane>,
+    pub(super) bottom: Option<Entity<Terminal>>,
+    pub(super) last: Option<Pane>,
+    pub(super) sidebar_hidden: bool,
     focus: Option<FocusHandle>,
     explorer: Option<Entity<Explorer>>,
     git: Option<Entity<Git>>,
@@ -46,6 +54,7 @@ impl Dock {
     }
     pub(crate) fn change_workspace(&mut self, cx: &App) {
         self.hide();
+        self.bottom = None;
         self.explorer = None;
         self.git = None;
         // Keep live jobs tied to their original root, never redirect input across projects.
@@ -62,16 +71,37 @@ impl Desk {
             .active
             .filter(|_| self.workspace.is_some() && self.transcript_visible())
     }
-    pub(super) fn panel_focused(&self, w: &Window, cx: &App) -> bool {
-        self.active_pane().is_some()
+    pub(super) fn terminal_focused(&self, w: &Window, cx: &App) -> bool {
+        self.transcript_visible()
             && self
                 .dock
-                .focus
+                .bottom
                 .as_ref()
-                .is_some_and(|f| f.contains_focused(w, cx))
+                .is_some_and(|t| t.read(cx).focused(w))
+    }
+    pub(super) fn panel_focused(&self, w: &Window, cx: &App) -> bool {
+        self.terminal_focused(w, cx)
+            || self.active_pane().is_some()
+                && self
+                    .dock
+                    .focus
+                    .as_ref()
+                    .is_some_and(|f| f.contains_focused(w, cx))
+    }
+    pub(super) fn toggle_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_target(Target::Terminal, w, cx);
     }
     pub(super) fn toggle_pane(&mut self, pane: Pane, w: &mut Window, cx: &mut Context<Self>) {
-        if self.active_pane() == Some(pane) {
+        self.toggle_target(Target::Right(pane), w, cx);
+    }
+    fn toggle_target(&mut self, target: Target, w: &mut Window, cx: &mut Context<Self>) {
+        if target == Target::Terminal && self.dock.bottom.is_some() && self.transcript_visible() {
+            self.dock.bottom = None;
+            self.input.update(cx, |i, cx| i.focus(w, cx));
+            cx.notify();
+            return;
+        }
+        if self.active_pane().map(Target::Right) == Some(target) {
             self.dock.hide();
             self.input.update(cx, |i, cx| i.focus(w, cx));
             cx.notify();
@@ -87,7 +117,21 @@ impl Desk {
         self.agents.panel = None;
         self.close_review(cx);
         self.confirm_commit = None;
+        let Target::Right(pane) = target else {
+            let term = self.dock.terminals.entry(root.clone()).or_insert_with(|| {
+                let term = Terminal::new(root, cx);
+                let owner = cx.weak_entity();
+                term.update(cx, |t, _| t.origin = Some((owner, None)));
+                cx.subscribe(&term, |_, _, _: &terminal::ShellChanged, cx| cx.notify())
+                    .detach();
+                term
+            });
+            self.dock.bottom = Some(term.clone());
+            cx.notify();
+            return;
+        };
         self.dock.active = Some(pane);
+        self.dock.last = Some(pane);
         self.dock.focus.get_or_insert_with(|| cx.focus_handle());
         match pane {
             Pane::Tools => {}
@@ -95,14 +139,6 @@ impl Desk {
                 if self.dock.explorer.is_none() {
                     self.dock.explorer = Some(Explorer::new(root, cx.weak_entity(), w, cx));
                 }
-            }
-            Pane::Terminal => {
-                self.dock.terminals.entry(root.clone()).or_insert_with(|| {
-                    let term = Terminal::new(root, cx);
-                    cx.subscribe(&term, |_, _, _: &terminal::ShellChanged, cx| cx.notify())
-                        .detach();
-                    term
-                });
             }
             Pane::Changes => {
                 if let Some(git) = &self.dock.git {
@@ -130,16 +166,25 @@ impl Desk {
             );
         }
         for (id, pane, glyph, label) in [
-            ("tools", Pane::Tools, I::GalleryVerticalEnd, "工具"),
-            ("terminal", Pane::Terminal, I::SquareTerminal, "终端"),
-            ("changes", Pane::Changes, I::FileText, "变更"),
-            ("files", Pane::Files, I::FolderOpen, "文件"),
+            (
+                "tools",
+                Target::Right(Pane::Tools),
+                I::GalleryVerticalEnd,
+                "工具",
+            ),
+            ("terminal", Target::Terminal, I::SquareTerminal, "终端"),
+            ("changes", Target::Right(Pane::Changes), I::FileText, "变更"),
+            ("files", Target::Right(Pane::Files), I::FolderOpen, "文件"),
         ] {
-            let active = self.active_pane() == Some(pane);
+            let active = if pane == Target::Terminal {
+                self.transcript_visible() && self.dock.bottom.is_some()
+            } else {
+                self.active_pane().map(Target::Right) == Some(pane)
+            };
             let busy = self.loading_changes || self.form.is_some();
-            let refreshing = pane == Pane::Changes && self.changes.is_some();
+            let refreshing = pane == Target::Right(Pane::Changes) && self.changes.is_some();
             let running =
-                pane == Pane::Terminal && host.is_some_and(|ws| self.dock.running(&ws.root, cx));
+                pane == Target::Terminal && host.is_some_and(|ws| self.dock.running(&ws.root, cx));
             row = row.child(
                 Button::new(id)
                     .small()
@@ -148,18 +193,23 @@ impl Desk {
                     .when(!compact, |b| {
                         b.label(if refreshing { "刷新" } else { label })
                     })
-                    .when(pane == Pane::Tools && !self.report.steps.is_empty(), |b| {
-                        b.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(if self.report.running_tools().is_some() {
-                                    palette().success
-                                } else {
-                                    palette().muted
-                                }))
-                                .child((self.report.omitted + self.report.steps.len()).to_string()),
-                        )
-                    })
+                    .when(
+                        pane == Target::Right(Pane::Tools) && !self.report.steps.is_empty(),
+                        |b| {
+                            b.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(if self.report.running_tools().is_some() {
+                                        palette().success
+                                    } else {
+                                        palette().muted
+                                    }))
+                                    .child(
+                                        (self.report.omitted + self.report.steps.len()).to_string(),
+                                    ),
+                            )
+                        },
+                    )
                     .when(active, |b| {
                         b.bg(rgb(palette().surface))
                             .text_color(rgb(palette().accent))
@@ -174,17 +224,24 @@ impl Desk {
                     })
                     .tooltip(if refreshing {
                         "刷新完整 Git 审查".to_string()
-                    } else if pane == Pane::Tools {
+                    } else if pane == Target::Terminal {
+                        "切换本机终端 (Ctrl+`)".to_string()
+                    } else if pane == Target::Right(Pane::Tools) {
                         "工具调用和 Token 用量".to_string()
                     } else {
-                        format!("{}{}面板", if active { "收起" } else { "打开" }, label)
+                        format!(
+                            "{}{}面板{}",
+                            if active { "收起" } else { "打开" },
+                            label,
+                            if active { " (Ctrl+Shift+B)" } else { "" }
+                        )
                     })
                     .disabled(busy)
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if refreshing {
                             s.preview(cx)
                         } else {
-                            s.toggle_pane(pane, w, cx)
+                            s.toggle_target(pane, w, cx)
                         }
                     })),
             );
@@ -206,11 +263,9 @@ impl Desk {
         _w: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let root = &self.workspace.as_ref().unwrap().root;
         let (label, action) = match pane {
             Pane::Tools => ("工具与用量", ""),
-            Pane::Files => ("项目文件", "在独立编辑器打开"),
-            Pane::Terminal => ("本机终端", "打开新的独立终端"),
+            Pane::Files => ("项目文件", "在独立窗口打开"),
             Pane::Changes => ("Git 变更", "进入完整审查"),
         };
         v_flex()
@@ -256,7 +311,7 @@ impl Desk {
                                             g.update(cx, |g, cx| g.refresh(cx))
                                         }
                                     }
-                                    Pane::Terminal | Pane::Tools => {}
+                                    Pane::Tools => {}
                                 })),
                         )
                     })
@@ -278,16 +333,16 @@ impl Desk {
                                 .on_click(cx.listener(move |s, _, _, cx| match pane {
                                     Pane::Tools => {}
                                     Pane::Files => {
-                                        let path = s
-                                            .dock
-                                            .explorer
-                                            .as_ref()
-                                            .and_then(|e| e.read(cx).path.clone());
-                                        s.open_project(path, cx);
-                                    }
-                                    Pane::Terminal => {
-                                        if let Some(ws) = &s.workspace {
-                                            Terminal::open(ws.root.clone(), cx)
+                                        let explorer = s.dock.explorer.as_ref().map(|e| e.read(cx));
+                                        if let Some(reader) =
+                                            explorer.and_then(|e| e.reader.clone())
+                                        {
+                                            reader.update(cx, |reader, cx| reader.expand(cx));
+                                        } else {
+                                            s.open_project(
+                                                explorer.and_then(|e| e.path.clone()),
+                                                cx,
+                                            );
                                         }
                                     }
                                     Pane::Changes => {
@@ -321,7 +376,6 @@ impl Desk {
                             .unwrap()
                             .clone()
                             .into_any_element(),
-                        Pane::Terminal => self.dock.terminals[root].clone().into_any_element(),
                         Pane::Changes => self.dock.git.as_ref().unwrap().clone().into_any_element(),
                     }),
             )

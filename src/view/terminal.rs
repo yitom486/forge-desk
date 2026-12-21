@@ -28,22 +28,26 @@ pub(super) struct Terminal {
     wheel: f32,
     shell: Option<Shell>,
     parser: vt100::Parser<Discarded>,
+    pub(super) origin: Option<(WeakEntity<Desk>, Option<String>)>,
     root: PathBuf,
     notice: String,
     output: Option<Task<()>>,
 }
 impl Terminal {
-    pub fn open(root: PathBuf, cx: &mut App) {
+    pub fn open(root: PathBuf, owner: WeakEntity<Desk>, topic: String, cx: &mut App) {
         let options = window_options("ForgeDesk · 本机终端", cx);
         gpui_kit::open_window(options, cx, move |w, cx| {
             crate::view::theme::watch(w);
-            Self::new(root, cx)
+            let term = Self::new(root, cx);
+            term.update(cx, |t, _| t.origin = Some((owner, Some(topic))));
+            term
         })
         .detach_and_log_err(cx);
     }
     pub(super) fn new(root: PathBuf, cx: &mut App) -> Entity<Self> {
         cx.new(|cx| Self {
             focus: cx.focus_handle(),
+            origin: None,
             shell: None,
             root,
             grid: Grid::default(),
@@ -59,6 +63,15 @@ impl Terminal {
             notice: String::new(),
             output: None,
         })
+    }
+    #[cfg(all(test, feature = "ui-tests"))]
+    pub(super) fn display_sample(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.parser.process("build output".as_bytes());
+        self.focus.focus(w, cx);
+        cx.notify();
+    }
+    pub(super) fn focused(&self, w: &Window) -> bool {
+        self.focus.is_focused(w)
     }
     pub(super) fn running(&self) -> bool {
         self.shell.is_some()
@@ -236,6 +249,25 @@ impl Render for Terminal {
                     )
                     .when(live || !screen.contents().is_empty(), |el| {
                         el.child(
+                            Button::new("terminal-quote")
+                                .small()
+                                .ghost()
+                                .icon(I::ArrowLeft)
+                                .when(!compact, |b| {
+                                    b.label(if selected {
+                                        "引用选区"
+                                    } else {
+                                        "引用当前屏"
+                                    })
+                                })
+                                .tooltip(if selected {
+                                    "引用选区到草稿 · Ctrl+Shift+L"
+                                } else {
+                                    "引用当前屏到草稿 · Ctrl+Shift+L，发送前请核对敏感信息"
+                                })
+                                .on_click(cx.listener(|s, _, _, cx| s.quote(cx))),
+                        )
+                        .child(
                             Button::new("copy-screen")
                                 .small()
                                 .ghost()
@@ -283,12 +315,42 @@ impl Render for Terminal {
                                 .label("启动本机 Shell")
                                 .on_click(cx.listener(|s, _, w, cx| s.launch(w, cx))),
                         )
+                    })
+                    .when(matches!(self.origin, Some((_, None))), |bar| {
+                        bar.child(
+                            Button::new("expand-terminal")
+                                .small()
+                                .ghost()
+                                .icon(I::WindowMaximize)
+                                .tooltip("打开新的独立终端")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if let Some((owner, _)) = &s.origin
+                                        && let Some(desk) = owner.upgrade()
+                                    {
+                                        let topic = desk.read(cx).selected.clone();
+                                        Self::open(s.root.clone(), owner.clone(), topic, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("hide-terminal")
+                                .small()
+                                .ghost()
+                                .icon(I::ChevronDown)
+                                .tooltip("收起终端，保留进程 (Ctrl+`)")
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    if let Some((owner, _)) = &s.origin {
+                                        let _ = owner
+                                            .update(cx, |desk, cx| desk.toggle_terminal(w, cx));
+                                    }
+                                })),
+                        )
                     }),
             )
             .child(
                 div()
                     .text_color(rgb(palette().accent))
-                    .text_size(px(13.))
+                    .text_size(px(12.))
                     .child("本机权限 · 不受智能体沙箱限制。隐藏面板不会结束终端。"),
             )
             .child(self.surface(cx))

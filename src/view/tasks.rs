@@ -7,6 +7,7 @@ use std::{collections::VecDeque, time::Instant};
 pub(crate) struct Tasks {
     serial: usize,
     running: Vec<Running>,
+    remote: Vec<Remote>,
     history: VecDeque<Record>,
 }
 const HISTORY_LIMIT: usize = 50;
@@ -102,7 +103,120 @@ struct Record {
     ended: Instant,
 }
 
+struct Remote {
+    meta: worker::Summary,
+    info: Info,
+    phase: Phase,
+}
+
 impl Tasks {
+    // Discovery requests metadata only. Never fetch transcripts, card contents
+    // or form answers on behalf of a task list.
+    pub(crate) fn watch_detached(db: PathBuf, cx: &mut App) {
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |cx| {
+            loop {
+                let previous = cx.update(|cx| {
+                    cx.global::<Tasks>()
+                        .remote
+                        .iter()
+                        .map(|r| r.meta.clone())
+                        .collect::<Vec<_>>()
+                });
+                let path = db.clone();
+                let old = previous.clone();
+                let (next, ended) = executor
+                    .spawn(async move {
+                        let mut next = worker::discover(&path);
+                        let mut ended = Vec::new();
+                        for item in old {
+                            if next.iter().any(|m| m.id == item.id) {
+                                continue;
+                            }
+                            if let Some(phase) = item.finished(&path) {
+                                ended.push((item.id.to_string(), phase));
+                            } else {
+                                // A transient pipe conflict is not a terminal receipt.
+                                next.push(item);
+                            }
+                        }
+                        next.sort_by_key(|m| m.id);
+                        (next, ended)
+                    })
+                    .await;
+                if next != previous {
+                    cx.update(|cx| {
+                        cx.update_global::<Tasks, _>(|tasks, _| tasks.reconcile(&next, ended))
+                    });
+                }
+                executor
+                    .timer(Duration::from_millis(if previous.is_empty() {
+                        1200
+                    } else {
+                        600
+                    }))
+                    .await;
+            }
+        })
+        .detach()
+    }
+
+    pub(crate) fn register(&mut self, meta: worker::Summary) {
+        if !self.remote.iter().any(|r| r.meta.id == meta.id) {
+            self.reconcile(&[meta], Vec::new());
+        }
+    }
+
+    fn reconcile(&mut self, live: &[worker::Summary], ended: Vec<(String, Phase)>) {
+        for (request, phase) in ended {
+            if let Some(ix) = self.remote.iter().position(|r| r.info.request == request) {
+                let row = self.remote.remove(ix);
+                self.remember(Record {
+                    info: row.info,
+                    phase,
+                    ended: Instant::now(),
+                });
+            }
+        }
+        for m in live {
+            let request = m.id.to_string();
+            let phase = match m.status {
+                worker::Status::Approval => Phase::WaitingForApproval,
+                worker::Status::Form => Phase::WaitingForInput,
+                worker::Status::Stopping => Phase::Stopping,
+                worker::Status::Running => Phase::Executing,
+            };
+            if let Some(r) = self.remote.iter_mut().find(|r| r.info.request == request) {
+                r.phase = phase;
+                r.meta.status = m.status;
+                continue;
+            }
+            let age = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .saturating_sub(m.started);
+            self.serial += 1;
+            self.remote.push(Remote {
+                meta: m.clone(),
+                info: Info {
+                    number: self.serial,
+                    agent: format!("后台 · {}", m.agent),
+                    root: m.root.clone(),
+                    topic: m.topic.clone(),
+                    request,
+                    write: m.write,
+                    ask: m.ask,
+                    started: Instant::now()
+                        .checked_sub(Duration::from_secs(age))
+                        .unwrap_or_else(Instant::now),
+                },
+                phase,
+            });
+        }
+        self.remote.sort_by_key(|r| r.meta.id);
+    }
+
     #[cfg(any(feature = "dev-reload", all(windows, target_arch = "x86_64")))]
     pub(crate) fn any_running(&self) -> bool {
         !self.running.is_empty()
@@ -235,7 +349,8 @@ impl Desk {
     pub(super) fn parallel(&self, cx: &Context<Self>) -> impl IntoElement {
         let registry = cx.global::<Tasks>();
         let tasks = &registry.running;
-        let mut waiting = 0;
+        let total = tasks.len() + registry.remote.len();
+        let mut waiting = registry.remote.iter().filter(|r| r.phase.waiting()).count();
         let mut visible = Vec::new();
         for task in tasks {
             let phase = task.observer.snapshot();
@@ -245,10 +360,19 @@ impl Desk {
                 .as_ref()
                 .is_some_and(|ws| ws.root == task.info.root);
             if self.task_filter.includes(phase, local) {
-                visible.push((task, phase));
+                visible.push((&task.info, Some(task.window), phase));
             }
         }
-        visible.sort_by_key(|(_, phase)| !phase.waiting());
+        for r in &registry.remote {
+            let local = self
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.root == r.info.root);
+            if self.task_filter.includes(r.phase, local) {
+                visible.push((&r.info, None, r.phase));
+            }
+        }
+        visible.sort_by_key(|(_, _, phase)| !phase.waiting());
         let checks = registry
             .history
             .iter()
@@ -257,8 +381,8 @@ impl Desk {
         let last = registry.history.front();
         let summary = if waiting + checks > 0 {
             format!("{} 待处理", waiting + checks)
-        } else if !tasks.is_empty() {
-            format!("{} 进行中", tasks.len())
+        } else if total > 0 {
+            format!("{total} 进行中")
         } else if last.is_some() {
             format!("{} 条记录", registry.history.len())
         } else {
@@ -295,7 +419,7 @@ impl Desk {
                     .tooltip("查看运行中的任务、执行历史与回执")
                     .on_click(cx.listener(|s, _, _, cx| center::Center::open(s, cx))),
             )
-            .when_some(last.filter(|_| tasks.is_empty()), |el, last| {
+            .when_some(last.filter(|_| total == 0), |el, last| {
                 el.child(
                     div()
                         .px_2()
@@ -315,7 +439,7 @@ impl Desk {
                         )),
                 )
             })
-            .when(!tasks.is_empty(), |el| {
+            .when(total > 0, |el| {
                 el.child(
                     h_flex().gap_1().children(
                         [
@@ -355,9 +479,8 @@ impl Desk {
                         .id("running")
                         .overflow_y_scroll()
                         .max_h(px(112.))
-                        .children(visible.into_iter().map(|(r, phase)| {
-                            let window = r.window;
-                            Button::new(("running", r.info.number))
+                        .children(visible.into_iter().map(|(info, window, phase)| {
+                            Button::new(("running", info.number))
                                 .small()
                                 .h(px(49.))
                                 .ghost()
@@ -365,35 +488,37 @@ impl Desk {
                                 .w_full()
                                 .icon(icon(
                                     I::SquareTerminal,
-                                    if r.info.write {
+                                    if info.write {
                                         palette().accent
                                     } else {
                                         palette().success
                                     },
                                     15.,
                                 ))
-                                .tooltip(format!("{} · {}", r.info.root.display(), r.info.access()))
+                                .tooltip(format!("{} · {}", info.root.display(), info.access()))
                                 .child(
                                     v_flex()
                                         .min_w_0()
                                         .flex_1()
-                                        .child(div().truncate().child(if window == self.window {
-                                            self.question
-                                                .trim()
-                                                .lines()
-                                                .next()
-                                                .unwrap_or("当前任务")
-                                                .chars()
-                                                .take(45)
-                                                .collect::<String>()
-                                        } else {
-                                            format!(
-                                                "#{} · {} · {}",
-                                                r.info.number,
-                                                r.info.agent,
-                                                r.info.project()
-                                            )
-                                        }))
+                                        .child(div().truncate().child(
+                                            if window == Some(self.window) {
+                                                self.question
+                                                    .trim()
+                                                    .lines()
+                                                    .next()
+                                                    .unwrap_or("当前任务")
+                                                    .chars()
+                                                    .take(45)
+                                                    .collect::<String>()
+                                            } else {
+                                                format!(
+                                                    "#{} · {} · {}",
+                                                    info.number,
+                                                    info.agent,
+                                                    info.project()
+                                                )
+                                            },
+                                        ))
                                         .child(
                                             h_flex()
                                                 .gap_1()
@@ -412,10 +537,10 @@ impl Desk {
                                                         .flex_1()
                                                         .truncate()
                                                         .text_color(rgb(palette().muted))
-                                                        .child(if window == self.window {
+                                                        .child(if window == Some(self.window) {
                                                             format!(
                                                                 "#{} · {}",
-                                                                r.info.number, r.info.agent
+                                                                info.number, info.agent
                                                             )
                                                         } else {
                                                             "打开任务窗口".to_string()
@@ -424,12 +549,12 @@ impl Desk {
                                         ),
                                 )
                                 .on_click(cx.listener({
-                                    let root = r.info.root.clone();
-                                    let topic = r.info.topic.clone();
+                                    let root = info.root.clone();
+                                    let topic = info.topic.clone();
                                     move |s, _, w, cx| {
-                                        if window == s.window {
+                                        if window.is_none_or(|win| win == s.window) {
                                             s.focus_session(&root, topic.clone(), w, cx);
-                                        } else {
+                                        } else if let Some(window) = window {
                                             Tasks::activate_session(
                                                 window,
                                                 root.clone(),

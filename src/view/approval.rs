@@ -9,7 +9,16 @@ impl Desk {
                 if s.agents.approval.as_ref().is_some_and(|a| a.id == id)
                     && let Some(a) = s.agents.approval.take()
                 {
-                    let _ = a.respond.send(if approve { a.allow } else { a.deny });
+                    if let Some(active) = s.data.background.clone() {
+                        s.answer_background(
+                            active,
+                            id,
+                            crate::worker::Answer::Permission(approve),
+                            cx,
+                        );
+                    } else {
+                        let _ = a.respond.send(if approve { a.allow } else { a.deny });
+                    }
                     s.apply_progress(cx);
                     cx.notify();
                 }

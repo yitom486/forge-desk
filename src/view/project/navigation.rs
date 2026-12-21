@@ -175,6 +175,9 @@ impl Project {
     ) -> bool {
         let command = key.modifiers.control || key.modifiers.platform;
         match key.key.as_str() {
+            "l" if command && key.modifiers.shift && !self.buffers.is_empty() => {
+                self.reference_chat(true, cx)
+            }
             "p" if command && !key.modifiers.shift => self.quick(false, w, cx),
             "g" if command && !self.buffers.is_empty() => self.quick(true, w, cx),
             "escape"
@@ -244,7 +247,7 @@ impl Project {
                         .small()
                         .ghost()
                         .label("选区到草稿")
-                        .tooltip("将当前标签选中的正文加入原对话草稿，包含未保存的编辑，不自动发送")
+                        .tooltip("Ctrl+Shift+L · 引用选区到草稿，包含未保存的编辑，不自动发送")
                         .on_click(cx.listener(|s, _, _, cx| s.reference_chat(true, cx))),
                 )
             })

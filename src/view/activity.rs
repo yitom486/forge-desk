@@ -35,9 +35,8 @@ impl ToolView {
         let mut calls: Vec<_> = report
             .steps
             .iter()
-            .enumerate()
-            .filter(|(_, step)| self.mode.includes(step.state))
-            .map(|(i, step)| (report.omitted + i + 1, step))
+            .filter(|step| self.mode.includes(step.state))
+            .map(|step| (step.number, step))
             .collect();
         let total = calls.len();
         let end = self.through.filter(|_| total > PAGE).map_or(total, |last| {
@@ -361,8 +360,18 @@ impl Desk {
                     }),
                 ),
             )
+            .when(report.peak_running > 1, |el| {
+                let running = report.running_tools().map_or(0, |(n, _)| n);
+                el.child(format!(
+                    "当前进行中 {running}  ·  本轮并发峰值 {}",
+                    report.peak_running
+                ))
+            })
             .when(report.omitted > 0, |el| {
-                el.child(format!("仅保留最近 {} 次", report.steps.len()))
+                el.child(format!("已省略 {} 条结束记录", report.omitted))
+            })
+            .when(report.incomplete, |el| {
+                el.child("并发记录超出显示上限，统计不完整")
             })
             .when(page.total == 0, |el| el.child("没有符合条件的调用"))
             .children(
@@ -457,10 +466,9 @@ impl Desk {
                 report
                     .steps
                     .iter()
-                    .enumerate()
                     .rev()
                     .take(3)
-                    .map(|(i, step)| tool_row(report.omitted + i + 1, step, true)),
+                    .map(|step| tool_row(step.number, step, true)),
             )
             .child(
                 h_flex()
@@ -477,11 +485,7 @@ impl Desk {
 
     pub(super) fn activity(&self, ix: usize, desk: Entity<Self>) -> impl IntoElement {
         let report = &self.report;
-        let mut label = if report.omitted == 0 {
-            format!("工具 {}", report.steps.len())
-        } else {
-            format!("最近 {} 次调用", report.steps.len())
-        };
+        let mut label = format!("工具 {}", report.steps.len() + report.omitted);
         for (state, name) in [
             (State::Running, "进行中"),
             (State::Failed, "失败"),

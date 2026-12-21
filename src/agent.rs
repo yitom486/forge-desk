@@ -6,7 +6,7 @@ mod forms;
 mod native;
 use crate::interaction::{Approval, Controls, Form};
 use crate::report::{Report, Selection};
-pub(crate) use forms::{AnswerPort, DecisionPort};
+pub(crate) use forms::{AnswerPort, Card, DecisionPort};
 pub(crate) use native::discover;
 use std::{
     collections::VecDeque,
@@ -32,6 +32,7 @@ pub struct Progress {
     pub text: String,
     pub summary: String,
     consumed: usize,
+    report_dirty: bool,
     pub report: Option<Report>,
     pub approval: Option<Approval>,
     pub controls: Option<Controls>,
@@ -43,7 +44,6 @@ pub struct Progress {
 struct Feed {
     pending: Arc<Mutex<Progress>>,
     wake: mpsc::Sender<()>,
-    report: Arc<Mutex<Report>>,
     cards: Arc<Mutex<VecDeque<forms::Card>>>,
 }
 
@@ -55,9 +55,11 @@ impl Feed {
         let _ = self.wake.try_send(());
     }
     fn observe(&self, change: impl FnOnce(&mut Report)) {
-        let mut report = self.report.lock().unwrap();
-        change(&mut report);
-        self.update(|progress| progress.report = Some(report.clone()));
+        // Fold bursts in place. Snapshot once per UI drain, not per tool event.
+        self.update(|p| {
+            change(p.report.get_or_insert_with(Report::default));
+            p.report_dirty = true;
+        });
     }
     fn update(&self, write: impl FnOnce(&mut Progress)) {
         write(&mut self.pending.lock().unwrap());
@@ -66,7 +68,7 @@ impl Feed {
 }
 
 pub struct Request {
-    pub attachment: Option<crate::attachment::Attachment>,
+    pub attachment: Option<crate::attachment::Attachments>,
     pub db: PathBuf,
     pub account: Option<String>,
     pub cwd: PathBuf,
@@ -209,7 +211,6 @@ impl Job {
         let (wake, events) = mpsc::channel(1);
         let feed = Feed {
             pending: Default::default(),
-            report: Default::default(),
             cards: Default::default(),
             wake,
         };
@@ -239,9 +240,9 @@ impl Job {
         let submission = if next {
             Submission::QueueHead
         } else if let Some(media) = request.attachment {
-            Submission::Media {
+            Submission::Attachments {
                 text: request.input,
-                attachment: media.snapshot,
+                attachments: media.0.into_iter().map(|item| item.snapshot).collect(),
             }
         } else {
             Submission::Text(request.input)
@@ -343,7 +344,12 @@ impl Job {
                 text: String::new(),
                 summary: std::mem::take(&mut pending.summary),
                 consumed: 0,
-                report: pending.report.take(),
+                report_dirty: false,
+                report: if std::mem::take(&mut pending.report_dirty) {
+                    pending.report.clone()
+                } else {
+                    None
+                },
                 approval: pending.approval.take(),
                 controls: pending.controls.take(),
                 stop_note: pending.stop_note.take(),
@@ -438,5 +444,46 @@ impl Job {
     }
     pub fn progress(&self) -> Progress {
         self.take_progress_bounded(true, None).0
+    }
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::{Feed, mpsc};
+    use crate::report::State;
+
+    #[test]
+    fn parallel_producers_coalesce_without_losing_tool_completions() {
+        let (wake, mut events) = mpsc::channel(1);
+        let feed = Feed {
+            wake,
+            pending: Default::default(),
+            cards: Default::default(),
+        };
+        let ready = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let feed = &feed;
+                let ready = &ready;
+                scope.spawn(move || {
+                    for state in [State::Running, State::Done] {
+                        for i in 0..16 {
+                            feed.observe(|report| {
+                                report.merge(format!("{worker}-{i}"), "读取".into(), state, None);
+                            });
+                        }
+                        ready.wait();
+                    }
+                });
+            }
+        });
+        assert!(events.try_recv().is_ok());
+        assert!(events.try_recv().is_err());
+        let pending = feed.pending.lock().unwrap();
+        assert!(pending.report_dirty);
+        let report = pending.report.as_ref().unwrap();
+        assert_eq!(report.peak_running, 128);
+        assert_eq!(report.omitted + report.steps.len(), 128);
+        assert!(report.steps.iter().all(|s| s.state == State::Done));
     }
 }

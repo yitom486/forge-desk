@@ -5,7 +5,7 @@ use crate::{
 };
 use std::{fs, path::Path};
 
-fn request(path: &Path, id: &str, input: &str, mode: &str) -> Request {
+pub(super) fn request(path: &Path, id: &str, input: &str, mode: &str) -> Request {
     let program =
         fixture().with_file_name(format!("acp-test-agent{}", std::env::consts::EXE_SUFFIX));
     assert!(program.is_file(), "build both test peers");
@@ -325,6 +325,92 @@ fn codex_steering_stays_in_one_turn() {
     assert_eq!(log.matches("turn/start").count(), 1);
 }
 
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires both local test peers"]
+fn acp_controls_and_cards_round_trip_in_the_window(cx: &mut gpui_kit::TestAppContext) {
+    use crate::{Desk, Library, Preferences, interaction::Choice, view::Tasks};
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = request(dir.path(), "options", "x", "controls");
+    let db = dir.path().join("sessions.sqlite");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(870.), px(630.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db, Some(config.cwd.clone()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+    let program = config.program.clone();
+    let job = start(config);
+    wait_for(|| job.done());
+    cx.update_window(handle.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| {
+            s.agents.all = crate::profiles::parse("{}").unwrap();
+            let profile = s
+                .agents
+                .all
+                .iter_mut()
+                .find(|p| p.id == "opencode")
+                .unwrap();
+            profile.program = Some(program);
+            s.selected = profile.topic();
+            s.agents.controls = job.progress().controls.unwrap();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click("acp-settings", cx);
+        w.render_frame(cx);
+        w.click(("opt", 2usize), cx);
+        assert!(desk.read(cx).agents.choices == [Choice::Select("llm".into(), "big".into())]);
+        w.click("back", cx);
+    })
+    .unwrap();
+    done(job).unwrap();
+
+    let permission = r#"{"toolCall":{"toolCallId":"a","title":"run"},"options":[{"name":"Once","optionId":"yes","kind":"allow_once"},{"name":"No","optionId":"no","kind":"reject_once"}]}"#;
+    for (mode, prompt, expected) in [
+        ("policy", permission, "yes"),
+        ("forms", "language?", "decline"),
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let job = start(request(workspace.path(), "one", prompt, mode));
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                s.job = Some(job);
+                wait_for(|| {
+                    s.apply_progress(cx);
+                    s.form.is_some() || s.agents.approval.is_some()
+                });
+            });
+            w.render_frame(cx);
+            if mode == "policy" {
+                assert!(w.find("deny").visible());
+                w.click("grant", cx);
+            } else {
+                w.click("submit-form", cx);
+                w.render_frame(cx);
+                assert!(
+                    desk.read(cx).form.is_some(),
+                    "required field must block empty submission"
+                );
+                w.click("decline-form", cx);
+            }
+            let job = desk.update(cx, |s, _| s.job.take().unwrap());
+            assert_eq!(done(job).unwrap(), expected);
+        })
+        .unwrap();
+    }
+}
+
 #[test]
 #[ignore = "requires both local test peers"]
 fn even_auto_mode_requires_explicit_form_answers() {
@@ -363,7 +449,18 @@ fn media_is_a_typed_snapshot_and_unsupported_agents_get_no_prompt() {
         let file = path.join("sample.wav");
         fs::write(&file, b"RIFF\x04\0\0\0WAVE").unwrap();
         let mut req = request(path, "one", "listen", mode);
-        req.attachment = Some(Attachment::read(&file).unwrap());
+        req.attachment = Some(crate::attachment::Attachments(vec![
+            Attachment::read(&file).unwrap(),
+        ]));
+        if mode == "media" {
+            let img = path.join("other.png");
+            fs::write(&img, b"\x89PNG\r\n\x1a\n").unwrap();
+            req.attachment
+                .as_mut()
+                .unwrap()
+                .push(Attachment::read(&img).unwrap())
+                .unwrap();
+        }
         fs::write(&file, "overwritten").unwrap();
         if mode == "codex" {
             req.acp = None;
@@ -396,7 +493,10 @@ fn media_is_a_typed_snapshot_and_unsupported_agents_get_no_prompt() {
         }
         let raw = result.unwrap();
         let data: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(data.as_array().unwrap().len(), 2);
+        assert_eq!(data.as_array().unwrap().len(), 3);
+        assert_eq!(data[2]["type"], "image");
+        assert_eq!(data[2]["mimeType"], "image/png");
+        assert!(snapshot.turns[0].input.contains("image/png"));
         assert_eq!(data[0]["text"], "listen");
         assert_eq!(data[1]["type"], "audio");
         assert_eq!(data[1]["data"], "UklGRgQAAABXQVZF");
@@ -432,9 +532,9 @@ fn codex_converts_ordered_blocks_to_native_image_input() {
             move || Harness::open(db),
             key,
             "screen".into(),
-            Submission::Media {
+            Submission::Attachments {
                 text: "read".into(),
-                attachment: media.snapshot,
+                attachments: vec![media.snapshot.clone(), media.snapshot],
             },
             |_| {},
         )
@@ -443,7 +543,11 @@ fn codex_converts_ordered_blocks_to_native_image_input() {
     let out = job.wait().unwrap().output;
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&out).unwrap(),
-        serde_json::json!([{"type":"text","text":"read"},{"type":"image","url":"data:image/png;base64,iVBORw0KGgo="}])
+        serde_json::json!([
+            {"type":"text","text":"read"},
+            {"type":"image","url":"data:image/png;base64,iVBORw0KGgo="},
+            {"type":"image","url":"data:image/png;base64,iVBORw0KGgo="}
+        ])
     );
 }
 

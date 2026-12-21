@@ -12,7 +12,7 @@
 //!   pinned until idle and never evicted.
 
 use super::{agents::SessionAgentState, cold_pack::ColdPack, *};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// Number of most recently visited idle sessions kept hot (uncompressed).
 pub(crate) const MAX_HOT_PARKED: usize = 4;
@@ -67,6 +67,7 @@ impl ParkedSession {
     /// and never evicted by LRU pressure.
     pub(crate) fn is_pinned(&self) -> bool {
         self.job.is_some()
+            || self.data.background.is_some()
             || self.reading.finish_after_drain.is_some()
             || self.form.is_some()
             || self.agent.approval.is_some()
@@ -160,6 +161,174 @@ impl ParkedSession {
         }
         self.dirty_db = false;
         self.pending_completed_reload = false;
+    }
+}
+
+// A lightweight position survives eviction and process restarts.
+// Use a request and a source offset: prepending history, folding and reflow
+// can change the same paragraph's virtual row number.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Bookmark {
+    request: String,
+    source: usize,
+    offset: f32,
+    depth: usize,
+    total: usize,
+}
+
+impl Bookmark {
+    pub(crate) fn load_limit(&self, total: usize) -> usize {
+        self.depth
+            .saturating_add(total.saturating_sub(self.total))
+            .saturating_add(crate::store::OLDER_PAGE_TURNS)
+    }
+}
+
+// The file contains only hashed workspace scopes, opaque IDs and offsets.
+// Keep it independent of the drafts and permission settings.
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Entry {
+    scope: String,
+    topic: String,
+    mark: Option<Bookmark>,
+}
+
+#[derive(Default)]
+pub(crate) struct Positions {
+    items: VecDeque<Entry>,
+    revision: std::sync::Arc<std::sync::Mutex<u64>>,
+}
+
+impl Global for Positions {}
+
+impl Positions {
+    pub(crate) fn load(db: &Path) -> Self {
+        let mut items = std::fs::read(db.with_file_name("reading.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<VecDeque<Entry>>(&bytes).ok())
+            .unwrap_or_default();
+        items.retain(|e| {
+            !e.topic.is_empty()
+                && e.topic.len() <= 512
+                && e.mark.as_ref().is_none_or(|m| {
+                    m.depth > 0
+                        && m.depth <= m.total
+                        && m.depth <= 100_000
+                        && m.offset.is_finite()
+                        && m.offset >= 0.
+                })
+        });
+        items.truncate(128);
+        Self {
+            items,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn last_topic(&self, root: &Path) -> Option<&String> {
+        let scope = crate::library::scope(root);
+        self.items
+            .iter()
+            .find(|e| e.scope == scope)
+            .map(|e| &e.topic)
+    }
+
+    fn save(&mut self, db: &Path, entry: Entry, closing: bool, cx: &mut App) {
+        if self.items.front() == Some(&entry) && !closing {
+            return;
+        }
+        self.items
+            .retain(|e| e.scope != entry.scope || e.topic != entry.topic);
+        self.items.push_front(entry);
+        self.items.truncate(128);
+        let revision = self.revision.clone();
+        let version = {
+            let mut guard = revision.lock().unwrap();
+            *guard += 1;
+            *guard
+        };
+        let snapshot = self.items.clone();
+        let file = db.with_file_name("reading.json");
+        let write = move || -> anyhow::Result<()> {
+            let mut tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap_or(Path::new(".")))?;
+            serde_json::to_writer(&mut tmp, &snapshot)?;
+            let current = revision.lock().unwrap();
+            if *current == version {
+                tmp.persist(file)?;
+            }
+            Ok(())
+        };
+        if closing {
+            let _ = write();
+        } else {
+            cx.background_spawn(async move {
+                let _ = write();
+            })
+            .detach();
+        }
+    }
+}
+
+impl Desk {
+    pub(crate) fn save_position(&self, closing: bool, cx: &mut App) {
+        let Some((root, topic)) = self.current_session_key() else {
+            return;
+        };
+        if self.loading || (self.data.turns.is_empty() && !self.data.pending && self.job.is_none())
+        {
+            return;
+        }
+        let anchor = self.transcript_list.logical_scroll_top();
+        let mark =
+            if self.follows_reply() || anchor.item_ix >= self.reading.row_count(&self.question) {
+                None
+            } else {
+                let (turn, source, _) = self.reading.rows.locate(anchor.item_ix);
+                self.data.turns.get(turn).map(|saved| Bookmark {
+                    request: saved.request.clone(),
+                    source,
+                    offset: anchor.offset_in_item.into(),
+                    depth: self.data.turns.len() - turn,
+                    total: self.data.total_turns,
+                })
+            };
+        let entry = Entry {
+            scope: crate::library::scope(&root),
+            topic,
+            mark,
+        };
+        cx.update_global::<Positions, _>(|history, cx| history.save(&self.db, entry, closing, cx));
+    }
+
+    pub(crate) fn position_to_restore(&self, cx: &App) -> Option<Bookmark> {
+        if !self.data.turns.is_empty() || !self.question.is_empty() {
+            return None;
+        }
+        let scope = crate::library::scope(&self.workspace.as_ref()?.root);
+        cx.global::<Positions>()
+            .items
+            .iter()
+            .find(|e| e.scope == scope && e.topic == self.selected)?
+            .mark
+            .clone()
+    }
+
+    pub(crate) fn restore_position(&mut self, mark: &Bookmark) {
+        if let Some(turn) = self
+            .data
+            .turns
+            .iter()
+            .position(|t| t.request == mark.request)
+        {
+            let item_ix = self.reading.rows.answer_row(turn, mark.source);
+            self.transcript_list.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(mark.offset),
+            });
+            self.reading
+                .navigation
+                .sync_from_list(&self.transcript_list);
+        }
     }
 }
 
@@ -302,6 +471,12 @@ impl SessionCache {
         }
     }
 
+    pub(crate) fn detached_topics<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = &'a str> {
+        self.entries.iter().filter_map(move |((r, topic), s)| {
+            (r == root && s.data.background.is_some()).then_some(topic.as_str())
+        })
+    }
+
     /// Iterates active background sessions (those with a running [`Job`]) under `root`,
     /// yielding `(topic, preview_title)` so unsaved live sessions remain visible in the sidebar.
     pub(crate) fn active_titles<'a>(
@@ -309,7 +484,7 @@ impl SessionCache {
         root: &'a Path,
     ) -> impl Iterator<Item = (&'a str, &'a str)> {
         self.entries.iter().filter_map(move |((r, topic), s)| {
-            if r == root && s.job.is_some() {
+            if r == root && (s.job.is_some() || s.data.background.is_some()) {
                 let title = s.question.trim().lines().next().unwrap_or("新会话");
                 Some((topic.as_str(), title))
             } else {
@@ -363,8 +538,8 @@ impl SessionCache {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, ListOffset, ParkedSession, PathBuf, Queue, Reading, SessionAgentState, SessionCache,
-        Snapshot, TextViewState, ToolView, TurnBar, report,
+        App, ListOffset, ParkedSession, PathBuf, Positions, Queue, Reading, SessionAgentState,
+        SessionCache, Snapshot, TextViewState, ToolView, TurnBar, report,
     };
     use gpui_kit::AppContext;
 
@@ -707,6 +882,61 @@ mod tests {
                 s.transcript_list.logical_scroll_top().item_ix,
                 anchor_before + 24
             );
+        })
+        .unwrap();
+
+        // Evict the entire transcript, then reload an older page by request ID.
+        // The offset belongs to A, while B starts at the bottom independently.
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                s.sessions = SessionCache::with_capacity(0);
+                s.transcript_list.scroll_to(ListOffset {
+                    item_ix: s.reading.rows.first(3),
+                    offset_in_item: px(9.),
+                });
+                s.select("elsewhere".into(), w, cx);
+                assert_eq!(s.sessions.len(), 0);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            // Discard all in-memory marks to force the same read as a new process.
+            cx.set_global(Positions::load(&db));
+            assert_eq!(
+                cx.global::<Positions>().last_topic(&ws.root).unwrap(),
+                "long-topic"
+            );
+            desk.update(cx, |s, cx| s.select("long-topic".into(), w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            desk.update(cx, |s, cx| {
+                let top = s.transcript_list.logical_scroll_top();
+                assert_eq!(top.item_ix, s.reading.rows.first(3));
+                assert_eq!(top.offset_in_item, px(9.));
+                assert_eq!(s.data.turns[3].request, "req-3");
+                assert!(!s.follows_reply());
+                s.transcript_list
+                    .set_follow_mode(gpui_kit::FollowMode::Tail);
+                s.select("elsewhere".into(), w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            cx.set_global(Positions::load(&db));
+            desk.update(cx, |s, cx| s.select("long-topic".into(), w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let s = desk.read(cx);
+            assert!(s.follows_reply());
+            assert_eq!(s.data.turns.len(), crate::store::HOT_TAIL_TURNS);
         })
         .unwrap();
     }

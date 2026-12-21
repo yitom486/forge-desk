@@ -131,6 +131,9 @@ pub fn create_file(root: &Path, path: &Path, text: &str) -> Result<()> {
 }
 
 pub(crate) fn resolve(root: &Path, path: &Path) -> Result<PathBuf> {
+    resolve_entry(root, path, false)
+}
+fn resolve_entry(root: &Path, path: &Path, allow_folder: bool) -> Result<PathBuf> {
     let mut full = root.to_owned();
     ensure!(root.canonicalize()? == root, "工作区位置已改变，请重新打开");
     for part in path.components() {
@@ -142,7 +145,8 @@ pub(crate) fn resolve(root: &Path, path: &Path) -> Result<PathBuf> {
         ensure!(!full.symlink_metadata()?.is_symlink(), "不跟随符号链接");
     }
     ensure!(
-        full.is_file() && full.canonicalize()?.starts_with(root),
+        (full.is_file() || (allow_folder && full.is_dir() && full != root))
+            && full.canonicalize()?.starts_with(root),
         "请选择工作区内的普通文件"
     );
     Ok(full)
@@ -150,7 +154,7 @@ pub(crate) fn resolve(root: &Path, path: &Path) -> Result<PathBuf> {
 
 /// Insert an explicit path only. No file bytes are sent or read here.
 pub fn mention(root: &Path, relative: &Path) -> Result<String> {
-    resolve(root, relative)?;
+    resolve_entry(root, relative, true)?;
     let text = relative.to_str().context("文件名不是 UTF-8")?;
     ensure!(!text.chars().any(char::is_control), "文件名含控制字符");
     let path = text.replace(std::path::MAIN_SEPARATOR, "/");

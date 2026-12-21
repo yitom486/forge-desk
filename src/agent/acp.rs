@@ -7,7 +7,7 @@ use turnforge::native::{
     AcpControls, Agent, Error, Probe, Setting,
     stdio::{self, SessionConfigKind as Kind, SessionConfigSelectOptions as Options},
 };
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Launch {
     pub agent: String,
     pub args: Vec<String>,

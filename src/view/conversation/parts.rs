@@ -125,17 +125,20 @@ impl Transcript {
         self.parts(turn).first_row
     }
 
-    pub(super) fn answer_row(&self, turn: usize, offset: usize) -> usize {
+    pub(in crate::view) fn answer_row(&self, turn: usize, offset: usize) -> usize {
         let parts = self.parts(turn);
         parts.first_row + parts.boundaries().partition_point(|&cut| cut <= offset)
     }
 
-    pub(super) fn locate(&self, row: usize) -> (usize, usize, Option<usize>) {
-        let turn = if row >= self.live.first_row {
+    pub(super) fn turn_at(&self, row: usize) -> usize {
+        if row >= self.live.first_row {
             self.saved.len()
         } else {
             self.saved.partition_point(|part| part.first_row <= row) - 1
-        };
+        }
+    }
+    pub(in crate::view) fn locate(&self, row: usize) -> (usize, usize, Option<usize>) {
+        let turn = self.turn_at(row);
         let parts = self.parts(turn);
         let index = row - parts.first_row;
         let cuts = parts.boundaries();
@@ -334,9 +337,10 @@ impl Desk {
         !cx.reduce_motion()
             && !self.cancelling
             && self.reading.window_active
-            && self.transcript_list.is_following_tail()
+            && self.follows_reply()
             && self.transcript_visible()
-            && (self.job.is_some() || self.reading.finish_after_drain.is_some())
+            && ((self.job.is_some() || self.data.background.is_some())
+                || self.reading.finish_after_drain.is_some())
     }
 
     fn commit_revealed(&mut self, target_shown: usize, cx: &mut Context<Self>) {
@@ -356,7 +360,7 @@ impl Desk {
         } else {
             let start = parts.first_row + 1;
             let common = old_count.min(parts.cuts.len());
-            scroll::splice(
+            self.reading.navigation.splice(
                 &self.transcript_list,
                 start + common..start + old_count,
                 parts.cuts.len() - common,
@@ -415,7 +419,7 @@ impl Desk {
             }
             return;
         }
-        let live = self.job.is_some();
+        let live = self.job.is_some() || self.data.background.is_some();
         let instant = !self.should_pace_stream(cx);
         let now = self.drip_now();
         let step = self.reading.drip.step(&self.partial, live, instant, now);
@@ -453,14 +457,19 @@ impl Desk {
                 if !std::rc::Rc::ptr_eq(&slot, &desk.reading.reply_frame) {
                     return;
                 }
+                let moved = desk.tick_tail(window, cx);
                 let committed = desk.reading.committed;
                 if request == ReplyFrame::Reveal {
                     desk.tick_drip(window, cx);
                 }
-                // A held Markdown boundary can leave the text unchanged while
-                // the last word is still fading.
-                if desk.reading.committed == committed
-                    && window.is_visible()
+                // A reveal already invalidated the timeline. Otherwise move
+                // the measured viewport or just sample the last word's fade.
+                if desk.reading.committed != committed {
+                    return;
+                }
+                if moved {
+                    desk.notify_timeline(cx);
+                } else if window.is_visible()
                     && window.is_window_active()
                     && desk.should_pace_stream(cx)
                     && desk
@@ -484,7 +493,7 @@ impl Desk {
             }
             return;
         }
-        let live = self.job.is_some();
+        let live = self.job.is_some() || self.data.background.is_some();
         let instant = !self.should_pace_stream(cx);
         let now = self.drip_now();
         let step = self.reading.drip.step(&self.partial, live, instant, now);
@@ -544,10 +553,11 @@ impl Desk {
         self.reading.drip_wake_at = None;
         self.reading.drip_next_wake = None;
         let now = self.drip_now();
-        let step = self
-            .reading
-            .drip
-            .flush_to(self.partial.len(), now, self.job.is_some());
+        let step = self.reading.drip.flush_to(
+            self.partial.len(),
+            now,
+            self.job.is_some() || self.data.background.is_some(),
+        );
         if step.shown > self.reading.committed {
             self.commit_revealed(step.shown, cx);
         }
@@ -577,7 +587,7 @@ impl Desk {
             && self.reading.committed < self.partial.len()
             && self.reading.window_active
             && !cx.reduce_motion()
-            && self.transcript_list.is_following_tail()
+            && self.follows_reply()
             && self.transcript_visible();
         if !can_drain {
             self.flush_revealed(cx);
@@ -604,16 +614,18 @@ impl Desk {
     }
 
     pub(crate) fn append_reply(&mut self, delta: &str, cx: &mut Context<Self>) {
-        if !self.transcript_list.is_following_tail() {
+        if !self.follows_reply() {
             self.reading.navigation.new_content = true;
         }
         self.partial.push_str(delta);
         let instant = !self.should_pace_stream(cx);
         let now = self.drip_now();
-        let step = self
-            .reading
-            .drip
-            .step(&self.partial, self.job.is_some(), instant, now);
+        let step = self.reading.drip.step(
+            &self.partial,
+            self.job.is_some() || self.data.background.is_some(),
+            instant,
+            now,
+        );
         if step.changed {
             self.commit_revealed(step.shown, cx);
         }
@@ -660,7 +672,7 @@ impl Desk {
         if page.turns.is_empty() {
             return;
         }
-        let was_tail = self.transcript_list.is_following_tail();
+        let was_tail = self.follows_reply();
         let old_anchor = self.transcript_list.logical_scroll_top();
         let old_rows = self.reading.row_count(&self.question);
 
@@ -738,7 +750,7 @@ impl Desk {
         let row_hint = self.current_row_hint();
         let end = self.reading.rows.first(turn + 1);
         if end != old_end {
-            scroll::splice(
+            self.reading.navigation.splice(
                 &self.transcript_list,
                 start + 1..old_end,
                 end - start - 1,

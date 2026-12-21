@@ -65,6 +65,9 @@ impl Workspace {
         self.load_tail(db, selected, HOT_TAIL_TURNS)
     }
     pub fn load_tail(&self, db: &Path, selected: &str, limit: usize) -> Result<Snapshot> {
+        // Read the worker marker first. A finish racing this load is then
+        // observed by the watcher, or already visible in the following DB read.
+        let background = crate::worker::Active::find(db, &self.root, selected);
         let store = Harness::open(db)?;
         let mut titles = store
             .summaries(&self.scope, "local", Channel::Topic)?
@@ -86,9 +89,11 @@ impl Workspace {
             turns: std::sync::Arc::new(page.turns),
             total_turns: page.total,
             oldest_cursor: page.next_before,
-            pending: pending
-                .iter()
-                .any(|p| p.name == selected && !matches!(p.state, turnforge::State::Queued)),
+            pending: background.is_some()
+                || pending
+                    .iter()
+                    .any(|p| p.name == selected && !matches!(p.state, turnforge::State::Queued)),
+            background,
             queued: pending
                 .into_iter()
                 .filter(|p| p.name == selected && matches!(p.state, turnforge::State::Queued))
@@ -133,6 +138,7 @@ pub struct Snapshot {
     pub total_turns: usize,
     pub oldest_cursor: Option<i64>,
     pub pending: bool,
+    pub(crate) background: Option<crate::worker::Active>,
 }
 
 // Inspect one existing receipt without exposing its output to observer windows.

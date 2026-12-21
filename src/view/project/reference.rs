@@ -40,7 +40,7 @@ fn line_selection(text: &str, (first, last): (usize, usize)) -> Option<Range<usi
 }
 
 // Use a fence longer than any run of backticks inside the selection.
-fn code_block(text: &str, language: &str) -> Result<String, &'static str> {
+pub(in crate::view) fn code_block(text: &str, language: &str) -> Result<String, &'static str> {
     if text.is_empty() {
         return Err("请先在当前标签中选中代码。");
     }

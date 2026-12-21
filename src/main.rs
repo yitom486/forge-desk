@@ -24,6 +24,7 @@ mod turn;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod updates;
 mod view;
+mod worker;
 use agent::{Job, Request};
 use gpui_kit::{
     component::{
@@ -59,7 +60,7 @@ enum Handoff {
 }
 
 struct Desk {
-    attachment: Option<attachment::Attachment>,
+    attachment: Option<attachment::Attachments>,
     db: PathBuf,
     form: Option<view::FormView>,
     mentions: view::Mentions,
@@ -130,6 +131,9 @@ impl Desk {
         #[cfg(feature = "frame-profiler")]
         window.set_debug_frame_overlay_mode(DebugFrameOverlayMode::Full);
 
+        if cx.try_global::<view::Positions>().is_none() {
+            cx.set_global(view::Positions::load(&db));
+        }
         view::theme::watch(window);
         cx.observe_self(|s, cx| s.notify_all_panes(cx)).detach();
         cx.observe_global::<Library>(|s, cx| {
@@ -172,6 +176,7 @@ impl Desk {
         })
         .detach();
         cx.on_release(|s, cx| {
+            s.save_position(true, cx);
             s.flush_draft(cx);
             cx.update_global::<Library, _>(|lib, _| lib.finish_backup(&s.db));
             // Only an owning window has a Job. Observer tasks hold no controls.
@@ -379,6 +384,7 @@ impl Desk {
         let topic = initial.unwrap_or_else(|| {
             self.last_topics
                 .get(&ws.root)
+                .or_else(|| cx.global::<view::Positions>().last_topic(&ws.root))
                 .filter(|id| !cx.global::<Library>().archived(&ws.root, id))
                 .filter(|id| {
                     cx.global::<view::Tasks>()
@@ -563,7 +569,8 @@ impl Desk {
             pending_completed_reload = completed;
         }
         let scroll_anchor = self.transcript_list.logical_scroll_top();
-        let follow_tail = self.transcript_list.is_following_tail();
+        let follow_tail = self.follows_reply();
+        self.save_position(false, cx);
         self.reading.prepare_for_park();
         // Honor the safety invariant: queued follow-ups always pause on session switch.
         self.queue.paused = true;
@@ -903,18 +910,27 @@ impl Desk {
         self.reading.load_token = Default::default();
         let token = std::sync::Arc::downgrade(&self.reading.load_token);
         let previous = self.data.turns.clone();
+        let position = self.position_to_restore(cx);
         let limit = previous.len().max(store::HOT_TAIL_TURNS) + usize::from(completed);
         let task = cx.background_spawn(async move {
-            ws.load_tail(&db, &id, limit).map(|data| {
-                let keep = view::Reading::unchanged_prefix(&previous, &data.turns);
-                let suffix = &data.turns[keep..];
-                let references = view::Reading::index_references(suffix);
-                let parts = suffix
-                    .iter()
-                    .map(|turn| view::AnswerParts::from_source(&turn.output))
-                    .collect::<Vec<_>>();
-                (data, keep, references, parts)
-            })
+            let limit = position
+                .as_ref()
+                .map_or(limit, |m| limit.max(m.load_limit(0)));
+            let mut data = ws.load_tail(&db, &id, limit)?;
+            if let Some(mark) = &position
+                && data.oldest_cursor.is_some()
+                && mark.load_limit(data.total_turns) > limit
+            {
+                data = ws.load_tail(&db, &id, mark.load_limit(data.total_turns))?;
+            }
+            let keep = view::Reading::unchanged_prefix(&previous, &data.turns);
+            let suffix = &data.turns[keep..];
+            let references = view::Reading::index_references(suffix);
+            let parts = suffix
+                .iter()
+                .map(|turn| view::AnswerParts::from_source(&turn.output))
+                .collect::<Vec<_>>();
+            Ok::<_, anyhow::Error>((data, keep, references, parts, position))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -928,14 +944,20 @@ impl Desk {
                     s.notice = None;
                 }
                 match result {
-                    Ok((data, keep, references, parts)) => {
+                    Ok((data, keep, references, parts, position)) => {
                         // A silent refresh must never clobber a new turn started while it was in flight.
                         if s.job.is_some() || s.report_id != request {
                             s.data.sessions = data.sessions;
                             s.notify_sidebar(cx);
                             return;
                         }
-                        if completed {
+                        let settled =
+                            s.data.background.is_some() && s.data.background != data.background;
+                        if settled {
+                            s.form = None;
+                            s.agents.approval = None;
+                        }
+                        if completed || settled {
                             s.reading.finish_stream(
                                 &data.turns,
                                 &s.report_id,
@@ -949,10 +971,20 @@ impl Desk {
                             s.reading.reset_drip_after_reload();
                             s.reply = cx.new(|cx| TextViewState::markdown("", cx));
                         }
+                        let attach = data
+                            .background
+                            .clone()
+                            .filter(|t| Some(t) != s.data.background.as_ref());
                         s.data = data;
+                        if let Some(active) = attach {
+                            s.watch_background(active, cx);
+                        }
                         s.reading.references.truncate(keep);
                         s.reading.references.extend(references);
-                        s.restore_rows(keep, parts, completed);
+                        s.restore_rows(keep, parts, completed || settled);
+                        if let Some(mark) = position {
+                            s.restore_position(&mark);
+                        }
                         let locate = std::mem::take(&mut s.history.locate);
                         s.refresh_find(locate, cx);
                         if !locate && s.history.full {
@@ -1061,6 +1093,12 @@ impl Desk {
 }
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|v| v == "--forge-background-turn")
+    {
+        return worker::run();
+    }
     let db = store::database()?;
     let mut args = std::env::args_os().skip(1).peekable();
     #[cfg(feature = "dev-reload")]
@@ -1090,9 +1128,18 @@ fn main() -> anyhow::Result<()> {
             .detach();
             cx.set_global(Library::load(&db));
             cx.set_global(view::Tasks::default());
+            view::Tasks::watch_detached(db.clone(), cx);
             cx.set_global(AgentPool::default());
             #[cfg(all(windows, target_arch = "x86_64"))]
             updates::init(cx, watching);
+            let path = path.or_else(|| {
+                let prefs = cx.global::<Preferences>();
+                prefs
+                    .remember
+                    .then(|| prefs.recent.first().cloned())
+                    .flatten()
+                    .filter(|p| p.is_dir())
+            });
             open_desk(db, path, resume, cx);
             #[cfg(feature = "dev-reload")]
             if watching {
@@ -1111,6 +1158,8 @@ fn window_options(title: &'static str, cx: &App) -> WindowOptions {
         window_min_size: Some(size(px(870.), px(630.))),
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),
+            // Only Desk renders the integrated caption. Auxiliary windows keep their OS frame.
+            appears_transparent: cfg!(windows) && title == "ForgeDesk",
             ..Default::default()
         }),
         ..Default::default()

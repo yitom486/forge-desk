@@ -8,6 +8,7 @@ pub struct Attachment {
     pub name: String,
     pub mime: &'static str,
     pub snapshot: turnforge::Attachment,
+    pub preview: Option<std::sync::Arc<gpui_kit::RenderImage>>,
 }
 
 impl Attachment {
@@ -17,6 +18,20 @@ impl Attachment {
         fs::File::open(path)?
             .take(LIMIT + 1)
             .read_to_end(&mut data)?;
+        Self::from_bytes(path, data)
+    }
+
+    pub fn pasted(data: Vec<u8>) -> Result<Self> {
+        if data.starts_with(b"BM") {
+            let img = decode(&data)?;
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png)?;
+            return Self::from_bytes(Path::new("截图.png"), out.into_inner());
+        }
+        Self::from_bytes(Path::new("剪贴板图片"), data)
+    }
+
+    fn from_bytes(path: &Path, data: Vec<u8>) -> Result<Self> {
         ensure!(data.len() as u64 <= LIMIT, "附件最大为 4 MiB");
         let mime = match infer::get(&data).map(|kind| kind.mime_type()) {
             Some(m @ ("image/png" | "image/jpeg" | "image/webp" | "audio/mpeg")) => m,
@@ -35,7 +50,19 @@ impl Attachment {
             .chars()
             .filter(|c| !c.is_control())
             .collect();
+        let preview = if mime.starts_with("image/") {
+            decode(snapshot.bytes()).ok().map(|img| {
+                let mut rgba = img.thumbnail(96, 96).into_rgba8();
+                for pixel in rgba.pixels_mut() {
+                    pixel.0.swap(0, 2);
+                }
+                std::sync::Arc::new(gpui_kit::RenderImage::new([image::Frame::new(rgba)]))
+            })
+        } else {
+            None
+        };
         Ok(Self {
+            preview,
             name,
             mime,
             snapshot,
@@ -50,9 +77,59 @@ impl Attachment {
         )
     }
 }
+fn decode(data: &[u8]) -> Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader.decode()?)
+}
+
+#[derive(Clone, Default)]
+pub struct Attachments(pub Vec<Attachment>);
+impl Attachments {
+    pub fn push(&mut self, item: Attachment) -> Result<()> {
+        ensure!(self.0.len() < 8, "最多添加 8 个媒体附件");
+        let bytes = self
+            .0
+            .iter()
+            .map(|a| a.snapshot.bytes().len())
+            .sum::<usize>();
+        ensure!(
+            bytes + item.snapshot.bytes().len() <= LIMIT as usize,
+            "媒体附件总计最多 4 MiB"
+        );
+        self.0.push(item);
+        Ok(())
+    }
+    pub fn receipt(&self, input: &str) -> String {
+        self.0
+            .iter()
+            .fold(input.to_owned(), |s, item| item.receipt(&s))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bitmap_paste_generates_png_and_ordered_bounded_receipts() {
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(8, 6)
+            .write_to(&mut data, image::ImageFormat::Bmp)
+            .unwrap();
+        let a = Attachment::pasted(data.into_inner()).unwrap();
+        assert_eq!(a.mime, "image/png");
+        assert!(a.preview.is_some());
+        let mut batch = Attachments::default();
+        for _ in 0..8 {
+            batch.push(a.clone()).unwrap();
+        }
+        assert!(batch.push(a).is_err());
+        assert_eq!(batch.receipt("review").matches("image/png").count(), 8);
+    }
     #[test]
     fn file_type_size_and_receipt_are_checked() {
         let dir = tempfile::tempdir().unwrap();

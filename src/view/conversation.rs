@@ -2,7 +2,8 @@ mod disclosure;
 mod drip;
 mod estimate;
 mod parts;
-mod rich;
+mod rail;
+pub(super) mod rich;
 mod scroll;
 mod snap;
 mod trace;
@@ -26,12 +27,12 @@ const DRIP_FRAME_THRESHOLD: Duration = Duration::from_millis(16);
 const DRAIN_FALLBACK_TIMEOUT: Duration = Duration::from_millis(140);
 
 // The list can lay out its tail more than once per frame. A pending reveal
-// also repaints the fade, so it takes priority over a fade-only request.
+// also repaints the fade and scroll, so it takes priority over a paint request.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 enum ReplyFrame {
     #[default]
     Idle,
-    Fade,
+    Paint,
     Reveal,
 }
 
@@ -694,7 +695,7 @@ impl Desk {
 
     pub(super) fn transcript(&self, cx: &Context<Self>) -> impl IntoElement {
         let desk = cx.entity();
-        let following = self.transcript_list.is_following_tail();
+        let following = self.follows_reply();
         let rows = list(self.transcript_list.clone(), move |row, window, cx| {
             let state = desk.read(cx);
             let (ix, start, end) = state.reading.rows.locate(row);
@@ -713,7 +714,7 @@ impl Desk {
                     .last_delta
                     .is_some_and(|t| t.elapsed() < REPLY_FADE * 2)
             {
-                state.schedule_reply_frame(window, desk.downgrade(), ReplyFrame::Fade);
+                state.schedule_reply_frame(window, desk.downgrade(), ReplyFrame::Paint);
             }
             let folded = state
                 .data
@@ -782,7 +783,21 @@ impl Desk {
             .min_h_0()
             .relative()
             .overflow_hidden()
-            .child(viewport)
+            .child(
+                h_flex()
+                    .size_full()
+                    .min_h_0()
+                    .child(div().flex_1().min_w_0().h_full().child(viewport))
+                    .when(
+                        self.data.turns.len() + usize::from(!self.question.is_empty()) > 1,
+                        |row| {
+                            row.child(self.turn_rail(
+                                self.data.turns.len() + usize::from(!self.question.is_empty()),
+                                cx,
+                            ))
+                        },
+                    ),
+            )
     }
 
     fn question_message(
@@ -904,7 +919,7 @@ impl Desk {
         animate: bool,
     ) -> impl IntoElement {
         let saved = self.data.turns.get(ix);
-        let live = saved.is_none() && self.job.is_some();
+        let live = saved.is_none() && (self.job.is_some() || self.data.background.is_some());
         let has_answer = !saved.map_or(&self.partial, |turn| &turn.output).is_empty();
         let current = saved.is_none_or(|turn| turn.request == self.report_id);
         let copy = desk.clone();
@@ -955,7 +970,7 @@ impl Desk {
                         })
                         .on_click(move |_, _, cx| {
                             source.update(cx, |s, cx| {
-                                let at_tail = s.transcript_list.is_following_tail()
+                                let at_tail = s.follows_reply()
                                     && ix + 1 == s.data.turns.len()
                                     && s.question.is_empty();
                                 if !s.reading.raw_answers.remove(&id) {
@@ -1002,7 +1017,7 @@ impl Desk {
                                 .tooltip("仅暂停自动滚动，智能体会继续执行")
                                 .on_click(move |_, _, cx| {
                                     handle.update(cx, |s, cx| {
-                                        s.transcript_list.set_follow_mode(FollowMode::Normal);
+                                        s.pause_reply_follow();
                                         s.notify_timeline(cx);
                                     })
                                 }),
@@ -1068,8 +1083,10 @@ impl Desk {
                 parts.display(answer, start, end).into_owned(),
             ),
         };
-        let live =
-            saved.is_none() && (self.job.is_some() || self.reading.finish_after_drain.is_some());
+        let live = saved.is_none()
+            && (self.job.is_some()
+                || self.data.background.is_some()
+                || self.reading.finish_after_drain.is_some());
         let code = || CodeCopy {
             desk: desk.downgrade(),
             turn: ix,
@@ -1554,15 +1571,15 @@ mod tests {
     fn one_reply_callback_per_frame_with_reveal_priority() {
         use super::ReplyFrame;
         let slot = std::cell::Cell::default();
-        assert!(ReplyFrame::request(&slot, ReplyFrame::Fade));
-        assert!(!ReplyFrame::request(&slot, ReplyFrame::Fade));
+        assert!(ReplyFrame::request(&slot, ReplyFrame::Paint));
+        assert!(!ReplyFrame::request(&slot, ReplyFrame::Paint));
         assert!(!ReplyFrame::request(&slot, ReplyFrame::Reveal));
-        assert!(!ReplyFrame::request(&slot, ReplyFrame::Fade));
+        assert!(!ReplyFrame::request(&slot, ReplyFrame::Paint));
         assert_eq!(slot.take(), ReplyFrame::Reveal);
         assert!(ReplyFrame::request(&slot, ReplyFrame::Reveal));
-        assert!(!ReplyFrame::request(&slot, ReplyFrame::Fade));
+        assert!(!ReplyFrame::request(&slot, ReplyFrame::Paint));
         assert_eq!(slot.take(), ReplyFrame::Reveal);
-        assert!(ReplyFrame::request(&slot, ReplyFrame::Fade));
+        assert!(ReplyFrame::request(&slot, ReplyFrame::Paint));
     }
 
     use super::{MAX_HITS, matches, question_preview, task_index};

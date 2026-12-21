@@ -84,6 +84,10 @@ pub(crate) struct KeyContext {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ShortcutAction {
     NewSession { separate_window: bool },
+    ToggleSidebar,
+    TogglePane,
+    Terminal,
+    FocusDraft,
     OpenProject,
     Switcher,
     HistoryFullSearch,
@@ -106,6 +110,18 @@ pub(crate) fn resolve_shortcut(
 ) -> Option<ShortcutAction> {
     if command {
         return match key {
+            "b" if !shift => Some(ShortcutAction::ToggleSidebar),
+            "b" if ctx.has_workspace && ctx.surface == ActiveSurface::Transcript => {
+                Some(ShortcutAction::TogglePane)
+            }
+            "`" | "backtick"
+                if !shift && ctx.has_workspace && ctx.surface == ActiveSurface::Transcript =>
+            {
+                Some(ShortcutAction::Terminal)
+            }
+            "l" if !shift && ctx.surface == ActiveSurface::Transcript => {
+                Some(ShortcutAction::FocusDraft)
+            }
             "n" => Some(ShortcutAction::NewSession {
                 separate_window: shift,
             }),

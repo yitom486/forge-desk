@@ -254,7 +254,11 @@ impl Desk {
                     ),
             );
         for (id, name, enabled) in [
-            ("remember", "重启后保留最近 8 个项目路径", prefs.remember),
+            (
+                "remember",
+                "记住最近 8 个项目，启动时打开上次项目",
+                prefs.remember,
+            ),
             ("split", "默认并排查看 Git 变更", prefs.split_diff),
             (
                 "available",

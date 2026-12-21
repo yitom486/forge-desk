@@ -81,6 +81,283 @@ impl Desk {
         }
     }
 
+    pub(crate) fn send_background(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.loading
+            || self.picking
+            || self.queue.editing
+            || self.queue.steering
+            || self.cancelling
+            || self.data.pending
+            || self.job.is_some()
+            || !self.data.queued.is_empty()
+            || self.attachment.is_some()
+            || self.agents.approval.is_some()
+            || self.rename.is_some()
+            || self.reading.finish_after_drain.is_some()
+            || !matches!(self.handoff, Handoff::Idle)
+            || self.agents.setup_hint(&self.selected).is_some()
+            || !self.active_surface().is_transcript()
+        {
+            return;
+        }
+        let (Some(ws), Some(profile)) = (&self.workspace, self.profile()) else {
+            return;
+        };
+        let Some(program) = profile.program.clone() else {
+            self.notice = Some("未找到智能体程序。".into());
+            cx.notify();
+            return;
+        };
+        if let Err(e) = cx.global::<view::Tasks>().check(
+            &ws.root,
+            &self.selected,
+            self.agent_write || !self.native(),
+        ) {
+            self.notice = Some(e.into());
+            cx.notify();
+            return;
+        }
+        let text = self.input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            self.input.update(cx, |i, cx| i.focus(w, cx));
+            return;
+        }
+        if text.len() > 1024 * 1024 {
+            self.notice = Some("单次输入最多 1 MiB。".into());
+            cx.notify();
+            return;
+        }
+        let id = Uuid::new_v4();
+        let mut request = Request::for_profile(
+            profile,
+            program,
+            self.db.clone(),
+            ws,
+            &self.selected,
+            id.to_string(),
+            text.clone(),
+        );
+        if let Some(launch) = &mut request.acp {
+            launch.auto = self.agents.auto;
+            launch.selection = self.agents.choices.clone();
+        }
+        request.plan = self.agents.plan;
+        request.ask = self.native() && self.agents.ask;
+        request.write = self.agent_write;
+        request.selection = self.model_selection(cx);
+        let meta = worker::Summary::new(&request, id);
+        self.queue.editing = true;
+        self.notice = Some("正在启动独立后台进程…".into());
+        cx.notify();
+        let task = cx.background_spawn(async move { worker::launch(request) });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                s.queue.editing = false;
+                match result {
+                    Ok(active) => {
+                        if s.input.read(cx).value().as_ref() == text.as_str() {
+                            s.input.update(cx, |i, cx| i.set_value("", w, cx));
+                            s.save_text(String::new(), cx);
+                        }
+                        s.notice = None;
+                        s.data.pending = true;
+                        s.data.background = Some(active.clone());
+                        cx.update_global::<view::Tasks, _>(|tasks, _| tasks.register(meta));
+                        s.save_position(false, cx);
+                        s.watch_background(active, cx);
+                    }
+                    Err(e) => {
+                        s.notice = Some(e.to_string());
+                        s.reload_silent(false, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn stop_background(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = &self.data.background else {
+            return;
+        };
+        self.notice = Some(
+            if task.stop().is_ok() {
+                "已请求停止，正在等待回执。"
+            } else {
+                "无法发出停止请求，请核对任务状态。"
+            }
+            .into(),
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn watch_background(&mut self, active: worker::Active, cx: &mut Context<Self>) {
+        let Some(key) = self.current_session_key() else {
+            return;
+        };
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                // Off-screen sessions need only the lease. Resuming the UI pulls
+                // exactly the missing UTF-8 suffix from the original worker.
+                let Ok(cursor) = this.update(cx, |s, _| {
+                    (s.is_current_session(&key) && s.data.background.as_ref() == Some(&active))
+                        .then(|| {
+                            let initial =
+                                s.report_id != active.request_id() || s.question.is_empty();
+                            (
+                                if initial { 0 } else { s.partial.len() },
+                                initial,
+                                s.remote_card(),
+                            )
+                        })
+                }) else {
+                    return;
+                };
+                let task = active.clone();
+                let (alive, update, outcome) = executor
+                    .spawn(async move {
+                        if !task.running() {
+                            return (false, None, task.outcome());
+                        }
+                        let update = cursor.and_then(|(offset, initial, shown)| {
+                            task.read(offset, initial, shown).ok()
+                        });
+                        (true, update, None)
+                    })
+                    .await;
+                if !alive {
+                    let _ = this.update(cx, |s, cx| {
+                        s.background_finished(&key, &active, outcome, cx)
+                    });
+                    return;
+                }
+                let delay = if let (Some(update), Some((offset, initial, shown))) = (update, cursor)
+                {
+                    let more = update.text.len() >= 65533;
+                    let _ = this.update(cx, |s, cx| {
+                        if !s.is_current_session(&key)
+                            || s.data.background.as_ref() != Some(&active)
+                            || (!initial && s.partial.len() != offset)
+                        {
+                            return;
+                        }
+                        if let Some(question) = update.question {
+                            s.question = question;
+                            s.partial.clear();
+                            s.report_id = active.request_id();
+                            s.reply = cx.new(|cx| TextViewState::markdown("", cx));
+                            s.turn_bar = view::TurnBar::start(false);
+                            s.status = "后台执行中".into();
+                            s.start_reply(true);
+                            cx.notify();
+                        }
+                        if !update.text.is_empty() {
+                            s.turn_bar.last_delta = Some(Instant::now());
+                            s.append_reply(&update.text, cx);
+                            s.notify_stream_progress(false, cx);
+                        }
+                        // Never resurrect a prompt dispatched while this read was in flight.
+                        if shown == s.remote_card() && shown != update.current {
+                            s.agents.approval = None;
+                            s.form = None;
+                            match update.card {
+                                Some(agent::Card::Approval(a)) => s.agents.approval = Some(a),
+                                Some(agent::Card::Form(f)) => s.form = Some(view::FormView::new(f)),
+                                None => {}
+                            }
+                            cx.notify();
+                        }
+                    });
+                    if more { 10 } else { 75 }
+                } else {
+                    350
+                };
+                executor.timer(Duration::from_millis(delay)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn remote_card(&self) -> Option<Uuid> {
+        self.agents
+            .approval
+            .as_ref()
+            .map(|a| a.id)
+            .or_else(|| self.form.as_ref().map(view::FormView::id))
+    }
+
+    pub(crate) fn answer_background(
+        &mut self,
+        task: worker::Active,
+        id: Uuid,
+        answer: worker::Answer,
+        cx: &mut Context<Self>,
+    ) {
+        let target = task.clone();
+        let send = cx.background_spawn(async move { target.respond(id, answer) });
+        cx.spawn(async move |this, cx| {
+            let result = send.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.data.background.as_ref() != Some(&task) {
+                    return;
+                }
+                s.notice = match result {
+                    Ok(true) => None,
+                    Ok(false) => Some("请求已处理或已失效。".into()),
+                    Err(_) => Some("未收到后台确认。请核对当前请求。".into()),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn background_finished(
+        &mut self,
+        key: &view::SessionKey,
+        active: &worker::Active,
+        outcome: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_current_session(key) && self.data.background.as_ref() == Some(active) {
+            self.notice = outcome.map(String::from);
+            self.agents.approval = None;
+            self.form = None;
+            self.reload_silent(false, cx);
+            cx.notify();
+        } else if let Some(parked) = self.sessions.get_mut(key)
+            && parked.data.background.as_ref() == Some(active)
+        {
+            parked.notice = outcome.map(String::from);
+            parked.agent.approval = None;
+            parked.form = None;
+            parked.data.background = None;
+            parked.dirty_db = true;
+            if parked.report_id == active.request_id() {
+                parked.question.clear();
+                parked.partial.clear();
+                parked.reading.reset_drip_after_reload();
+                parked.reply = cx.new(|cx| TextViewState::markdown("", cx));
+            }
+            self.sessions.evict_idle_overflow();
+            self.notify_sidebar(cx);
+            if self.workspace.as_ref().is_some_and(|ws| ws.root == key.0)
+                && self.job.is_none()
+                && !self.loading
+                && !self.queue.editing
+            {
+                if self.is_scroll_active() {
+                    self.reading.deferred_reload = true;
+                } else {
+                    self.reload_silent(false, cx);
+                }
+            }
+        }
+    }
+
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.reading.finish_after_drain.is_some() {
             self.complete_drained_turn(cx);
@@ -209,9 +486,19 @@ impl Desk {
             .unwrap_or(input);
         let pool = cx.try_global::<AgentPool>().map(|p| p.0.clone());
         let warm = pool.as_ref().is_some_and(|p| p.has_warm(&request.key));
+        let Ok(locks) = worker::reserve(&request) else {
+            self.notice = Some("无法锁定会话或写入目录，请检查其他窗口和后台任务。".into());
+            self.reload_silent(false, cx);
+            cx.notify();
+            return;
+        };
         let (job, mut events) =
             match Job::submit_pooled(request, queued.is_some(), pool.as_ref(), |future| {
-                cx.background_spawn(future).detach()
+                cx.background_spawn(async move {
+                    let _locks = locks;
+                    future.await
+                })
+                .detach()
             }) {
                 Err(e) => {
                     self.notice = Some(e.to_string());

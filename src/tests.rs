@@ -365,6 +365,9 @@ fn streaming_actions_move_with_follow_mode(cx: &mut gpui_kit::TestAppContext) {
     wait_for(|| job.done());
     let text = job.progress().text;
     assert_eq!(text, "abcdef");
+    cx.update_window(handle.into(), |_, w, _| w.activate_window())
+        .unwrap();
+    cx.run_until_parked();
     cx.update_window(handle.into(), |_, w, cx| {
         desk.update(cx, |s, cx| {
             s.job = Some(job);
@@ -400,6 +403,66 @@ fn streaming_actions_move_with_follow_mode(cx: &mut gpui_kit::TestAppContext) {
         w.render_frame(cx);
         assert!(w.find("stream-follow").visible());
         assert!(w.try_find("stream-resume").is_none());
+
+        // Settle a long reply first, then take over during the next wrap.
+        cx.set_reduce_motion(true);
+        desk.update(cx, |s, cx| {
+            s.append_reply(&"\n\n一行滚动测试。".repeat(55), cx);
+            s.flush_revealed(cx);
+            s.notify_timeline(cx);
+        });
+        w.render_frame(cx);
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+        assert!(desk.read(cx).follows_reply());
+        let list = desk.read(cx).transcript_list.clone();
+        assert!(list.max_offset_for_scrollbar().y > px(120.));
+        cx.set_reduce_motion(false);
+        desk.update(cx, |s, cx| {
+            s.append_reply("\n\n正在跟随的一行\n\n新的一行\n\n", cx);
+            s.flush_revealed(cx);
+            s.notify_timeline(cx);
+        });
+        w.render_frame(cx);
+        assert!(w.is_window_active() && desk.read(cx).follows_reply());
+        assert!(
+            !list.is_following_tail(),
+            "the viewport should still be catching up"
+        );
+        use gpui_kit::{InputEvent, MouseMoveEvent, ScrollDelta, ScrollEvent, point};
+        let position = list.viewport_bounds().center();
+        w.dispatch_event(
+            MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: w.modifiers(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        w.render_frame(cx);
+        w.dispatch_event(
+            ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(90.))),
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+        assert!(!desk.read(cx).follows_reply());
+        let anchor = list.logical_scroll_top();
+        desk.update(cx, |s, cx| {
+            s.append_reply("\n\n继续输出时不抢回阅读位置", cx);
+            s.notify_timeline(cx);
+        });
+        w.render_frame(cx);
+        w.simulate_next_frame(cx);
+        w.render_frame(cx);
+        assert_eq!(list.logical_scroll_top(), anchor);
+        assert!(w.find("stream-resume").visible());
     })
     .unwrap();
 }
@@ -963,4 +1026,633 @@ fn submit_during_drain_is_scoped_to_the_unchanged_draft(cx: &mut gpui_kit::TestA
         })
         .unwrap();
     }
+}
+
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires both local test peers"]
+fn two_live_sessions_survive_switches_and_reconcile_without_resending(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::{Desk, Library, Preferences, view::Tasks};
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("mode"), "desk-read").unwrap();
+    let ws = Workspace::open(tmp.path()).unwrap();
+    let db = ws.root.join("sessions.sqlite");
+    let pool = crate::agent::SessionPool::new();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(1050.), px(720.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db.clone(), Some(ws.root.clone()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+    // Both peers stay blocked until explicitly interrupted, rather than just
+    // simulating a live job by deferring delivery of its completed result.
+    // Both test peers lock a file called "alive". Keep their logs separate,
+    // but use the same workspace, ledger, pool and Desk window.
+    let acp_log = tempdir().unwrap();
+    let mut receivers = Vec::new();
+    for topic in ["first", "second"] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| s.select(topic.to_owned(), w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let mut req = if topic == "first" {
+            stream_request(&ws)
+        } else {
+            acp_tests::request(acp_log.path(), topic, "hold", "ok")
+        };
+        req.cwd = ws.root.clone();
+        req.db = db.clone();
+        req.key = ws.key(topic);
+        req.id = topic.to_owned();
+        req.input = "hold".into();
+        let (job, events) = Job::start_pooled(req, &pool).unwrap();
+        receivers.push(events);
+        let mut text = String::new();
+        wait_for(|| {
+            text.push_str(&job.progress().text);
+            text == "ready" || job.done()
+        });
+        if job.done() {
+            panic!("peer {topic} unexpectedly stopped: {:?}", job.finish());
+        }
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                s.job = Some(job);
+                s.report_id = topic.to_owned();
+                s.question = "hold".into();
+                s.task_serial = s.track(cx);
+                s.start_reply(false);
+                s.append_reply(&text, cx);
+                cx.notify();
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+    }
+    assert_eq!(pool.stats().active, 2);
+    for topic in ["first", "second", "first"] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                s.select(topic.to_owned(), w, cx);
+                assert!(!s.loading);
+                assert!(!s.job.as_ref().unwrap().done());
+                assert_eq!(s.report_id, topic);
+                assert_eq!(s.partial, "ready");
+            });
+            w.render_frame(cx);
+        })
+        .unwrap();
+    }
+    for topic in ["first", "second"] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                s.select(topic.to_owned(), w, cx);
+                let job = s.job.as_ref().unwrap();
+                assert!(!job.done());
+                job.cancel();
+                wait_for(|| job.done());
+                s.finish_turn_for(&(ws.root.clone(), topic.to_owned()), s.task_serial, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    let mut ledger = Harness::open(&db).unwrap();
+    let Start::Ready { ticket, .. } = ledger
+        .begin(
+            &ws.key("interrupted"),
+            "codex-app-server",
+            "interrupted",
+            "inspect",
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    ledger.bind(&ticket, "thread").unwrap();
+    drop(ledger);
+    cx.update_window(handle.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| s.select("interrupted".into(), w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(desk.read(cx).data.pending);
+        assert!(desk.read(cx).job.is_none());
+        // A separate owner supplies the final result. Refresh only reads it.
+        Harness::open(&db)
+            .unwrap()
+            .complete(&ticket, "verified")
+            .unwrap();
+        w.click("refresh-receipt", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = desk.read(cx);
+        assert!(!s.data.pending);
+        assert_eq!(s.data.turns[0].output, "verified");
+        assert!(s.job.is_none());
+    });
+    assert_eq!(
+        fs::read_to_string(ws.root.join("log"))
+            .unwrap()
+            .matches("turn/start")
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(acp_log.path().join("events"))
+            .unwrap()
+            .matches("session/prompt")
+            .count(),
+        1
+    );
+}
+
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires the local codex-test-server"]
+fn desktop_host_exit_preserves_sent_and_queued_without_redelivery(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::{Desk, Library, Preferences, view::Tasks};
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+    const CHILD: &str = "FORGEDESK_TEST_EXIT_AFTER_DELIVERY";
+    if std::env::var_os(CHILD).is_some() {
+        let ws = Workspace::open(&std::env::current_dir().unwrap()).unwrap();
+        let mut request = stream_request(&ws);
+        request.input = "hold".into();
+        let (job, _events) = Job::start(request).unwrap();
+        let mut text = String::new();
+        wait_for(|| {
+            text.push_str(&job.progress().text);
+            text == "ready"
+        });
+        let mut queued = stream_request(&ws);
+        queued.id = "next".into();
+        queued.input = "queued follow-up".into();
+        queued.enqueue().unwrap();
+        // Exit the client process with an actual protocol request outstanding.
+        // No Job::drop, cancellation or application shutdown handlers run.
+        std::process::exit(83);
+    }
+    let tmp = tempdir().unwrap();
+    let ws = Workspace::open(tmp.path()).unwrap();
+    let db = ws.root.join("state");
+    fs::write(ws.root.join("mode"), "desk-read").unwrap();
+    let child = fixture_command(std::env::current_exe().unwrap().to_str().unwrap())
+        .current_dir(tmp.path())
+        .env(CHILD, "1")
+        .env("FORGEDESK_TEST_CODEX", fixture())
+        .args([
+            "--exact",
+            "tests::desktop_host_exit_preserves_sent_and_queued_without_redelivery",
+            "--ignored",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(83), "{child:?}");
+    let state = Harness::open(&db)
+        .unwrap()
+        .status(&ws.key("stream"), "same-request")
+        .unwrap();
+    assert!(matches!(state, Some(turnforge::State::Sent)));
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(1100.), px(720.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db.clone(), Some(ws.root.clone()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| s.select("stream".into(), w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("refresh-receipt", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = desk.read(cx);
+        assert!(s.data.pending && s.job.is_none() && s.queue.paused);
+        assert_eq!(s.data.queued, ["next"]);
+        assert!(s.data.turns.is_empty());
+    });
+    let log = fs::read_to_string(ws.root.join("log")).unwrap();
+    assert_eq!(log.matches("turn/start").count(), 1);
+    assert!(!log.contains("turn/interrupt"));
+}
+
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires the local codex-test-server"]
+fn detached_turn_survives_client_exit_and_reopened_desk_can_stop(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::{Desk, Library, Preferences, view::Tasks, worker};
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+    const CLIENT: &str = "FORGEDESK_TEST_DETACH";
+    if let Some(text) = std::env::var_os(CLIENT) {
+        let ws = Workspace::open(&std::env::current_dir().unwrap()).unwrap();
+        let mut request = stream_request(&ws);
+        request.input = text.to_str().unwrap().to_owned();
+        request.id = uuid::Uuid::new_v4().to_string();
+        let active = worker::launch(request).unwrap();
+        assert!(active.running());
+        std::process::exit(84);
+    }
+    let launch = |ws: &Workspace, text: &str| {
+        fs::write(ws.root.join("mode"), "desk-read").unwrap();
+        let child = fixture_command(std::env::current_exe().unwrap().to_str().unwrap())
+            .current_dir(&ws.root)
+            .env(CLIENT, text)
+            .env("FORGEDESK_TEST_CODEX", fixture())
+            .args([
+                "--exact",
+                "tests::detached_turn_survives_client_exit_and_reopened_desk_can_stop",
+                "--ignored",
+                "--nocapture",
+            ])
+            // Wait only for the client. A surviving grandchild can keep
+            // captured output handles open on Windows after its parent exits.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(child.code(), Some(84), "{child:?}");
+    };
+    {
+        let tmp = tempdir().unwrap();
+        let ws = Workspace::open(tmp.path()).unwrap();
+        let db = ws.root.join("state");
+        launch(&ws, "stream");
+        wait_for(|| worker::Active::find(&db, &ws.root, "stream").is_none());
+        let saved = ws.load(&db, "stream").unwrap();
+        assert!(!saved.pending);
+        assert_eq!(saved.turns.len(), 1);
+        assert_eq!(saved.turns[0].output, "abcdef");
+        assert_eq!(
+            fs::read_to_string(ws.root.join("log"))
+                .unwrap()
+                .matches("turn/start")
+                .count(),
+            1
+        );
+    }
+    let tmp = tempdir().unwrap();
+    let ws = Workspace::open(tmp.path()).unwrap();
+    let db = ws.root.join("state");
+    launch(&ws, "hold");
+    wait_for(|| fs::read_to_string(ws.root.join("log")).is_ok_and(|s| s.contains("turn/start")));
+    let active = worker::Active::find(&db, &ws.root, "stream").unwrap();
+    assert!(worker::reserve(&stream_request(&ws)).is_err());
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(1100.), px(720.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db.clone(), Some(ws.root.clone()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| s.select("stream".into(), w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(desk.read(cx).data.background.as_ref(), Some(&active));
+        assert_eq!(desk.read(cx).partial, "ready");
+        assert_eq!(desk.read(cx).question, "hold");
+        w.click("stop-background", cx);
+        desk.update(cx, |s, cx| {
+            s.select("other".into(), w, cx);
+            assert!(
+                s.sessions
+                    .detached_topics(&ws.root)
+                    .any(|topic| topic == "stream")
+            );
+        });
+    })
+    .unwrap();
+    wait_for(|| !active.running());
+    cx.dispatcher.advance_clock(Duration::from_secs(1));
+    wait_for(|| {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            desk.read(cx)
+                .sessions
+                .detached_topics(&ws.root)
+                .next()
+                .is_none()
+        })
+    });
+    cx.update_window(handle.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| s.select("stream".into(), w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert!(desk.read(cx).data.background.is_none()));
+    let log = fs::read_to_string(ws.root.join("log")).unwrap();
+    assert_eq!(log.matches("turn/start").count(), 1);
+    assert_eq!(log.matches("turn/interrupt").count(), 1);
+}
+
+#[test]
+fn detached_and_foreground_writers_exclude_overlapping_roots() {
+    let tmp = tempdir().unwrap();
+    let root = Workspace::open(tmp.path()).unwrap();
+    let request = |dir: &str, write: bool| {
+        let path = root.root.join(dir);
+        fs::create_dir_all(&path).unwrap();
+        let mut r = stream_request(&Workspace::open(&path).unwrap());
+        r.db = root.root.join("state");
+        r.write = write;
+        r
+    };
+    let guard = crate::worker::reserve(&request("project", true)).unwrap();
+    assert!(crate::worker::reserve(&request("project/src", true)).is_err());
+    assert!(crate::worker::reserve(&request("", true)).is_err());
+    assert!(crate::worker::reserve(&request("project/src", false)).is_ok());
+    assert!(crate::worker::reserve(&request("other", true)).is_ok());
+    drop(guard);
+    assert!(crate::worker::reserve(&request("", true)).is_ok());
+}
+
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires the local codex-test-server"]
+fn background_button_delivers_once_and_automatically_loads_the_receipt(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::{Desk, Library, Preferences, view::Tasks};
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+    let tmp = tempdir().unwrap();
+    let ws = Workspace::open(tmp.path()).unwrap();
+    let db = ws.root.join("state");
+    fs::write(ws.root.join("mode"), "desk-read").unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(1100.), px(720.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db.clone(), Some(ws.root.clone()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| {
+            s.agents.all = crate::profiles::parse("{}").unwrap();
+            s.agents
+                .all
+                .iter_mut()
+                .find(|p| p.native())
+                .unwrap()
+                .program = Some(fixture());
+            s.select("stream".into(), w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| {
+            s.input.update(cx, |i, cx| i.set_value("stream", w, cx));
+        });
+        w.render_frame(cx);
+        w.click("send-background", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = desk.read(cx);
+        assert!(s.input.read(cx).value().is_empty(), "{:?}", s.notice);
+    });
+    wait_for(|| {
+        cx.dispatcher.advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update(|cx| !desk.read(cx).data.turns.is_empty())
+    });
+    cx.update(|cx| {
+        let s = desk.read(cx);
+        assert!(!s.data.pending && s.data.background.is_none());
+        assert_eq!(s.data.turns.len(), 1);
+        assert_eq!(s.data.turns[0].output, "abcdef");
+    });
+    assert_eq!(
+        fs::read_to_string(ws.root.join("log"))
+            .unwrap()
+            .matches("turn/start")
+            .count(),
+        1
+    );
+    let metadata = fs::read_to_string(db.with_file_name("reading.json")).unwrap();
+    assert!(
+        !metadata.contains("abcdef")
+            && !metadata.contains(tmp.path().file_name().unwrap().to_str().unwrap())
+    );
+}
+
+#[test]
+#[ignore = "requires local test peers"]
+fn background_reconnect_reads_by_byte_and_never_redelivers() {
+    let tmp = tempdir().unwrap();
+    let ws = Workspace::open(tmp.path()).unwrap();
+    fs::write(ws.root.join("mode"), "desk-read").unwrap();
+    let mut request = stream_request(&ws);
+    request.id = uuid::Uuid::new_v4().to_string();
+    request.input = "hold".into();
+    let active = crate::worker::launch(request).unwrap();
+    let db = ws.root.join("state");
+    wait_for(|| {
+        active
+            .read(0, true, None)
+            .is_ok_and(|v| v.text == "ready" && v.question.as_deref() == Some("hold"))
+    });
+    let reopened = crate::worker::Active::find(&db, &ws.root, "stream").unwrap();
+    assert_eq!(reopened.read(2, false, None).unwrap().text, "ady");
+    assert!(reopened.read(5, false, None).unwrap().text.is_empty());
+    assert!(reopened.read(6, false, None).is_err());
+    assert_eq!(crate::worker::discover(&db).len(), 1);
+    reopened.stop().unwrap();
+    wait_for(|| !active.running());
+    assert_eq!(
+        fs::read_to_string(ws.root.join("log"))
+            .unwrap()
+            .matches("turn/start")
+            .count(),
+        1
+    );
+}
+
+#[test]
+#[ignore = "requires local test peers"]
+fn background_reopened_form_and_competing_approval_are_one_shot() {
+    use crate::{
+        agent::Card,
+        worker::{self, Answer, Status},
+    };
+    for mode in ["forms", "policy"] {
+        let tmp = tempdir().unwrap();
+        let text = if mode == "forms" {
+            "language?"
+        } else {
+            r#"{"toolCall":{"toolCallId":"a","title":"run","name":"run","rawInput":{"command":"test"}},"options":[{"name":"Always","optionId":"always","kind":"allow_always"},{"name":"Once","optionId":"yes","kind":"allow_once"},{"name":"No","optionId":"no","kind":"reject_once"}]}"#
+        };
+        let ws = Workspace::open(tmp.path()).unwrap();
+        let request = acp_tests::request(tmp.path(), &uuid::Uuid::new_v4().to_string(), text, mode);
+        let db = request.db.clone();
+        let original = worker::launch(request).unwrap();
+        wait_for(|| original.read(0, true, None).is_ok_and(|u| u.card.is_some()));
+        let active = worker::Active::find(&db, &ws.root, "test~peer").unwrap();
+        let card = active.read(0, true, None).unwrap().card.unwrap();
+        let id = card.id();
+        assert!(active.read(0, false, Some(id)).unwrap().card.is_none());
+        assert!(
+            !active
+                .respond(uuid::Uuid::new_v4(), Answer::Permission(true))
+                .unwrap()
+        );
+        let meta = worker::discover(&db);
+        assert_eq!(meta.len(), 1);
+        assert!(matches!(
+            (&card, meta[0].status),
+            (Card::Approval(_), Status::Approval) | (Card::Form(_), Status::Form)
+        ));
+        match card {
+            Card::Form(f) => {
+                let q = &f.fields[0];
+                let values = [(q.id.clone(), q.value("ja".into()).unwrap().unwrap())]
+                    .into_iter()
+                    .collect();
+                assert!(active.respond(id, Answer::Form(Some(values))).unwrap());
+            }
+            Card::Approval(a) => {
+                assert_eq!(a.allow, Some(true));
+                let attempts = std::thread::scope(|s| {
+                    let one = s.spawn(|| {
+                        original
+                            .respond(id, Answer::Permission(true))
+                            .unwrap_or(false)
+                    });
+                    let two = active
+                        .respond(id, Answer::Permission(true))
+                        .unwrap_or(false);
+                    usize::from(one.join().unwrap()) + usize::from(two)
+                });
+                assert_eq!(attempts, 1);
+            }
+        }
+        wait_for(|| !active.running());
+        let turns = ws.load(&db, "test~peer").unwrap().turns;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].output,
+            if mode == "forms" { "accept" } else { "yes" }
+        );
+        let log = fs::read_to_string(tmp.path().join("events")).unwrap();
+        assert_eq!(log.matches("session/prompt").count(), 1);
+        assert_eq!(log.matches("answer").count(), 1);
+    }
+}
+
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires local test peers"]
+fn background_task_list_discovers_and_approves_after_reopening(cx: &mut gpui_kit::TestAppContext) {
+    use crate::{Desk, Library, Preferences, view::Tasks, worker};
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+    let tmp = tempdir().unwrap();
+    let ws = Workspace::open(tmp.path()).unwrap();
+    let text = r#"{"toolCall":{"toolCallId":"a","title":"run","name":"run","rawInput":{"command":"test"}},"options":[{"name":"Once","optionId":"yes","kind":"allow_once"},{"name":"No","optionId":"no","kind":"reject_once"}]}"#;
+    let request = acp_tests::request(
+        tmp.path(),
+        &uuid::Uuid::new_v4().to_string(),
+        text,
+        "policy",
+    );
+    let db = request.db.clone();
+    let active = worker::launch(request).unwrap();
+    wait_for(|| active.read(0, true, None).is_ok_and(|u| u.card.is_some()));
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+        Tasks::watch_detached(db.clone(), cx);
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(1152.), px(768.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db.clone(), Some(ws.root.clone()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("running", 1usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let s = desk.read(cx);
+        assert_eq!(s.selected, "test~peer");
+        assert_eq!(s.question, text);
+        assert!(s.agents.approval.is_some());
+        w.click("grant", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    wait_for(|| !active.running());
+    cx.dispatcher.advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("grant").is_none());
+        assert!(w.try_find(("running", 1usize)).is_none());
+        let s = desk.read(cx);
+        assert!(!s.data.pending && s.question.is_empty() && s.partial.is_empty());
+        assert_eq!(s.data.turns.len(), 1);
+        assert_eq!(s.data.turns[0].output, "yes");
+    })
+    .unwrap();
+    let log = fs::read_to_string(tmp.path().join("events")).unwrap();
+    assert_eq!(log.matches("answer").count(), 1);
 }

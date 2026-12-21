@@ -240,6 +240,7 @@ impl Desk {
         patch: &Patch,
         index: usize,
         truncated: bool,
+        width: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let count = patch.reviewed.iter().filter(|v| **v).count();
@@ -326,7 +327,7 @@ impl Desk {
             }),
         );
         v_flex()
-            .w(px(202.))
+            .w(width)
             .h_full()
             .flex_shrink_0()
             .gap_2()
@@ -602,7 +603,14 @@ impl Desk {
         .w_full()
     }
 
-    pub(super) fn diff_view(&self, review: &Review, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn diff_view(
+        &self,
+        review: &Review,
+        w: &Window,
+        left: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let width = PanelSize::Review.extent(w, cx, 202., left);
         let tab = &review.tabs[review.index];
         let target = match &tab.content {
             Body::Patch(patch) if patch.selected.is_some() || patch.files.len() == 1 => patch
@@ -837,7 +845,15 @@ impl Desk {
                     .min_h_0()
                     .w_full()
                     .gap_3()
-                    .child(self.review_files(patch, review.index, tab.truncated, cx))
+                    .child(
+                        div()
+                            .relative()
+                            .w(width)
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(self.review_files(patch, review.index, tab.truncated, width, cx))
+                            .child(PanelSize::Review.handle(width, left, &self.db, cx)),
+                    )
                     .child(
                         div().min_w_0().flex_1().h_full().child(
                             Diff::new(&patch.state)

@@ -30,17 +30,24 @@ impl Desk {
     }
 
     pub(super) fn show_turn_status(&self) -> bool {
-        let busy = self.job.is_some();
+        let busy = self.job.is_some() || self.data.background.is_some();
         !self.question.is_empty()
             && self.agents.approval.is_none()
             && (busy || !self.loading)
-            && (!busy || !self.transcript_list.is_following_tail())
+            && (!busy || !self.follows_reply())
     }
 
     pub(super) fn composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = self.active_pane().is_some() || window.viewport_size().width < px(1080.);
+        let left = if self.sessions_visible(window) {
+            PanelSize::Sessions.extent(window, cx, 242., px(0.))
+        } else {
+            px(0.)
+        };
+        let compact =
+            self.active_pane().is_some() || window.viewport_size().width - left < px(838.);
         let busy = self.job.is_some();
         let blocked = self.composer_blocked();
+        let owner = cx.weak_entity();
         let setup = if busy || self.workspace.is_none() || self.data.pending {
             None
         } else {
@@ -84,16 +91,35 @@ impl Desk {
             .when_some(self.notice.clone(), |el, msg| {
                 el.child(div().text_color(rgb(palette().accent)).child(msg))
             })
-            .when(self.data.pending, |el| {
+            .when(self.data.background.is_some(),|el|{
+                el.child(h_flex().w_full().gap_2()
+                    .child(div().flex_1().min_w_0().text_color(rgb(palette().accent))
+                        .child("后台执行中 · 关闭窗口后仍会继续"))
+                    .child(Button::new("stop-background").small().outline().label("停止后台任务")
+                        .on_click(cx.listener(|s,_,_,cx|s.stop_background(cx)))))
+            })
+            .when(self.data.pending && self.data.background.is_none(), |el| {
                 el.child(
-                    div()
-                        .text_color(rgb(palette().accent))
-                        .child("会话状态未确认，已暂停发送。请先核对文件，再新建对话。"),
+                    h_flex().w_full().gap_2()
+                        .child(div().flex_1().min_w_0().text_color(rgb(palette().accent))
+                        .child("上次执行结果尚未确认，已暂停发送。请核对智能体记录和文件变更，避免重复执行。"))
+                        .child(Button::new("refresh-receipt").small().outline().icon(I::RefreshCw)
+                            .label("刷新回执").tooltip("重新读取本地会话状态，不向智能体发送请求")
+                            .disabled(self.loading || busy)
+                            .on_click(cx.listener(|s,_,_,cx|{
+                                if s.data.pending && !s.loading && s.job.is_none(){
+                                    s.queue.paused=true;
+                                    s.reload(false,cx);
+                                    cx.notify();
+                                }
+                            }))),
                 )
             })
             .child(
                 v_flex()
                     .id("composer-box")
+                    .on_drop::<ExternalPaths>(cx.listener(|s,files:&ExternalPaths,w,cx|s.import(media::Import::Paths(files.paths().to_vec()),w,cx)))
+                    .drag_over::<ExternalPaths>(|style,_,_,_|style.border_color(rgb(palette().accent)).border_2())
                     .test_support()
                     .p_3()
                     .gap_2()
@@ -107,6 +133,16 @@ impl Desk {
                     }))
                     .child(
                         Textarea::new(&self.input)
+                            .on_paste(move |item,w,cx|{
+                                let source=item.entries().iter().find_map(|item|match item {
+                                    ClipboardEntry::ExternalPaths(paths)=>Some(media::Import::Paths(paths.paths().to_vec())),
+                                    ClipboardEntry::Image(image)=>Some(media::Import::Picture(image.bytes.clone())),
+                                    _=>None,
+                                });
+                                let Some(source)=source else{return false};
+                                let _=owner.update(cx,|s,cx|s.import(source,w,cx));
+                                true
+                            })
                             .appearance(false)
                             .bordered(false)
                             .aria_label("编程任务")
@@ -117,17 +153,17 @@ impl Desk {
                             .flex_wrap()
                             .gap_1()
                             .when(
-                                !busy && self.data.queued.is_empty() && self.attachment.is_none(),
+                                !busy && self.data.queued.is_empty(),
                                 |el| {
                                     el.child(
                                         Button::new("attach")
                                             .small()
                                             .ghost()
                                             .icon(I::Plus)
-                                            .tooltip("添加附件 · 图片或音频，最大 4 MiB")
+                                            .tooltip("粘贴或拖入图片、音频及工作区路径 · 最多 8 个媒体，共 4 MiB")
                                             .disabled(blocked)
                                             .on_click(
-                                                cx.listener(|s, _, _, cx| s.pick_attachment(cx)),
+                                                cx.listener(|s, _, w, cx| s.import(media::Import::Picker,w,cx)),
                                             ),
                                     )
                                 },
@@ -180,6 +216,13 @@ impl Desk {
                                 )
                             })
                             .child(div().flex_1())
+                            .when(!busy && self.data.queued.is_empty() && self.attachment.is_none() && setup.is_none() && !self.data.pending,|el|{
+                                el.child(Button::new("send-background").small().ghost()
+                                    .when(compact, |b|b.icon(I::Play)).when(!compact,|b|b.label("后台发送"))
+                                    .tooltip("后台发送 · 关闭后仍继续，可重开会话查看输出、审批或回答问题。")
+                                    .disabled(blocked || self.reading.finish_after_drain.is_some())
+                                    .on_click(cx.listener(|s,_,w,cx|s.send_background(w,cx))))
+                            })
                             .when(!busy, |el| {
                                 el.child(
                                     Button::new("send")

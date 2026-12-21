@@ -227,7 +227,13 @@ impl Render for Models {
                     Select::new(&self.model)
                         .id("choose-model")
                         .small()
-                        .w(px(if compact { 144. } else { 184. }))
+                        .w(px(if w.viewport_size().width < px(1200.) {
+                            116.
+                        } else if compact {
+                            144.
+                        } else {
+                            184.
+                        }))
                         .menu_width(px(340.))
                         .menu_max_h(px(280.))
                         .accessibility_label("模型")
@@ -501,6 +507,16 @@ mod tests {
                         node.bounds()
                     );
                 }
+                #[cfg(windows)]
+                {
+                    let files = w.find("files").bounds();
+                    let min = w.find("minimize").bounds();
+                    let close = w.find("close").bounds();
+                    assert!(
+                        files.right() <= min.left() && close.right() <= px(width),
+                        "caption overlaps at {width}: files={files:?}, min={min:?}, close={close:?}"
+                    );
+                }
                 let send = w.find("send").bounds();
                 let model = w.find("choose-model").bounds();
                 assert!(
@@ -520,7 +536,18 @@ mod tests {
                 }
                 w.click("terminal", cx);
                 w.render_frame(cx);
+                let terminal = w.find("terminal-dock").bounds();
+                let chat = w.find("chat-pane").bounds();
+                assert!(
+                    chat.bottom() <= terminal.top() && terminal.bottom() <= px(height) + px(1.),
+                    "terminal and chat at {width}: {terminal:?} {chat:?}"
+                );
+                assert!(w.try_find("workspace-list").is_some());
+                assert!(w.try_find("side-panel").is_none());
+                w.click("tools", cx);
+                w.render_frame(cx);
                 let pane = w.find("side-panel").bounds();
+                assert!(pane.bottom() <= w.find("terminal-dock").bounds().top());
                 let chat = w.find("chat-pane").bounds();
                 assert!(
                     chat.right() <= pane.left() && pane.right() <= px(width) + px(1.),
@@ -535,6 +562,9 @@ mod tests {
                 assert_eq!(w.try_find("workspace-list").is_some(), width >= 1110.);
                 w.click("close-panel", cx);
                 w.render_frame(cx);
+                w.click("hide-terminal", cx);
+                w.render_frame(cx);
+                assert!(w.try_find("terminal-dock").is_none());
                 w.click(("open-project", 0usize), cx);
                 assert!(desk.read(cx).history.collapsed);
                 w.click("search-sessions", cx);

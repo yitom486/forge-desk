@@ -123,6 +123,12 @@ impl Terminal {
         if !self.ime.text.is_empty() {
             return;
         }
+        if shortcut && mods.shift && !mods.alt && key == "l" {
+            cx.stop_propagation();
+            w.prevent_default();
+            self.quote(cx);
+            return;
+        }
         if shortcut && key == "c" {
             self.copy(w, cx);
         } else if shortcut && key == "v" {

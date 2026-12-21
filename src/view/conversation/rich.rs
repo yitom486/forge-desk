@@ -291,7 +291,7 @@ fn block(node: &Node, ctx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
     Some(custom.markdown(ctx.node_source(node)?.to_string()))
 }
 
-pub(super) fn attach(text: TextView, root: Option<PathBuf>) -> TextView {
+pub(in crate::view) fn attach(text: TextView, root: Option<PathBuf>) -> TextView {
     let text = text
         .link(|link, _| external(&link.url).map(|url| link.clone().url(url.to_string())))
         .on_link_click(|target, _, w, cx| {

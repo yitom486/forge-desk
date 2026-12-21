@@ -67,7 +67,7 @@ impl Desk {
     }
 
     pub(crate) fn progress_label(&self) -> String {
-        let live = self.job.is_some();
+        let live = self.job.is_some() || self.data.background.is_some();
         if !live {
             self.turn_bar
                 .phase
@@ -80,7 +80,7 @@ impl Desk {
         } else if self.form.is_some() {
             "等待回答".into()
         } else if let Some((count, name)) = self.report.running_tools() {
-            if self.report.omitted == 0 {
+            if !self.report.incomplete {
                 format!("{count} 个工具进行中 · {name}")
             } else {
                 format!("工具进行中 · {name}")
@@ -97,7 +97,7 @@ impl Desk {
     }
 
     pub(super) fn turn_status(&self, cx: &Context<Self>) -> impl IntoElement {
-        let live = self.job.is_some();
+        let live = self.job.is_some() || self.data.background.is_some();
         let checking = self.turn_bar.lookup.is_some() && self.turn_bar.receipt.is_none();
         let status = self.progress_label();
         v_flex()

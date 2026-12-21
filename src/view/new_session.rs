@@ -70,7 +70,6 @@ impl Draft {
             self.defaults.insert(path, models.read(cx).catalog.clone());
         }
         self.selection = next;
-        self.write = false;
         self.plan = false;
         self.auto = false;
         self.ask = false;
@@ -353,7 +352,9 @@ impl Desk {
                 selection: None,
                 defaults,
                 models: None,
-                write: false,
+                // Keep an explicit read-only choice until this dialog closes.
+                // Only native sessions use this flag in install_session.
+                write: true,
                 plan: false,
                 local: false,
                 auto: false,

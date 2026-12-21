@@ -1,5 +1,6 @@
 use super::*;
 use crate::files::{self, Document, Entry};
+use crate::view::reader::{Format, Reader};
 use gpui_kit::component::{
     input::{Editor, EditorState, Input, InputEvent},
     tree::TreeState,
@@ -13,6 +14,7 @@ pub(super) struct Explorer {
     entries: Vec<Entry>,
     pub(super) path: Option<PathBuf>,
     editor: Option<Entity<EditorState>>,
+    pub(super) reader: Option<Entity<Reader>>,
     notice: Option<String>,
     first: Option<PathBuf>,
     scanning: bool,
@@ -47,6 +49,7 @@ impl Explorer {
                 entries: Vec::new(),
                 path: None,
                 editor: None,
+                reader: None,
                 notice: None,
                 first: None,
                 scanning: false,
@@ -71,7 +74,7 @@ impl Explorer {
     }
     pub(super) fn refresh(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = self.path.clone() {
-            self.open(path, w, cx);
+            self.display(path, self.reader.is_some(), w, cx);
             return;
         }
         if self.scanning {
@@ -102,11 +105,20 @@ impl Explorer {
         cx.notify();
     }
     fn open(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        self.display(path, true, w, cx);
+    }
+    fn display(&mut self, path: PathBuf, preview: bool, w: &mut Window, cx: &mut Context<Self>) {
         self.load_id += 1;
         let id = self.load_id;
         self.path = Some(path.clone());
         self.notice = None;
         self.editor = None;
+        self.reader = None;
+        if preview && let Some(format) = Format::detect(&path) {
+            self.reader = Some(Reader::open(self.root.clone(), path, format, 0, false, cx));
+            cx.notify();
+            return;
+        }
         let root = self.root.clone();
         let result = cx.background_spawn(async move { Document::open(&root, &path) });
         cx.spawn_in(w, async move |this, cx| {
@@ -135,7 +147,7 @@ impl Explorer {
         .detach();
         cx.notify();
     }
-    fn mention(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn mention(&mut self, selection: bool, w: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = &self.path else { return };
         let result = self
             .owner
@@ -150,6 +162,33 @@ impl Explorer {
                     "当前会话无法添加引用"
                 );
                 let mention = files::mention(&self.root, path)?;
+                if selection {
+                    let Some(editor) = self.editor.as_ref() else {
+                        anyhow::bail!("请选择源码中的一段文本")
+                    };
+                    let editor = editor.read(cx);
+                    anyhow::ensure!(editor.selections().len() == 1, "请只选择一段代码");
+                    let block = project::code_block(
+                        editor
+                            .value()
+                            .get(editor.selected_range())
+                            .unwrap_or_default(),
+                        "",
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    let separator = if desk.input.read(cx).value().is_empty() {
+                        ""
+                    } else {
+                        "\n"
+                    };
+                    return desk
+                        .append_to_draft(
+                            format!("{separator}{mention}（只读预览选区）\n{block}"),
+                            w,
+                            cx,
+                        )
+                        .map_err(anyhow::Error::msg);
+                }
                 let draft = desk.input.read(cx).value();
                 let sep = if draft.is_empty() || draft.ends_with(char::is_whitespace) {
                     ""
@@ -182,6 +221,7 @@ impl Render for Explorer {
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.path = None;
                                     s.editor = None;
+                                    s.reader = None;
                                     s.notice = None;
                                     cx.notify()
                                 })),
@@ -193,27 +233,59 @@ impl Render for Explorer {
                                 .truncate()
                                 .child(path.display().to_string()),
                         )
+                        .when(
+                            matches!(Format::detect(path), Some(Format::Markdown | Format::Html)),
+                            |bar| {
+                                let preview = self.reader.is_none();
+                                let target = path.clone();
+                                bar.child(
+                                    Button::new("toggle-preview")
+                                        .small()
+                                        .ghost()
+                                        .label(if preview { "预览" } else { "源码" })
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.display(target.clone(), preview, w, cx)
+                                        })),
+                                )
+                            },
+                        )
                         .child(
                             Button::new("mention-path")
                                 .small()
                                 .outline()
                                 .label("引用")
                                 .tooltip("仅将文件路径加入当前草稿")
-                                .on_click(cx.listener(|s, _, w, cx| s.mention(w, cx))),
+                                .on_click(cx.listener(|s, _, w, cx| s.mention(false, w, cx))),
                         ),
                 )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette().muted))
-                        .child("只读预览 · 在独立编辑器中修改"),
-                );
-            if let Some(editor) = &self.editor {
+                .when(self.reader.is_none(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(palette().muted))
+                            .child("只读预览 · Ctrl+Shift+L 引用选区"),
+                    )
+                });
+            if let Some(reader) = &self.reader {
+                col = col.child(div().min_h_0().flex_1().child(reader.clone()));
+            } else if let Some(editor) = &self.editor {
                 col = col.child(
                     div()
                         .flex_1()
                         .min_h_0()
                         .id("file-preview")
+                        .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                            let k = &e.keystroke;
+                            if k.key == "l"
+                                && k.modifiers.shift
+                                && !k.modifiers.alt
+                                && (k.modifiers.control || k.modifiers.platform)
+                            {
+                                cx.stop_propagation();
+                                w.prevent_default();
+                                s.mention(true, w, cx);
+                            }
+                        }))
                         .test_support()
                         .child(
                             Editor::new(editor)

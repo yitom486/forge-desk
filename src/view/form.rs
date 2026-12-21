@@ -8,6 +8,9 @@ pub(crate) struct FormView {
     error: Option<String>,
 }
 impl FormView {
+    pub(crate) fn id(&self) -> Uuid {
+        self.form.id
+    }
     pub(crate) fn closed(&self) -> bool {
         self.form.reply.is_closed()
     }
@@ -154,7 +157,11 @@ impl Desk {
             None
         };
         if let Some(view) = self.form.take() {
-            let _ = view.form.reply.send(response);
+            if let Some(active) = self.data.background.clone() {
+                self.answer_background(active, id, crate::worker::Answer::Form(response), cx);
+            } else {
+                let _ = view.form.reply.send(response);
+            }
         }
         self.apply_progress(cx);
         cx.notify()

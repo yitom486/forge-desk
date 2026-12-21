@@ -288,7 +288,7 @@ impl Desk {
         // Merge explicit creations with drafts and durable turns by topic.
         // The launcher can also send its first message without opening the dialog.
         let mut known: std::collections::HashSet<_> = rows.iter().map(|r| r.id).collect();
-        if self.job.is_some() && known.insert(&self.selected) {
+        if (self.job.is_some() || self.data.background.is_some()) && known.insert(&self.selected) {
             rows.push(drafts::Row {
                 id: &self.selected,
                 title: "新会话",
@@ -342,6 +342,13 @@ impl Desk {
 
     fn workspace_sessions(&self, locked: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.workspace.as_ref();
+        let mut detached: std::collections::HashSet<&str> = ws
+            .into_iter()
+            .flat_map(|ws| self.sessions.detached_topics(&ws.root))
+            .collect();
+        if self.data.background.is_some() {
+            detached.insert(&self.selected);
+        }
         let current = self.input.read(cx).value();
         let mut rows = self.session_rows(&current, cx);
         let query = self.session_filter.read(cx).value().trim().to_lowercase();
@@ -468,6 +475,7 @@ impl Desk {
                                 format!("{phase} · 当前任务")
                             }
                             Some((_, phase)) => format!("{phase} · 后台运行"),
+                            None if detached.contains(id) => "后台执行".into(),
                             None => agent.to_owned(),
                         };
                         let excerpt = self.history.hits.get(id);
@@ -517,7 +525,7 @@ impl Desk {
                                     .max_w(px(68.))
                                     .truncate()
                                     .text_size(px(11.))
-                                    .text_color(rgb(if active.is_some() {
+                                    .text_color(rgb(if active.is_some() || detached.contains(id) {
                                         palette().success
                                     } else {
                                         palette().muted
@@ -578,7 +586,7 @@ impl Desk {
             .justify_center()
             .pb_6()
             .gap_3()
-            .child(icon(I::SquareTerminal, palette().accent, 46.))
+            .child(mark(54., palette().accent))
             .child(
                 div()
                     .text_size(px(28.))

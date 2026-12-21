@@ -104,6 +104,7 @@ impl Render for TimelineView {
         desk.update(cx, |s, cx| {
             // Stream deltas invalidate only this cached entity. Arm animation even
             // when the surrounding Desk has no reason to render again.
+            s.sync_tail(window, cx);
             s.sync_drip(window, cx);
             s.sync_disclosures(window, cx);
             if s.data.turns.is_empty() && s.question.is_empty() {

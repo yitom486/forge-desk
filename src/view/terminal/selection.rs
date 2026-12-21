@@ -80,6 +80,62 @@ impl Selection {
 }
 
 impl Terminal {
+    pub(super) fn quote(&mut self, cx: &mut Context<Self>) {
+        let Some((origin, topic)) = self.origin.clone() else {
+            return;
+        };
+        let selected = self.selection.range().is_some();
+        let text = self.selection.text(self.parser.screen_mut());
+        if text.trim().is_empty() {
+            self.notice = "终端暂无可引用的文本".into();
+            cx.notify();
+            return;
+        }
+        let Ok(block) = project::code_block(&text, "text") else {
+            self.notice = "终端内容超过 32 KiB，请缩小选区".into();
+            cx.notify();
+            return;
+        };
+        let root = self.root.clone();
+        let label = if selected {
+            "终端选区"
+        } else {
+            "终端当前屏"
+        };
+        // The dock shares the Desk window. Let the input event finish before refocusing it.
+        cx.spawn(async move |term, cx| {
+            let status = origin
+                .update_in(cx, |desk, w, cx| {
+                    if desk.workspace.as_ref().is_none_or(|ws| ws.root != root)
+                        || topic.as_ref().is_some_and(|t| t != &desk.selected)
+                        || !desk.transcript_visible()
+                        || desk.composer_blocked()
+                        || desk.rename.is_some()
+                    {
+                        return "目标会话已切换或暂不可输入";
+                    }
+                    let newline = if desk.input.read(cx).value().is_empty() {
+                        ""
+                    } else {
+                        "\n"
+                    };
+                    if let Err(e) =
+                        desk.append_to_draft(format!("{newline}{label}\n{block}"), w, cx)
+                    {
+                        return e;
+                    }
+                    cx.notify();
+                    "已加入草稿，请核对敏感信息"
+                })
+                .unwrap_or("原会话窗口已关闭");
+            let _ = term.update(cx, |s, cx| {
+                s.notice = status.into();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn copy(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let text = self.selection.text(self.parser.screen_mut());
         if !text.is_empty() {

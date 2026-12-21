@@ -79,7 +79,6 @@ fn plus_targets_the_clicked_project_and_cancel_keeps_the_original(cx: &mut TestA
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click("agent-write", cx);
         w.within("draft-agent").click("input", cx);
         w.press("down", cx);
         w.press("up", cx);
@@ -111,6 +110,7 @@ fn plus_targets_the_clicked_project_and_cancel_keeps_the_original(cx: &mut TestA
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
+        w.click("agent-write", cx);
         w.click("confirm-create", cx);
         let s = desk.read(cx);
         assert_eq!(s.workspace.as_ref().unwrap().root, b);

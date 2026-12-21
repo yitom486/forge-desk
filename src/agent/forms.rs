@@ -8,13 +8,21 @@ use turnforge::native::{
     stdio::{self, FormAnswer},
 };
 
-pub struct DecisionPort(oneshot::Sender<Decision>);
+#[derive(Default)]
+pub enum DecisionPort {
+    Local(oneshot::Sender<Decision>),
+    #[default]
+    Remote,
+}
 impl DecisionPort {
     pub fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        matches!(self,Self::Local(s) if s.is_closed())
     }
     pub fn send(self, answer: Option<bool>) -> Result<(), ()> {
-        self.0
+        let Self::Local(sender) = self else {
+            return Err(());
+        };
+        sender
             .send(match answer {
                 Some(true) => Decision::AllowOnce,
                 Some(false) => Decision::RejectOnce,
@@ -24,19 +32,24 @@ impl DecisionPort {
     }
 }
 
+#[derive(Default)]
 pub enum AnswerPort {
+    #[default]
+    Remote,
     Questions(oneshot::Sender<codex::Answers>),
     Form(oneshot::Sender<FormAnswer>),
 }
 impl AnswerPort {
     pub fn is_closed(&self) -> bool {
         match self {
+            Self::Remote => false,
             Self::Questions(s) => s.is_closed(),
             Self::Form(s) => s.is_closed(),
         }
     }
     pub fn send(self, answer: Option<Answers>) -> Result<(), ()> {
         match self {
+            Self::Remote => Err(()),
             Self::Questions(s) => s
                 .send(
                     answer
@@ -63,11 +76,19 @@ impl AnswerPort {
     }
 }
 
-pub(super) enum Card {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) enum Card {
     Approval(Approval),
     Form(Form),
 }
 impl Card {
+    pub(crate) fn id(&self) -> uuid::Uuid {
+        match self {
+            Self::Approval(a) => a.id,
+            Self::Form(f) => f.id,
+        }
+    }
+
     pub fn closed(&self) -> bool {
         match self {
             Self::Approval(a) => a.respond.is_closed(),
@@ -96,7 +117,7 @@ pub(super) fn present(feed: &Feed, request: Interaction) {
                 allow: (can_allow && details.is_some()).then_some(true),
                 deny: can_reject.then_some(false),
                 details: details.unwrap_or_else(|| "请求无法完整显示，请拒绝。".into()),
-                respond: DecisionPort(reply),
+                respond: DecisionPort::Local(reply),
             }));
             return;
         }

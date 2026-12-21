@@ -1,5 +1,8 @@
 mod agents;
 mod dock;
+mod layout;
+use layout::PanelSize;
+mod reader;
 pub(crate) use dock::Dock;
 mod approval;
 mod form;
@@ -53,7 +56,7 @@ use gpui_kit::component::{
     text::TextView,
     v_flex,
 };
-pub(crate) use session_cache::{ParkedSession, SessionCache, SessionKey};
+pub(crate) use session_cache::{ParkedSession, Positions, SessionCache, SessionKey};
 
 pub(crate) mod theme;
 use theme::palette;
@@ -61,13 +64,20 @@ use theme::palette;
 fn icon(name: I, color: u32, sz: f32) -> Icon {
     Icon::new(name).with_size(px(sz)).text_color(rgb(color))
 }
+fn mark(size: f32, color: u32) -> Icon {
+    Icon::default()
+        .data(include_bytes!("../assets/forge.svg"))
+        .with_size(px(size))
+        .text_color(rgb(color))
+}
+
 fn logo() -> Div {
     h_flex()
         .size(px(30.))
         .justify_center()
         .rounded_lg()
         .bg(rgb(palette().accent))
-        .child(icon(I::SquareTerminal, palette().sidebar, 20.))
+        .child(mark(30., palette().sidebar))
 }
 
 impl Render for Desk {
@@ -75,7 +85,14 @@ impl Render for Desk {
         self.align_review(window, cx);
         self.update_navigation(window, cx);
         let panel = self.active_pane();
-        let narrow = window.viewport_size().width < px(1110.);
+        let reserved = if panel.is_some() { px(270.) } else { px(0.) };
+        let left = if self.sessions_visible(window) {
+            PanelSize::Sessions.extent(window, cx, 242., reserved)
+        } else {
+            px(0.)
+        };
+        let right =
+            PanelSize::Tools.extent(window, cx, Self::side_panel_width(window).into(), left);
         h_flex()
             .size_full()
             .bg(rgb(palette().background))
@@ -83,11 +100,18 @@ impl Render for Desk {
             .text_size(px(14.))
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 use gpui_kit::component::WindowExt as _;
-                if w.has_active_dialog(cx) || s.panel_focused(w, cx) {
+                if w.has_active_dialog(cx) || e.keystroke.modifiers.alt {
                     return;
                 }
                 let key = &e.keystroke;
                 let command = key.modifiers.control || key.modifiers.platform;
+                let shell = s.terminal_focused(w, cx);
+                let panel_shortcut = matches!(key.key.as_str(), "`" | "backtick")
+                    || (key.key == "b" && (key.modifiers.shift || !shell))
+                    || (key.key == "l" && !key.modifiers.shift && !shell);
+                if s.panel_focused(w, cx) && !(command && panel_shortcut) {
+                    return;
+                }
                 let ctx = state::KeyContext {
                     has_workspace: s.workspace.is_some(),
                     can_find: s.can_find(),
@@ -104,6 +128,12 @@ impl Render for Desk {
                 cx.stop_propagation();
                 w.prevent_default();
                 match action {
+                    state::ShortcutAction::ToggleSidebar => s.toggle_sidebar(w, cx),
+                    state::ShortcutAction::TogglePane => {
+                        s.toggle_pane(s.dock.last.unwrap_or(dock::Pane::Files), w, cx)
+                    }
+                    state::ShortcutAction::Terminal => s.toggle_terminal(w, cx),
+                    state::ShortcutAction::FocusDraft => s.input.update(cx, |i, cx| i.focus(w, cx)),
                     state::ShortcutAction::NewSession { separate_window } => {
                         s.start_session(separate_window, w, cx);
                     }
@@ -113,6 +143,7 @@ impl Render for Desk {
                         if w.viewport_size().width < px(1110.) {
                             s.dock.hide();
                         }
+                        s.dock.sidebar_hidden = false;
                         s.history_mode(true, w, cx);
                     }
                     state::ShortcutAction::ProjectTextSearch => s.show_project(None, true, cx),
@@ -120,14 +151,20 @@ impl Render for Desk {
                     state::ShortcutAction::Dismiss(layer) => s.dismiss_escape_layer(layer, w, cx),
                 }
             }))
-            .when(!narrow || panel.is_none(), |row| {
+            .when(left > px(0.), |row| {
                 row.child(
-                    self.views.sidebar.clone().cached(
-                        StyleRefinement::default()
-                            .w(px(242.))
-                            .h_full()
-                            .flex_shrink_0(),
-                    ),
+                    div()
+                        .relative()
+                        .w(left)
+                        .flex_shrink_0()
+                        .h_full()
+                        .child(
+                            self.views
+                                .sidebar
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        )
+                        .child(PanelSize::Sessions.handle(left, reserved, &self.db, cx)),
                 )
             })
             .child(
@@ -147,7 +184,7 @@ impl Render for Desk {
                     .child(match self.active_surface() {
                         ActiveSurface::Form => self.form_view(window, cx).into_any_element(),
                         ActiveSurface::Review => self
-                            .diff_view(self.changes.as_ref().unwrap(), cx)
+                            .diff_view(self.changes.as_ref().unwrap(), window, left, cx)
                             .into_any_element(),
                         ActiveSurface::Agents(_) => self.agent_panel(cx).into_any_element(),
                         ActiveSurface::Workspace => self.workspace_panel(cx).into_any_element(),
@@ -185,16 +222,56 @@ impl Render for Desk {
                             )
                             .when_some(panel, |row, _| {
                                 row.child(
-                                    self.views.side_panel.clone().cached(
-                                        StyleRefinement::default()
-                                            .w(Self::side_panel_width(window))
-                                            .h_full()
-                                            .flex_shrink_0(),
-                                    ),
+                                    div()
+                                        .relative()
+                                        .w(right)
+                                        .flex_shrink_0()
+                                        .h_full()
+                                        .child(
+                                            self.views
+                                                .side_panel
+                                                .clone()
+                                                .cached(StyleRefinement::default().size_full()),
+                                        )
+                                        .child(PanelSize::Tools.handle(right, left, &self.db, cx)),
                                 )
                             })
                             .into_any_element(),
-                    }),
+                    })
+                    .when_some(
+                        self.dock
+                            .bottom
+                            .as_ref()
+                            .filter(|_| self.transcript_visible()),
+                        |col, term| {
+                            let height = PanelSize::Terminal.extent(
+                                window,
+                                cx,
+                                (f32::from(window.viewport_size().height) * 0.32).clamp(190., 320.),
+                                px(0.),
+                            );
+                            col.child(
+                                div()
+                                    .id("terminal-dock")
+                                    .test_support()
+                                    .relative()
+                                    .w_full()
+                                    .h(height)
+                                    .flex_shrink_0()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .border_t_1()
+                                    .border_color(rgb(palette().border))
+                                    .child(term.clone())
+                                    .child(PanelSize::Terminal.handle(
+                                        height,
+                                        px(0.),
+                                        &self.db,
+                                        cx,
+                                    )),
+                            )
+                        },
+                    ),
             )
     }
 }
@@ -209,13 +286,19 @@ impl Desk {
                     .is_some_and(|t| conversation::long_answer(&t.output))
             } else {
                 (self.job.is_some() || self.reading.finish_after_drain.is_some())
-                    && self.transcript_list.is_following_tail()
+                    && self.follows_reply()
                     && conversation::long_answer(self.displayed_partial())
             }
     }
 
     pub(super) fn header_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = window.viewport_size().width < px(1080.);
+        let visible = self.sessions_visible(window);
+        let left = if visible {
+            PanelSize::Sessions.extent(window, cx, 242., px(0.))
+        } else {
+            px(0.)
+        };
+        let compact = window.viewport_size().width - left < px(868.);
         let title = self
             .data
             .sessions
@@ -236,12 +319,28 @@ impl Desk {
                     .map(|s| s.chars().take(60).collect())
             })
             .unwrap_or_else(|| "新会话".into());
-        h_flex()
+        let bar = h_flex()
             .size_full()
-            .px_4()
+            .min_w_0()
+            .pl_2()
+            .pr_1()
             .gap_1()
-            .border_b_1()
-            .border_color(rgb(palette().border))
+            .child(
+                Button::new("toggle-sidebar")
+                    .small()
+                    .ghost()
+                    .icon(if visible {
+                        I::PanelLeftClose
+                    } else {
+                        I::PanelLeftOpen
+                    })
+                    .tooltip(if visible {
+                        "收起会话栏 (Ctrl+B)"
+                    } else {
+                        "展开会话栏 (Ctrl+B)"
+                    })
+                    .on_click(cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx))),
+            )
             .child(self.agent_button(
                 self.job.is_some()
                     || self.picking
@@ -250,7 +349,16 @@ impl Desk {
                     || self.queue.steering,
                 cx,
             ))
-            .child(div().min_w_0().pl_2().truncate().child(title.clone()))
+            .child(
+                div()
+                    .min_w_0()
+                    .pl_2()
+                    .truncate()
+                    .when(cfg!(windows), |el| {
+                        el.window_control_area(WindowControlArea::Drag)
+                    })
+                    .child(title.clone()),
+            )
             .when(
                 self.transcript_visible()
                     && (!self.data.turns.is_empty() || !self.question.is_empty()),
@@ -259,7 +367,9 @@ impl Desk {
             .when(saved && self.transcript_visible(), |el| {
                 el.child(self.session_tools(title, cx))
             })
-            .child(div().flex_1())
+            .child(div().flex_1().h_full().when(cfg!(windows), |el| {
+                el.window_control_area(WindowControlArea::Drag)
+            }))
             .when(self.can_find(), |el| {
                 el.child(
                     Button::new("find-turns")
@@ -297,7 +407,7 @@ impl Desk {
                     el.child(
                         Button::new("latest")
                             .small()
-                            .w(px(78.))
+                            .when(!compact, |b| b.w(px(78.)))
                             .map(|b| {
                                 if self.new_content_below(window, cx) {
                                     b.outline().icon(I::ArrowDown).label("新内容")
@@ -315,6 +425,43 @@ impl Desk {
             .when(self.workspace.is_some(), |el| {
                 el.child(self.tool_buttons(compact, cx))
             })
+            .when(cfg!(windows), |el| {
+                el.child(
+                    div()
+                        .mx_1()
+                        .h(px(18.))
+                        .w(px(1.))
+                        .flex_shrink_0()
+                        .bg(rgb(palette().border)),
+                )
+            });
+        let frame = div()
+            .size_full()
+            .border_b_1()
+            .border_color(rgb(palette().border));
+        #[cfg(windows)]
+        return frame.child(
+            gpui_kit::component::TitleBar::new()
+                .h(px(51.))
+                .pl_0()
+                .bg(rgb(palette().background))
+                .border_b_0()
+                .text_color(rgb(palette().text))
+                // Keep the session title's intrinsic width out of the caption's
+                // flex measurement so the OS controls always reserve their space.
+                .child(
+                    div()
+                        .relative()
+                        .h_full()
+                        .min_w_0()
+                        .flex_1()
+                        // Windows maps TitleBar's drag hitbox to HTCAPTION. Block it
+                        // across the controls and leave the title, gap and edges draggable.
+                        .child(bar.absolute().top(px(9.)).left_0().h(px(33.)).occlude()),
+                ),
+        );
+        #[cfg(not(windows))]
+        frame.child(bar)
     }
 
     pub(crate) fn active_surface(&self) -> ActiveSurface {

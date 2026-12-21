@@ -17,6 +17,10 @@ pub enum Appearance {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
+    #[serde(skip_serializing_if = "empty_widths")]
+    pub widths: [Option<u16>; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_height: Option<u16>,
     pub appearance: Appearance,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub check_updates: bool,
@@ -29,6 +33,10 @@ pub struct Preferences {
     #[serde(skip)]
     read_failed: bool,
 }
+fn empty_widths(widths: &[Option<u16>; 4]) -> bool {
+    widths.iter().all(Option::is_none)
+}
+
 impl gpui_kit::Global for Preferences {}
 
 impl Preferences {
@@ -76,6 +84,8 @@ impl Preferences {
         }
         let saved = Self {
             appearance: self.appearance,
+            widths: self.widths,
+            terminal_height: self.terminal_height,
             check_updates: self.check_updates,
             split_diff: self.split_diff,
             installed_only: self.installed_only,

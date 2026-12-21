@@ -10,9 +10,13 @@ dev-reload = []
 frame-profiler = ["gpui-kit/profiler"]
 ui-tests = ["gpui-kit/test-support"]
 
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "=3.0.12"
+
 [dependencies]
+hayro = "=0.10.0"
 markdown = "=1.0.0"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 url = "2"
 percent-encoding = "2"
 mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
@@ -26,9 +30,9 @@ sha2 = "0.10"
 flate2 = "1.1"
 turnforge = { path = "../turnforge", version = "=0.1.5", features = ["native", "chord"] }
 gpui-kit = { version = "=1.0.0", features = ["syntect"] }
-tokio = { version = "1", features = ["macros", "io-util", "rt", "sync", "time", "process"] }
+tokio = { version = "1", features = ["macros", "io-util", "rt", "sync", "time", "process", "net"] }
 directories = "6"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 anyhow = "1"
 ignore = "0.4"
 regex = "1"

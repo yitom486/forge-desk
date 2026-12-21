@@ -1,7 +1,7 @@
 //! Desktop display data and one-shot answers. No SDK types cross this boundary.
 use crate::agent::{AnswerPort, DecisionPort};
 use std::collections::BTreeMap;
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Field {
     String(String),
     Integer(i64),
@@ -11,12 +11,15 @@ pub enum Field {
 }
 
 pub type Answers = BTreeMap<String, Field>;
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Form {
     pub message: String,
     pub fields: Vec<Question>,
+    #[serde(skip)]
     pub reply: AnswerPort,
     pub id: uuid::Uuid,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Text,
     Boolean,
@@ -24,6 +27,7 @@ pub enum Kind {
     Number,
     List,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Question {
     pub id: String,
     pub label: String,
@@ -61,7 +65,7 @@ impl Question {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Choice {
     Mode(String),
     Select(String, String),
@@ -85,12 +89,14 @@ pub struct Controls {
     pub commands: Vec<(String, String)>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Approval {
     pub id: uuid::Uuid,
     pub title: String,
     pub details: String,
     pub allow: Option<bool>,
     pub deny: Option<bool>,
+    #[serde(skip)]
     pub respond: DecisionPort,
 }
 

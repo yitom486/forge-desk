@@ -62,6 +62,10 @@ fn long_reply_actions_follow_the_last_page_and_open_usage(cx: &mut TestAppContex
             cx.notify();
         });
         w.render_frame(cx);
+        #[cfg(windows)]
+        for button in ["minimize", "maximize", "close"] {
+            assert!(w.find(button).visible());
+        }
         w.click("latest", cx);
     })
     .unwrap();
@@ -200,6 +204,8 @@ fn panels_share_the_workspace_without_changing_the_session(cx: &mut TestAppConte
     });
     step(cx, |desk, w, cx| {
         assert!(w.find("launch").visible());
+        assert!(w.find("file-preview").visible());
+        assert!(w.find("side-panel").bounds().bottom() <= w.find("terminal-dock").bounds().top());
         assert!(
             desk.read(cx)
                 .dock
@@ -207,6 +213,27 @@ fn panels_share_the_workspace_without_changing_the_session(cx: &mut TestAppConte
                 .values()
                 .all(|t| !t.read(cx).running())
         );
+        let term = desk
+            .read(cx)
+            .dock
+            .terminals
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        term.update(cx, |s, cx| s.display_sample(w, cx));
+        w.render_frame(cx);
+        w.press("ctrl-shift-l", cx);
+    });
+    step(cx, |desk, w, cx| {
+        assert!(
+            desk.read(cx)
+                .input
+                .read(cx)
+                .value()
+                .contains("build output")
+        );
+        assert!(desk.read(cx).job.is_none());
         w.click("changes", cx);
     });
     step(cx, |desk, w, cx| {
@@ -234,4 +261,137 @@ fn panels_share_the_workspace_without_changing_the_session(cx: &mut TestAppConte
         assert!(s.dock.terminals.is_empty());
         assert!(s.input.read(cx).value().is_empty());
     });
+}
+
+#[gpui_kit::test]
+fn workspace_shortcuts_drag_and_paste(cx: &mut TestAppContext) {
+    use gpui_kit::{ClipboardItem, Image, ImageFormat, point};
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("sessions.sqlite");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        syntax::install_palette(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db.clone(), Some(tmp.path().to_owned()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.drag(point(px(241.), px(320.)), point(px(310.), px(320.)), cx);
+        w.render_frame(cx);
+        assert!(cx.global::<Preferences>().widths[0].is_some_and(|x| x > 270));
+        w.press("ctrl-b", cx);
+        assert!(!desk.read(cx).sessions_visible(w));
+        w.render_frame(cx);
+        w.press("ctrl-b", cx);
+        assert!(desk.read(cx).sessions_visible(w));
+        w.press("ctrl-shift-b", cx);
+        assert_eq!(desk.read(cx).active_pane(), Some(super::Pane::Files));
+        w.render_frame(cx);
+        let edge = w.find("side-panel").bounds().left();
+        w.drag(
+            point(edge + px(1.), px(355.)),
+            point(edge - px(64.), px(355.)),
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(w.find("side-panel").bounds().left() < edge - px(30.));
+        w.press("ctrl-shift-b", cx);
+        assert_eq!(desk.read(cx).active_pane(), None);
+        w.render_frame(cx);
+        w.click("toggle-sidebar", cx);
+        assert!(!desk.read(cx).sessions_visible(w));
+        w.render_frame(cx);
+        w.click("toggle-sidebar", cx);
+        w.render_frame(cx);
+        w.press("ctrl-`", cx);
+        assert!(desk.read(cx).dock.bottom.is_some());
+        assert!(desk.read(cx).active_pane().is_none());
+        assert!(
+            desk.read(cx)
+                .dock
+                .terminals
+                .values()
+                .all(|t| !t.read(cx).running())
+        );
+        w.render_frame(cx);
+        let bounds = w.find("terminal-dock").bounds();
+        assert_eq!(bounds.bottom(), px(800.));
+        assert!(bounds.top() >= w.find("composer-box").bounds().bottom());
+        w.drag(
+            point(px(700.), bounds.top() + px(1.)),
+            point(px(700.), bounds.top() - px(60.)),
+            cx,
+        );
+        w.render_frame(cx);
+        assert!(w.find("terminal-dock").bounds().top() < bounds.top() - px(30.));
+        w.press("ctrl-`", cx);
+        assert!(desk.read(cx).dock.bottom.is_none());
+        assert!(desk.read(cx).active_pane().is_none());
+        w.render_frame(cx);
+        w.press("ctrl-l", cx);
+        w.render_frame(cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("保留草稿".into()));
+        w.press("ctrl-v", cx);
+        assert_eq!(desk.read(cx).input.read(cx).value().to_string(), "保留草稿");
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(5, 6)
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+        cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(
+            ImageFormat::Png,
+            data.into_inner(),
+        )));
+        w.press("ctrl-v", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(Preferences::load(&db).widths[0].is_some_and(|x| x > 270));
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(desk.read(cx).attachment.is_some());
+        w.click(("detach", 0usize), cx);
+        assert!(desk.read(cx).attachment.is_none());
+        assert_eq!(desk.read(cx).input.read(cx).value().to_string(), "保留草稿");
+        desk.update(cx, |s, cx| {
+            let output = "a\n\n".repeat(90);
+            s.data.turns = std::sync::Arc::new(
+                (0..5)
+                    .map(|ix| turnforge::Turn {
+                        request: format!("turn{ix}"),
+                        input: format!("question {ix}"),
+                        output: output.clone(),
+                        images: vec![],
+                        audio: vec![],
+                    })
+                    .collect(),
+            );
+            s.restore_rows(
+                0,
+                (0..5)
+                    .map(|_| crate::view::AnswerParts::from_source(&output))
+                    .collect(),
+                true,
+            );
+            cx.notify();
+        });
+        w.render_frame(cx);
+        w.click(("turn-marker", 0usize), cx);
+        w.render_frame(cx);
+        assert_eq!(
+            desk.read(cx).transcript_list.logical_scroll_top().item_ix,
+            0
+        );
+        assert!(!desk.read(cx).follows_reply());
+        assert!(desk.read(cx).job.is_none());
+    })
+    .unwrap();
 }

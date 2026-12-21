@@ -63,7 +63,7 @@ impl TabSet {
 }
 
 impl gpui_kit::Global for Library {}
-fn scope(root: &Path) -> String {
+pub(crate) fn scope(root: &Path) -> String {
     format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()))
 }
 
