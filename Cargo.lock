@@ -170,7 +170,9 @@ dependencies = [
 
 [[package]]
 name = "acp-client"
-version = "0.1.0"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2aba026b0fadad6817e32ce979e83532a41e07be4dda773730f8025742aefcb"
 dependencies = [
  "agent-client-protocol",
  "base64 0.23.1",
@@ -2261,7 +2263,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "forge-desk"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 dependencies = [
  "anyhow",
  "directories",
@@ -8309,7 +8311,9 @@ dependencies = [
 
 [[package]]
 name = "turnforge"
-version = "0.1.5"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "770a32d1b097400f92f3738eda13d1f51faa5e6f386b2d993da5c3537fd948a7"
 dependencies = [
  "acp-client",
  "agent-client-protocol",

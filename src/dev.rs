@@ -28,7 +28,11 @@ fn sources(root: &Path) -> io::Result<Stamp> {
     let mut stamp = Stamp::new();
     let turnforge = root.join("../turnforge");
     for dir in [root, &turnforge, &root.join("../acp-client-rs")] {
-        scan(&dir.join("src"), &mut stamp)?;
+        let src = dir.join("src");
+        if dir != root && !src.try_exists()? {
+            continue;
+        }
+        scan(&src, &mut stamp)?;
         for path in [dir.join("Cargo.toml"), dir.join("build.rs")] {
             if path.try_exists()? {
                 scan(&path, &mut stamp)?;
@@ -266,6 +270,16 @@ mod tests {
             Root::new(view, w, cx)
         });
         cx.update(|cx| assert!(super::idle(cx).is_none()));
+    }
+
+    #[test]
+    fn standalone_checkout_watches_its_own_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("forge-desk");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let main = root.join("src/main.rs");
+        fs::write(&main, "fn main() {}").unwrap();
+        assert!(sources(&root).unwrap().contains_key(&main));
     }
 
     #[test]

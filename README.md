@@ -8,7 +8,7 @@ Windows 本地预览统一使用 `cargo build --release --locked` 生成的 `tar
 
 使用带图形桌面的电脑。将 Git 和选用的智能体 CLI 加入 PATH，先在终端确认程序能正常工作。使用 Codex 时可运行 `codex login` 登录。
 
-本地联调时把 `forge-desk`、`turnforge` 和 `acp-client-rs` 放在同一父目录。ForgeDesk 从 `../turnforge` 加载 TurnForge 0.1.5，启用 `native`、`chord` 和默认的 SQLite。TurnForge 从 `../acp-client-rs` 加载 acp-client 0.1.0。修改这两个库后直接重新构建即可，无需发版。用 `cargo tree --locked --prefix none` 可核对这两项的本地路径。
+独立构建只需检出 ForgeDesk。Cargo 从 crates.io 加载 `turnforge 0.1.6`，启用 `native`、`chord` 和默认的 SQLite。TurnForge 依赖 `acp-client 0.1.1`。运行 `cargo tree --locked -i acp-client` 可核对完整依赖链。
 
 使用 rustup 安装 Rust，项目通过 `rust-toolchain.toml` 选用 1.100.1。首次构建需要下载依赖，Linux 还需安装[构建工作流](.github/workflows/forge-desk.yml)列出的开发库，并提供 X11 或 XWayland、图形驱动和中文字体。在 ForgeDesk 仓库根目录执行以下命令。
 
@@ -26,7 +26,7 @@ cargo run --locked -- "$PWD"
 
 在 ForgeDesk 根目录用 PowerShell 7 运行 `.\scripts\dev.ps1`。可加 `-Workspace D:\project\rust\example` 指定初始工作区，或加 `-BuildOnly` 只编译。普通的 `cargo run` 和发布包默认没有监听功能。
 
-开发窗口会监听三个仓库的 `src`、`Cargo.toml` 和 `build.rs`，以及 ForgeDesk 的锁文件与工具链配置、TurnForge 编译时引用的 `README.md`。只在构建 ForgeDesk 的目录运行 Cargo，不在对话选中的其他项目运行。编译失败会保留旧窗口，下次修改再试。可在 `target/debug/forge-desk-dev.log` 查看最近一次构建或重启状态。关闭开发窗口即停止监听。
+开发窗口会监听 ForgeDesk 和存在的同级 TurnForge、acp-client-rs 仓库的 `src`、`Cargo.toml` 和 `build.rs`，以及 ForgeDesk 的锁文件与工具链配置、TurnForge 编译时引用的 `README.md`。使用正式包时，相邻源码修改不会改变依赖，联调可通过 Cargo 的 `[patch.crates-io]` 明确指定本地路径并更新锁文件。只在构建 ForgeDesk 的目录运行 Cargo，不在对话选中的其他项目运行。编译失败会保留旧窗口，下次修改再试。可在 `target/debug/forge-desk-dev.log` 查看最近一次构建或重启状态。关闭开发窗口即停止监听。
 
 这里采用**自动编译、空闲重启**。新进程会打开原工作区和会话，写入权限需要重新确认。窗口内的临时选项、滚动位置不会完整保留。多窗口、任务进行中、等待审批、未处理队列、终端运行中、审查变更或有未备份文字等情况下会等候。无需为重启打开明文草稿备份。
 
@@ -195,7 +195,7 @@ Windows 主窗口把最小化、最大化或还原、关闭按钮放在会话顶
 .\scripts\test-windows.ps1
 ```
 
-使用 Bash 时，从 ForgeDesk 仓库根目录执行以下命令。脚本从同级目录 `../acp-client-rs` 构建 `acp-client 0.1.0` 提供的 `codex-test-server` 和 `acp-test-agent` 两个测试程序，安装到本项目的 `target/test-peer` 下。集成测试仅使用临时工作区，无需真实登录。
+使用 Bash 时，从 ForgeDesk 仓库根目录执行以下命令。脚本从 crates.io 安装 `acp-client 0.1.1` 提供的 `codex-test-server` 和 `acp-test-agent` 到本项目的 `target/test-peer` 下。集成测试仅使用临时工作区，无需真实登录。
 
 ```sh
 bash scripts/build-test-peer.sh
@@ -206,7 +206,7 @@ FORGEDESK_TEST_CODEX="$PWD/target/test-peer/bin/codex-test-server" cargo test --
 
 Windows 设置环境变量时使用 `codex-test-server.exe`。测试会在同一目录寻找 `acp-test-agent.exe`。启用 `ui-tests` 会运行 GPUI 无界面交互测试。
 
-GitHub Actions 在 Windows、macOS 和 Linux 同级检出三个仓库，默认取 TurnForge 的 `master` 和 acp-client-rs 的 `main`。依赖改动须先推送到 CI 可访问的仓库。用仓库变量 `TURNFORGE_REF`、`ACP_CLIENT_REF` 指定配套分支或提交，发布验证建议固定到提交 SHA。工作流记录两项依赖的实际提交，发布构建不启用开发监听。
+GitHub Actions 在 Windows、macOS 和 Linux 上只检出 ForgeDesk，使用锁文件解析正式依赖，另行安装同版测试程序。发布构建不启用开发监听。
 
 尚未提供签名安装包。发布前需分别在干净桌面验证目录选择、真实模型、中文输入、停止任务和重启恢复。
 

@@ -378,8 +378,13 @@ fn workspace_shortcuts_drag_and_paste(cx: &mut TestAppContext) {
         w.render_frame(cx);
         w.press("ctrl-l", cx);
         w.render_frame(cx);
+        let paste = if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        };
         cx.write_to_clipboard(ClipboardItem::new_string("保留草稿".into()));
-        w.press("ctrl-v", cx);
+        w.press(paste, cx);
         assert_eq!(desk.read(cx).input.read(cx).value().to_string(), "保留草稿");
         let mut data = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(5, 6)
@@ -389,7 +394,7 @@ fn workspace_shortcuts_drag_and_paste(cx: &mut TestAppContext) {
             ImageFormat::Png,
             data.into_inner(),
         )));
-        w.press("ctrl-v", cx);
+        w.press(paste, cx);
     })
     .unwrap();
     cx.run_until_parked();

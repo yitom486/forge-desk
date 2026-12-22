@@ -1,20 +1,14 @@
 # ForgeDesk 原生运行时迁移反馈
 
-2026-12-22 · 三仓源码联调
+## ForgeDesk 0.1.0-beta.3 依赖
 
-## 联调基线与发布计划
+[应用清单](../Cargo.toml) 直接依赖 [TurnForge 0.1.6](https://crates.io/crates/turnforge/0.1.6)，由它引入 [acp-client 0.1.1](https://crates.io/crates/acp-client/0.1.1)。[锁文件](../Cargo.lock) 固定两个包的版本和校验值。运行 `cargo tree --locked -i acp-client` 可以核对依赖链。
 
-当前 [Cargo.toml](../Cargo.toml) 从同级目录加载 [TurnForge `93c9b14`](https://github.com/yitom486/turnforge/commit/93c9b14d69096053117222abe5fed1552934d207)，再由 TurnForge 加载 [acp-client `87b90ba`](https://github.com/yitom486/acp-client-rs/commit/87b90baaed73e67744f2fe3383aa1083bfeaf589)。本地路径依赖随检出的源码变化，锁文件中的版本号无法固定 Git 提交。可用 `cargo tree --locked -i acp-client` 核对路径，用各仓库的 `git rev-parse HEAD` 核对提交。
-
-以下版本为建议值，发布前需复查公开 API 兼容性和版本占用情况。
-
-1. **acp-client 0.1.1**。在 acp-client-rs 仓库更新版本和锁文件，验证独立 `stdio` 与全特性测试，执行 `cargo publish --locked --dry-run`。发布后在独立项目验证会话设置、标题和权限接口。
-2. **turnforge 0.1.6**。将客户端依赖切换到 crates.io 的 `=0.1.1`，更新主库与两份原生绑定的锁文件。模拟端单独固定到对应的客户端提交。重跑原生测试和绑定检查，先以 `publish=false` 运行 Cargo release 工作流，验证打包后可独立构建，再按匹配的版本标签发布。
-3. **ForgeDesk 0.1.0-beta.3**。将应用依赖切换到 crates.io 的 `turnforge =0.1.6`，更新锁文件，确认普通构建无需同级源码。测试脚本仍需模拟端。完成三平台构建、Windows 窗口生命周期和旧会话恢复回归后再打桌面包。
+构建和测试只需检出 ForgeDesk。测试脚本从 crates.io 安装同版的模拟程序，放在 `target/test-peer/bin`，无需全局安装。开发时如需联调未发布的代码，可通过本地 Cargo 配置临时覆盖两项依赖。提交发布版本前恢复注册表来源并检查锁文件。
 
 ## 实际接入
 
-ForgeDesk 通过 TurnForge 的 `Agent::start_pooled` 复用会话连接，无连接池时使用 `Agent::start`。Cargo 只直接引用 [turnforge 0.1.5](../Cargo.toml) 作为智能体运行层，并开启 `native`、`chord` 和默认的 SQLite。应用与测试不直接引用 acp-client 或 ACP SDK。两者仍是 TurnForge 的传递依赖。
+ForgeDesk 通过 TurnForge 的 `Agent::start_pooled` 复用会话连接，无连接池时使用 `Agent::start`。Cargo 只直接引用 [turnforge 0.1.6](../Cargo.toml) 作为智能体运行层，并开启 `native`、`chord` 和默认的 SQLite。应用与测试不直接引用 acp-client 或 ACP SDK。两者仍是 TurnForge 的传递依赖。
 
 | 桌面场景 | 当前实现 |
 | --- | --- |
@@ -66,7 +60,7 @@ ForgeDesk 已支持用户主动设置 Git 审查基准，按分组比较前后�
 
 ## 给 TurnForge 的反馈
 
-**P0 发布依赖**　此前发行包验收使用 `turnforge 0.1.5` 和 `acp-client 0.1.0`。当前源码依赖新增的会话控制接口，构建和测试需按上方联调基线准备相邻仓库。
+**P0 发布依赖**　已切换到正式包。桌面 CI 和本地回归使用同一份锁文件。
 
 **P0 旧库验收**　如需跨版本验收，在 [TurnForge v0.1.5](https://github.com/yitom486/turnforge/tree/v0.1.5/validation/forgedesk) 根目录运行 `python3 validation/forgedesk/migration.py --published --legacy-desk <旧版源码目录> <当前源码目录>`。脚本在临时副本中附加 `turnforge_upgrade`，旧版建库和新版重开共用同一组模拟端路径。此专项不访问用户数据库。
 
