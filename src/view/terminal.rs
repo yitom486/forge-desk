@@ -20,6 +20,13 @@ impl vt100::Callbacks for Discarded {
 pub(super) struct ShellChanged;
 impl EventEmitter<ShellChanged> for Terminal {}
 
+#[derive(Default)]
+enum Startup {
+    #[default]
+    Idle,
+    Starting(Vec<u8>),
+}
+
 pub(super) struct Terminal {
     focus: FocusHandle,
     grid: Grid,
@@ -27,6 +34,7 @@ pub(super) struct Terminal {
     ime: Composition,
     wheel: f32,
     shell: Option<Shell>,
+    startup: Startup,
     parser: vt100::Parser<Discarded>,
     pub(super) origin: Option<(WeakEntity<Desk>, Option<String>)>,
     root: PathBuf,
@@ -39,7 +47,10 @@ impl Terminal {
         gpui_kit::open_window(options, cx, move |w, cx| {
             crate::view::theme::watch(w);
             let term = Self::new(root, cx);
-            term.update(cx, |t, _| t.origin = Some((owner, Some(topic))));
+            term.update(cx, |t, cx| {
+                t.origin = Some((owner, Some(topic)));
+                t.activate(w, cx);
+            });
             term
         })
         .detach_and_log_err(cx);
@@ -49,6 +60,7 @@ impl Terminal {
             focus: cx.focus_handle(),
             origin: None,
             shell: None,
+            startup: Startup::Idle,
             root,
             grid: Grid::default(),
             selection: Selection::Idle,
@@ -74,80 +86,134 @@ impl Terminal {
         self.focus.is_focused(w)
     }
     pub(super) fn running(&self) -> bool {
-        self.shell.is_some()
+        self.shell.is_some() || matches!(self.startup, Startup::Starting(_))
     }
-    fn launch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.shell.is_some() {
+    pub(super) fn focus_input(&self, w: &mut Window, cx: &mut App) {
+        self.focus.focus(w, cx);
+    }
+    pub(super) fn activate(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.focus_input(w, cx);
+        if self.running() {
             return;
         }
-        self.notice.clear();
+        self.startup = Startup::Starting(Vec::new());
+        self.notice = "正在启动本机 Shell…".into();
+        let root = self.root.clone();
         let (rows, cols) = self.parser.screen().size();
-        match Shell::start(
-            &self.root,
-            PtySize {
-                rows: rows.get(),
-                cols: cols.get(),
-                ..Default::default()
-            },
-        ) {
-            Ok((shell, mut rx)) => {
-                self.parser = vt100::Parser::new_with_callbacks(rows, cols, 2000, Discarded(0));
-                self.selection = Selection::Idle;
-                self.shell = Some(shell);
-                cx.emit(ShellChanged);
-                self.focus.focus(w, cx);
-                self.output = Some(cx.spawn(async move |this, cx| {
-                    while let Some(chunk) = rx.recv().await {
-                        if this
-                            .update(cx, |s, cx| {
-                                let screen = s.parser.screen();
-                                let before = (screen.alternate_screen(), screen.scrollback_len());
-                                s.parser.callbacks_mut().0 = 0;
-                                for event in std::iter::once(chunk)
-                                    .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(12))
-                                {
-                                    match event {
-                                        Output::Bytes(bytes) => s.parser.process(&bytes),
-                                        Output::ResizeFailed => {
-                                            s.notice = "系统未能调整终端尺寸，请再次缩放窗口".into()
-                                        }
-                                    }
-                                }
-                                let screen = s.parser.screen();
-                                let history = screen.scrollback_len();
-                                if screen.alternate_screen() != before.0 || history < before.1 {
-                                    s.selection = Selection::Idle;
-                                } else {
-                                    s.selection.shift(
-                                        (history - before.1 + s.parser.callbacks().0) as i32,
-                                        history,
-                                    );
-                                }
-                                cx.notify();
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
+        let size = PtySize {
+            rows: rows.get(),
+            cols: cols.get(),
+            ..Default::default()
+        };
+        let launch = cx.background_spawn(async move { Shell::start(&root, size) });
+        self.output = Some(cx.spawn(async move |this, cx| {
+            let (shell, mut rx) = match launch.await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = this.update(cx, |s, cx| s.finish(&format!("无法启动终端 · {e}"), cx));
+                    return;
+                }
+            };
+            if this
+                .update(cx, |s, cx| {
+                    let (rows, cols) = s.parser.screen().size();
+                    if rows.get() != size.rows || cols.get() != size.cols {
+                        shell.resize(PtySize {
+                            rows: rows.get(),
+                            cols: cols.get(),
+                            ..Default::default()
+                        });
+                    }
+                    s.parser = vt100::Parser::new_with_callbacks(rows, cols, 2000, Discarded(0));
+                    s.selection = Selection::Idle;
+                    s.shell = Some(shell);
+                    s.notice.clear();
+                    if let Startup::Starting(input) = std::mem::take(&mut s.startup)
+                        && !input.is_empty()
+                    {
+                        s.send(input, cx);
+                    }
+                    cx.emit(ShellChanged);
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                #[cfg(not(test))]
+                let Some(chunk) = rx.recv().await else { break };
+                // Real PTYs run on OS threads. The deterministic GPUI test scheduler
+                // must observe their output on its own virtual clock.
+                #[cfg(test)]
+                let chunk = match rx.try_recv() {
+                    Ok(chunk) => chunk,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                         cx.background_executor()
                             .timer(Duration::from_millis(16))
                             .await;
+                        continue;
                     }
-                    let _ = this.update(cx, |s, cx| s.finish("终端连接已结束", cx));
-                }));
+                };
+                if this
+                    .update(cx, |s, cx| {
+                        let screen = s.parser.screen();
+                        let before = (screen.alternate_screen(), screen.scrollback_len());
+                        s.parser.callbacks_mut().0 = 0;
+                        for event in std::iter::once(chunk)
+                            .chain(std::iter::from_fn(|| rx.try_recv().ok()).take(12))
+                        {
+                            match event {
+                                Output::Bytes(bytes) => s.parser.process(&bytes),
+                                Output::ResizeFailed => {
+                                    s.notice = "系统未能调整终端尺寸，请再次缩放窗口".into()
+                                }
+                            }
+                        }
+                        let screen = s.parser.screen();
+                        let history = screen.scrollback_len();
+                        if screen.alternate_screen() != before.0 || history < before.1 {
+                            s.selection = Selection::Idle;
+                        } else {
+                            s.selection.shift(
+                                (history - before.1 + s.parser.callbacks().0) as i32,
+                                history,
+                            );
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
             }
-            Err(e) => self.notice = format!("无法启动终端 · {e}"),
-        }
+            let _ = this.update(cx, |s, cx| s.finish("终端连接已结束", cx));
+        }));
+        cx.emit(ShellChanged);
         cx.notify();
     }
     fn finish(&mut self, notice: &str, cx: &mut Context<Self>) {
         self.shell = None;
+        self.startup = Startup::Idle;
         self.ime = Composition::default();
         self.notice = notice.into();
         cx.emit(ShellChanged);
         cx.notify();
     }
     fn send(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if let Startup::Starting(pending) = &mut self.startup {
+            if pending.len() + bytes.len() <= 1024 * 1024 {
+                pending.extend(bytes);
+            } else {
+                self.notice = "启动期间输入过长，请等待终端就绪。".into();
+                cx.notify();
+            }
+            return;
+        }
         if let Some(shell) = &self.shell {
             self.parser.screen_mut().set_scrollback(0);
             self.selection = Selection::Idle;
@@ -222,7 +288,7 @@ impl Terminal {
 }
 impl Render for Terminal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let live = self.shell.is_some();
+        let live = self.running();
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();
         let compact = cols.get() < 80;
@@ -247,6 +313,14 @@ impl Render for Terminal {
                             .truncate()
                             .child(dunce::simplified(&self.root).display().to_string()),
                     )
+                    .when(screen.scrollback() > 0, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(palette().muted))
+                                .child(format!("回滚 {} 行", screen.scrollback())),
+                        )
+                    })
                     .when(live || !screen.contents().is_empty(), |el| {
                         el.child(
                             Button::new("terminal-quote")
@@ -279,7 +353,7 @@ impl Render for Terminal {
                                         "复制当前屏"
                                     })
                                 })
-                                .tooltip("复制选区或可见文本 · Ctrl+Shift+C")
+                                .tooltip("复制 Ctrl+Shift+C · 粘贴 Ctrl+Shift+V")
                                 .on_click(cx.listener(|s, _, w, cx| s.copy(w, cx))),
                         )
                     })
@@ -313,26 +387,45 @@ impl Render for Terminal {
                                 .outline()
                                 .icon(I::Play)
                                 .label("启动本机 Shell")
-                                .on_click(cx.listener(|s, _, w, cx| s.launch(w, cx))),
+                                .on_click(cx.listener(|s, _, w, cx| s.activate(w, cx))),
                         )
                     })
                     .when(matches!(self.origin, Some((_, None))), |bar| {
+                        bar.child(
+                            Button::new("new-terminal")
+                                .small()
+                                .ghost()
+                                .icon(I::Plus)
+                                .tooltip("新建本机终端 · Ctrl+Shift+`")
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    if let Some((owner, None)) = &s.origin {
+                                        let _ =
+                                            owner.update(cx, |desk, cx| desk.new_terminal(w, cx));
+                                    }
+                                })),
+                        )
+                    })
+                    .when(self.origin.is_some(), |bar| {
                         bar.child(
                             Button::new("expand-terminal")
                                 .small()
                                 .ghost()
                                 .icon(I::WindowMaximize)
-                                .tooltip("打开新的独立终端")
+                                .tooltip(format!("打开独立终端 · 当前 {cols} × {rows}"))
                                 .on_click(cx.listener(|s, _, _, cx| {
-                                    if let Some((owner, _)) = &s.origin
+                                    if let Some((owner, original_topic)) = &s.origin
                                         && let Some(desk) = owner.upgrade()
                                     {
-                                        let topic = desk.read(cx).selected.clone();
+                                        let topic = original_topic
+                                            .clone()
+                                            .unwrap_or_else(|| desk.read(cx).selected.clone());
                                         Self::open(s.root.clone(), owner.clone(), topic, cx);
                                     }
                                 })),
                         )
-                        .child(
+                    })
+                    .when(matches!(self.origin, Some((_, None))), |bar| {
+                        bar.child(
                             Button::new("hide-terminal")
                                 .small()
                                 .ghost()
@@ -347,28 +440,15 @@ impl Render for Terminal {
                         )
                     }),
             )
-            .child(
-                div()
-                    .text_color(rgb(palette().accent))
-                    .text_size(px(12.))
-                    .child("本机权限 · 不受智能体沙箱限制。隐藏面板不会结束终端。"),
-            )
             .child(self.surface(cx))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette().muted))
-                    .child(if self.notice.is_empty() {
-                        let hint = if selected {
-                            "Ctrl+Shift+C 复制选区"
-                        } else {
-                            "Ctrl+Shift+V 粘贴"
-                        };
-                        format!("{cols} × {rows} · 回滚 {} 行 · {hint}", screen.scrollback())
-                    } else {
-                        self.notice.clone()
-                    }),
-            )
+            .when(!self.notice.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette().muted))
+                        .child(self.notice.clone()),
+                )
+            })
     }
 }
 #[cfg(all(test, feature = "ui-tests"))]
@@ -444,6 +524,7 @@ mod tests {
             assert!(!w.has_active_dialog(cx));
         })
         .unwrap();
+        cx.run_until_parked();
         let start = std::time::Instant::now();
         while !std::fs::read_to_string(tmp.path().join("accepted.txt"))
             .is_ok_and(|s| s.trim() == "YES")

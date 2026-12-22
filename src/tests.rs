@@ -379,7 +379,8 @@ fn streaming_actions_move_with_follow_mode(cx: &mut gpui_kit::TestAppContext) {
             cx.notify();
         });
         w.render_frame(cx);
-        assert!(w.find("stream-follow").visible());
+        assert!(w.try_find("stream-follow").is_none());
+        assert!(desk.read(cx).follows_reply());
         desk.update(cx, |s, cx| {
             s.append_reply(&text, cx);
             assert_eq!(s.progress_label(), "正在回复");
@@ -395,14 +396,22 @@ fn streaming_actions_move_with_follow_mode(cx: &mut gpui_kit::TestAppContext) {
         w.render_frame(cx);
         w.click(("copy", 0usize), cx);
         assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), text);
-        w.click("stream-follow", cx);
-        w.render_frame(cx);
-        assert!(w.find("stream-resume").visible());
         assert!(w.try_find("stream-follow").is_none());
-        w.click("stream-resume", cx);
+        w.click("session-actions", cx);
         w.render_frame(cx);
-        assert!(w.find("stream-follow").visible());
-        assert!(w.try_find("stream-resume").is_none());
+        assert!(w.find("popup-menu").visible());
+        w.press("down", cx); // Copy conversation
+        w.press("down", cx); // Pause follow
+        w.press("enter", cx);
+        assert!(!desk.read(cx).follows_reply());
+        w.render_frame(cx);
+        assert!(w.find("latest").visible());
+        assert!(w.try_find("stream-follow").is_none());
+        w.click("latest", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("stream-follow").is_none());
+        assert!(desk.read(cx).follows_reply());
+        assert!(w.try_find("latest").is_none());
 
         // Settle a long reply first, then take over during the next wrap.
         cx.set_reduce_motion(true);
@@ -429,6 +438,7 @@ fn streaming_actions_move_with_follow_mode(cx: &mut gpui_kit::TestAppContext) {
             !list.is_following_tail(),
             "the viewport should still be catching up"
         );
+        assert!(w.try_find("latest").is_none());
         use gpui_kit::{InputEvent, MouseMoveEvent, ScrollDelta, ScrollEvent, point};
         let position = list.viewport_bounds().center();
         w.dispatch_event(
@@ -454,6 +464,8 @@ fn streaming_actions_move_with_follow_mode(cx: &mut gpui_kit::TestAppContext) {
         w.render_frame(cx);
         assert!(!desk.read(cx).follows_reply());
         let anchor = list.logical_scroll_top();
+        let before = w.find("latest").bounds();
+        assert!(w.try_find("stream-resume").is_none());
         desk.update(cx, |s, cx| {
             s.append_reply("\n\n继续输出时不抢回阅读位置", cx);
             s.notify_timeline(cx);
@@ -462,9 +474,46 @@ fn streaming_actions_move_with_follow_mode(cx: &mut gpui_kit::TestAppContext) {
         w.simulate_next_frame(cx);
         w.render_frame(cx);
         assert_eq!(list.logical_scroll_top(), anchor);
-        assert!(w.find("stream-resume").visible());
+        assert_eq!(w.find("latest").bounds(), before);
+        cx.set_reduce_motion(true);
+        w.click("latest", cx);
+        w.render_frame(cx);
+        assert!(desk.read(cx).follows_reply());
+        assert!(w.try_find("latest").is_none());
     })
     .unwrap();
+    cx.run_until_parked();
+
+    // render_frame forces a full refresh. Draw normally to check cached panes.
+    let renders = cx.update(|cx| desk.read(cx).views.header.read(cx).renders);
+    for dy in [100., -500.] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            use gpui_kit::{InputEvent, ScrollDelta, ScrollEvent, point};
+            let position = desk.read(cx).transcript_list.viewport_bounds().center();
+            w.dispatch_event(
+                ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            w.simulate_next_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            assert_eq!(desk.read(cx).follows_reply(), dy < 0.);
+            assert_eq!(w.try_find("latest").is_some(), dy > 0.);
+            assert_eq!(desk.read(cx).views.header.read(cx).renders, renders);
+        })
+        .unwrap();
+    }
 }
 
 #[cfg(feature = "ui-tests")]
@@ -1655,4 +1704,177 @@ fn background_task_list_discovers_and_approves_after_reopening(cx: &mut gpui_kit
     .unwrap();
     let log = fs::read_to_string(tmp.path().join("events")).unwrap();
     assert_eq!(log.matches("answer").count(), 1);
+}
+
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires local Codex test peer"]
+fn closing_desk_hands_off_live_turn_without_resubmitting(cx: &mut gpui_kit::TestAppContext) {
+    use crate::{Desk, Library, Preferences, view::Tasks};
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("mode"), "desk-read").unwrap();
+    let ws = Workspace::open(tmp.path()).unwrap();
+    let db = ws.root.join("sessions.sqlite");
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+    });
+    let mut desks = Vec::new();
+    for _ in 0..2 {
+        let mut desk = None;
+        let handle = cx.open_window(size(px(1050.), px(720.)), |w, cx| {
+            let view = cx.new(|cx| Desk::new(db.clone(), Some(ws.root.clone()), w, cx));
+            desk = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        desks.push((handle, desk.unwrap()));
+        cx.run_until_parked();
+    }
+    let (source, desk) = desks.remove(0);
+    let (target, destination) = desks.remove(0);
+    cx.update_window(source.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| s.select("live".to_owned(), w, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut req = stream_request(&ws);
+    req.db = db;
+    req.key = ws.key("live");
+    req.input = "hold".into();
+    let (job, mut events) = Job::start(req).unwrap();
+    let mut text = String::new();
+    wait_for(|| {
+        text.push_str(&job.progress().text);
+        text == "ready" || job.done()
+    });
+    assert!(!job.done());
+    // Feed actual notifications from the OS peer on GPUI's deterministic test thread.
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    cx.update_window(source.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| {
+            s.job = Some(job);
+            s.report_id = "same-request".into();
+            s.question = "hold".into();
+            s.task_serial = s.track(cx);
+            s.start_reply(false);
+            s.append_reply(&text, cx);
+            s.watch_turn(s.current_session_key().unwrap(), s.task_serial, rx, cx);
+            s.input
+                .update(cx, |i, cx| i.set_value("draft for live", w, cx));
+            s.agent_write = true;
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(source.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| {
+            assert_eq!(s.prepare_close(cx), crate::view::CloseAction::Close)
+        });
+        w.remove_window();
+    })
+    .unwrap();
+    drop(desk);
+    cx.run_until_parked();
+    while events.try_recv().is_ok() {
+        tx.try_send(()).unwrap();
+    }
+    cx.run_until_parked();
+    cx.update_window(target.into(), |_, w, cx| {
+        assert_eq!(
+            cx.global::<Tasks>().active(&ws.root, "live").unwrap().0,
+            target.into()
+        );
+        destination.update(cx, |s, cx| {
+            s.select("live".into(), w, cx);
+            assert_eq!(s.report_id, "same-request");
+            assert_eq!(s.input.read(cx).value().as_ref(), "draft for live");
+            assert!(!s.agent_write && !s.write && s.queue.paused);
+            assert!(!s.job.as_ref().unwrap().done());
+            assert_eq!(s.partial, "ready");
+            assert!(!s.request_close(w, cx));
+            assert!(!s.request_close(w, cx));
+        });
+        w.render_frame(cx);
+        w.click("close-stay", cx);
+        w.render_frame(cx);
+        destination.update(cx, |s, cx| {
+            assert!(!s.cancelling);
+            assert!(!s.request_close(w, cx));
+        });
+        w.render_frame(cx);
+        w.click("close-stop", cx);
+        assert!(destination.read(cx).cancelling);
+        wait_for(|| destination.read(cx).job.as_ref().unwrap().done());
+    })
+    .unwrap();
+    drop(tx);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(destination.read(cx).job.is_none());
+        assert!(cx.windows().is_empty());
+        assert!(cx.global::<Tasks>().active(&ws.root, "live").is_none());
+    });
+}
+
+// Invoked only by the isolated Windows lifecycle probe. No user data or CLI is opened.
+#[cfg(all(windows, feature = "ui-tests"))]
+#[test]
+fn native_desktop_host() {
+    let Some(root) = std::env::var_os("FORGEDESK_PROBE_ROOT") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let project = std::env::var_os("FORGEDESK_PROBE_PROJECT").map(std::path::PathBuf::from);
+    crate::run_desktop(
+        root.join("sessions.sqlite"),
+        project,
+        None,
+        crate::instance::Launch::Normal,
+        false,
+    )
+    .unwrap();
+}
+
+#[cfg(all(windows, feature = "ui-tests"))]
+#[test]
+fn native_approval_preview() {
+    use crate::{Desk, Library, Preferences, Workspace, view::Tasks};
+    use gpui_kit::AppContext;
+    let Some(root) = std::env::var_os("FORGEDESK_PROBE_ROOT") else {
+        return;
+    };
+    let base = std::path::PathBuf::from(root);
+    let db = base.join("sessions.sqlite");
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Library::default());
+        cx.set_global(Tasks::default());
+        crate::view::theme::install(cx);
+        cx.on_window_closed(|cx,_| cx.quit()).detach();
+        gpui_kit::open_window(crate::window_options("ForgeDesk", cx),cx,move |w,cx| {
+            cx.new(|cx| {
+                let mut desk = Desk::new(db,None,w,cx);
+                desk.workspace = Some(Workspace::open(&base).unwrap());
+                desk.selected = "preview~tf~antigravity".into();
+                let details = serde_json::json!({
+                    "sessionId":"sample", "toolCall":{"toolCallId":"demo","name":"run_command",
+                        "rawInput":{"CommandLine":"Get-ChildItem -Recurse -File -Path Cargo.toml, src, docs, examples | Select-Object FullName, Length",
+                            "Cwd":"D:\\rustProject\\forge-desk", "Justification":"查看项目文件列表和大小"}}
+                });
+                desk.agents.approval = Some(crate::interaction::Approval {
+                    id: uuid::Uuid::new_v4(), title:"run_command".into(),
+                    details: serde_json::to_string_pretty(&details).unwrap(),
+                    allow: Some(true), deny: Some(false),
+                    review: Default::default(), respond: Default::default(),
+                });
+                desk
+            })
+        }).detach();
+    });
 }

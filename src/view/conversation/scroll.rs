@@ -97,6 +97,7 @@ pub(in crate::view) struct Navigation {
     pub(super) new_content: bool,
     last_scroll_at: Option<Instant>,
     quiet_task: Option<Task<()>>,
+    sync_pending: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 // Keep the same logical follow state while the list briefly holds its
@@ -107,24 +108,53 @@ enum TailMotion {
     Native,
     Tracking {
         last: Instant,
-        speed: f32,
+        flow: TailFlow,
     },
 }
 
-// Exact critically damped response to a moving target. Carry speed across
-// consecutive wraps, but never overshoot if Markdown shrinks on reflow.
-fn advance(distance: f32, speed: f32, dt: f32) -> (f32, f32) {
-    const OMEGA: f32 = 42.;
-    let decay = (-OMEGA * dt).exp();
-    let slope = OMEGA * distance - speed;
-    let left = (distance + slope * dt) * decay;
-    if left <= 1. {
-        return (distance, 0.);
+#[derive(Default)]
+struct TailFlow {
+    speed: f32,
+    gap: f32,
+    quiet: f32,
+    cadence: f32,
+}
+
+impl TailFlow {
+    // Measure growth in laid-out pixels, independent of token batching. Repeated
+    // wraps share one velocity; isolated rows and the final stop settle faster.
+    fn advance(&mut self, distance: f32, dt: f32) -> f32 {
+        self.quiet += dt;
+        if distance > self.gap + 1. {
+            if self.gap > 0. {
+                self.cadence = if self.cadence == 0. {
+                    self.quiet
+                } else {
+                    self.cadence * 0.75 + self.quiet * 0.25
+                };
+            }
+            self.quiet = 0.;
+        }
+        let omega = if self.cadence > 0. {
+            let smooth = self.cadence.recip().clamp(12., 18.);
+            let settling = ((self.quiet - self.cadence * 1.4) / 0.08).clamp(0., 1.);
+            smooth + (30. - smooth) * settling
+        } else {
+            30.
+        };
+        // Bound delay on a burst (table, large paste) without slowing plain text.
+        let omega = omega.max((distance / 5.).min(42.));
+        let decay = (-omega * dt).exp();
+        let slope = omega * distance - self.speed;
+        let left = (distance + slope * dt) * decay;
+        if left <= 1. {
+            *self = Self::default();
+            return distance;
+        }
+        self.gap = left.min(distance);
+        self.speed = ((self.speed + omega * slope * dt) * decay).max(0.);
+        distance - self.gap
     }
-    (
-        (distance - left).max(0.),
-        ((speed + OMEGA * slope * dt) * decay).max(0.),
-    )
 }
 
 struct Return {
@@ -216,6 +246,7 @@ impl Navigation {
         self.return_frame_scheduled = Default::default();
         self.last_scroll_at = None;
         self.quiet_task = None;
+        self.sync_pending = Default::default();
     }
 
     pub(crate) fn is_scroll_active(&self, list: &ListState) -> bool {
@@ -292,7 +323,18 @@ impl Desk {
         self.reading.navigation.following(&self.transcript_list)
     }
 
-    pub(super) fn pause_reply_follow(&mut self) {
+    // Bookmarks represent the user's destination, even between the last
+    // wheel event / "latest" click and the layout which engages tail mode.
+    pub(crate) fn remember_tail(&self) -> bool {
+        let list = &self.transcript_list;
+        self.follows_reply()
+            || self.reading.navigation.returning.is_some()
+            || (list.viewport_bounds().size.height > px(0.)
+                && list.scroll_px_offset_for_scrollbar().y < px(0.)
+                && remaining(list) <= px(1.))
+    }
+
+    pub(in crate::view) fn pause_reply_follow(&mut self) {
         self.reading.navigation.tail = TailMotion::Native;
         self.transcript_list.set_follow_mode(FollowMode::Normal);
     }
@@ -329,7 +371,7 @@ impl Desk {
             list.pause_following_tail();
             nav.tail = TailMotion::Tracking {
                 last: Instant::now(),
-                speed: 0.,
+                flow: TailFlow::default(),
             };
         }
         if matches!(nav.tail, TailMotion::Tracking { .. }) {
@@ -339,7 +381,7 @@ impl Desk {
 
     pub(super) fn tick_tail(&mut self, window: &Window, cx: &App) -> bool {
         let list = &self.transcript_list;
-        let TailMotion::Tracking { last, speed } =
+        let TailMotion::Tracking { last, mut flow } =
             std::mem::take(&mut self.reading.navigation.tail)
         else {
             return false;
@@ -364,13 +406,11 @@ impl Desk {
         // Bound the trailing gap inside the list's 300 px overdraw. Use the
         // full change in height to accelerate through successive code blocks.
         let max_gap = px(240.).min(list.viewport_bounds().size.height * 0.5);
-        let (step, speed) = advance(
-            distance.as_f32(),
-            speed,
-            now.duration_since(last).as_secs_f32(),
-        );
-        list.scroll_by(px(step).max(distance - max_gap));
-        self.reading.navigation.tail = TailMotion::Tracking { last: now, speed };
+        let delta = px(flow.advance(distance.as_f32(), now.duration_since(last).as_secs_f32()))
+            .max(distance - max_gap);
+        list.scroll_by(delta);
+        flow.gap = (distance - delta).as_f32();
+        self.reading.navigation.tail = TailMotion::Tracking { last: now, flow };
         true
     }
 
@@ -391,28 +431,49 @@ impl Desk {
         // ListState is borrowed by its wheel callback, so inspect it only
         // after layout has had a chance to re-engage tail following.
         let refresh = desk.update(cx, |s, cx| {
+            s.reading.flight = None;
             s.reading.navigation.note_scroll();
-            // Arm a quiet-window wake so any background work deferred during active scrolling
-            // (cross-window reloads or disk draft backups) flushes once scrolling settles.
-            s.reading.navigation.quiet_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(SCROLL_QUIET_WINDOW).await;
-                let _ = this.update(cx, |s, cx| {
-                    s.reading.navigation.quiet_task = None;
-                    s.save_position(false, cx);
-                    s.flush_deferred_after_scroll(cx);
-                });
-            }));
-            s.job.is_some()
-                || s.data.turns.len() > 1
-                || s.data.oldest_cursor.is_some()
-                || s.reading.finish_after_drain.is_some()
+            let nav = &mut s.reading.navigation;
+            if nav.quiet_task.is_none() {
+                nav.quiet_task = Some(cx.spawn(async move |this, cx| {
+                    let mut wait = SCROLL_QUIET_WINDOW;
+                    loop {
+                        cx.background_executor().timer(wait).await;
+                        let Ok(Some(next)) = this.update(cx, |s, cx| {
+                            let nav = &mut s.reading.navigation;
+                            if let Some(remaining) = nav
+                                .last_scroll_at
+                                .and_then(|at| SCROLL_QUIET_WINDOW.checked_sub(at.elapsed()))
+                                && !remaining.is_zero()
+                            {
+                                return Some(remaining);
+                            }
+                            nav.quiet_task = None;
+                            s.save_position(false, cx);
+                            s.flush_deferred_after_scroll(cx);
+                            None
+                        }) else {
+                            break;
+                        };
+                        wait = next;
+                    }
+                }));
+            }
+            let pending = nav.sync_pending.clone();
+            (!pending.replace(true)).then_some(pending)
         });
-        if !matches!(refresh, Ok(true)) {
-            return;
-        }
+        let Ok(Some(pending)) = refresh else { return };
         let desk = desk.clone();
         window.on_next_frame(move |_, cx| {
+            pending.set(false);
             let _ = desk.update(cx, |s, cx| {
+                if !std::rc::Rc::ptr_eq(&pending, &s.reading.navigation.sync_pending) {
+                    return;
+                }
+                let prev = (
+                    s.reading.navigation.follow,
+                    s.reading.navigation.new_content,
+                );
                 s.reading.navigation.sync_from_list(&s.transcript_list);
                 if !s.follows_reply()
                     && s.transcript_list.logical_scroll_top().item_ix == 0
@@ -421,13 +482,33 @@ impl Desk {
                 {
                     s.load_older_turns(crate::store::OLDER_PAGE_TURNS, cx);
                 }
-                s.notify_timeline(cx);
+                if prev
+                    != (
+                        s.reading.navigation.follow,
+                        s.reading.navigation.new_content,
+                    )
+                {
+                    s.notify_timeline(cx);
+                }
             });
         });
     }
 
-    pub(in crate::view) fn has_content_below(&self) -> bool {
-        self.reading.navigation.new_content && remaining(&self.transcript_list) > px(1.)
+    pub(super) fn jump_action(&self) -> Option<JumpAction> {
+        let nav = &self.reading.navigation;
+        let list = &self.transcript_list;
+        if nav.returning.is_some() || self.follows_reply() || list.item_count() == 0 {
+            return None;
+        }
+        if remaining(list) > px(1.) {
+            return Some(if nav.new_content {
+                JumpAction::Unread
+            } else {
+                JumpAction::Latest
+            });
+        }
+        // Explicit pause uses Normal mode even if the entire reply still fits.
+        (self.job.is_some() || self.data.background.is_some()).then_some(JumpAction::Resume)
     }
 
     pub(in crate::view) fn show_row(&mut self, row: usize) {
@@ -484,29 +565,6 @@ impl Desk {
             self.reading.navigation.new_content = false;
         }
         self.notify_timeline(cx);
-    }
-
-    pub(in crate::view) fn new_content_below(&self, window: &Window, cx: &Context<Self>) -> bool {
-        if !self.reading.navigation.new_content {
-            return false;
-        }
-        // The toolbar renders before the variable-height rows are measured.
-        // Check once after layout in case a single delta crossed the viewport edge.
-        let below = remaining(&self.transcript_list) > px(1.);
-        let desk = cx.weak_entity();
-        window.on_next_frame(move |_, cx| {
-            let Some(desk) = desk.upgrade() else { return };
-            let changed = {
-                let state = desk.read(cx);
-                state.reading.navigation.new_content
-                    && (state.transcript_list.is_following_tail()
-                        || (remaining(&state.transcript_list) > px(1.)) != below)
-            };
-            if changed {
-                desk.update(cx, |s, cx| s.notify_header(cx));
-            }
-        });
-        below
     }
 
     fn schedule_return_frame(&self, window: &mut Window, cx: &Context<Self>) {
@@ -632,27 +690,58 @@ mod tests {
     fn one_wrapped_line_glides_to_rest_across_refresh_rates() {
         for hz in [60, 90, 120, 144] {
             let mut left = 24.;
-            let mut speed = 0.;
+            let mut flow = super::TailFlow::default();
             for i in 0..hz / 5 {
-                let (delta, velocity) = super::advance(left, speed, 1. / hz as f32);
+                let delta = flow.advance(left, 1. / hz as f32);
                 assert!((0.0..=left).contains(&delta));
                 if i == 0 {
                     assert!(delta > 0. && delta < 6.);
                 }
                 left -= delta;
-                speed = velocity;
             }
-            assert_eq!((left, speed), (0., 0.));
+            assert_eq!((left, flow.speed), (0., 0.));
         }
     }
 
     #[test]
     fn overlapping_wraps_preserve_velocity_without_overshooting_a_shrinking_row() {
-        let (first, speed) = super::advance(24., 0., 0.016);
-        let (next, speed) = super::advance(48. - first, speed, 0.016);
+        let mut flow = super::TailFlow::default();
+        let first = flow.advance(24., 0.016);
+        let next = flow.advance(48. - first, 0.016);
         assert!(next > first && next < 48. - first);
-        assert_eq!(super::advance(2., speed, 0.016), (2., 0.));
-        assert_eq!(super::advance(60., 0., 1.), (60., 0.));
+        assert_eq!(flow.advance(2., 0.016), 2.);
+        assert_eq!(flow.advance(60., 1.), 60.);
+    }
+
+    #[test]
+    fn continuous_wraps_keep_velocity_even_and_stop_at_the_tail() {
+        for hz in [60, 90, 120, 144] {
+            let dt = 1. / hz as f32;
+            let mut flow = super::TailFlow::default();
+            let mut gap = 0.;
+            let mut speeds = Vec::new();
+            for frame in 0..hz * 3 {
+                // 15 visual lines/s, including frames with no new line.
+                if frame == 0 || frame * 15 / hz != (frame - 1) * 15 / hz {
+                    gap += 24.;
+                }
+                let delta = flow.advance(gap, dt);
+                gap -= delta;
+                assert!((0. ..=80.).contains(&gap));
+                if frame >= hz {
+                    speeds.push(delta / dt);
+                }
+            }
+            let rms = (speeds.iter().map(|v| (v - 360.).powi(2)).sum::<f32>()
+                / speeds.len() as f32)
+                .sqrt();
+            eprintln!("{hz} Hz: RMS deviation {:.1} px/s", rms);
+            assert!(rms < 36., "{hz} Hz: {rms}");
+            for _ in 0..hz / 3 {
+                gap -= flow.advance(gap, dt);
+            }
+            assert_eq!(gap, 0.);
+        }
     }
 
     #[test]
@@ -663,7 +752,10 @@ mod tests {
         let mut nav = Navigation {
             tail: super::TailMotion::Tracking {
                 last: std::time::Instant::now(),
-                speed: 42.,
+                flow: super::TailFlow {
+                    speed: 42.,
+                    ..Default::default()
+                },
             },
             ..Default::default()
         };

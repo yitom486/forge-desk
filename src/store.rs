@@ -7,7 +7,7 @@ use std::{
 use turnforge::{Channel, Harness, Key, Turn};
 use uuid::Uuid;
 
-pub fn database() -> Result<PathBuf> {
+pub fn database_path() -> Result<PathBuf> {
     let dirs = directories::ProjectDirs::from("dev", "TurnForge", "ForgeDesk")
         .context("找不到用户数据目录")?;
     let root = dirs.data_local_dir();
@@ -17,9 +17,7 @@ pub fn database() -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     }
-    let db = root.join("sessions.sqlite");
-    Harness::open(&db)?;
-    Ok(db)
+    Ok(root.join("sessions.sqlite"))
 }
 
 pub fn fresh_id() -> String {
@@ -139,6 +137,29 @@ pub struct Snapshot {
     pub oldest_cursor: Option<i64>,
     pub pending: bool,
     pub(crate) background: Option<crate::worker::Active>,
+}
+
+impl Snapshot {
+    pub(crate) fn set_title(&mut self, topic: &str, title: &str, question: &str) {
+        let text = if title.is_empty() {
+            self.turns.first().map_or(question, |turn| &turn.input)
+        } else {
+            title
+        };
+        let text = text
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("新会话")
+            .chars()
+            .take(45)
+            .collect();
+        if let Some(row) = self.sessions.iter_mut().find(|row| row.0 == topic) {
+            row.1 = text;
+        } else {
+            self.sessions.insert(0, (topic.into(), text));
+        }
+    }
 }
 
 // Inspect one existing receipt without exposing its output to observer windows.

@@ -28,12 +28,12 @@ impl Desk {
                     .gap_3()
                     .child(
                         Button::new("workspace-back")
+                            .track_focus(&self.navigation_focus)
                             .ghost()
                             .icon(I::ArrowLeft)
                             .label("返回对话")
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.workspace_panel = false;
-                                cx.notify();
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                s.dismiss_escape_layer(state::EscapeLayer::WorkspacePanel, w, cx)
                             })),
                     )
                     .child(div().flex_1())
@@ -259,6 +259,21 @@ impl Desk {
                 "记住最近 8 个项目，启动时打开上次项目",
                 prefs.remember,
             ),
+            (
+                "restore-layout",
+                "启动时恢复会话窗口与位置（需记住最近项目）",
+                prefs.restore_windows,
+            ),
+            (
+                "smooth-wheel",
+                "平滑滚轮滚动（跟随系统减少动态效果）",
+                !prefs.direct_wheel,
+            ),
+            (
+                "notifications",
+                "后台会话系统通知",
+                !prefs.mute_notifications,
+            ),
             ("split", "默认并排查看 Git 变更", prefs.split_diff),
             (
                 "available",
@@ -269,6 +284,7 @@ impl Desk {
             panel = panel.child(
                 h_flex().justify_between().child(name).child(
                     Button::new(id)
+                        .disabled(id == "restore-layout" && !prefs.remember)
                         .small()
                         .outline()
                         .w(px(76.))
@@ -278,11 +294,17 @@ impl Desk {
                             s.update_preferences(cx, |p| {
                                 let flag = match id {
                                     "remember" => &mut p.remember,
+                                    "restore-layout" => &mut p.restore_windows,
+                                    "smooth-wheel" => &mut p.direct_wheel,
+                                    "notifications" => &mut p.mute_notifications,
                                     "split" => &mut p.split_diff,
                                     _ => &mut p.installed_only,
                                 };
                                 *flag = !*flag;
-                            })
+                            });
+                            if id == "restore-layout" {
+                                placement::schedule(&s.db, cx);
+                            }
                         })),
                 ),
             );

@@ -117,6 +117,7 @@ pub(super) fn present(feed: &Feed, request: Interaction) {
                 allow: (can_allow && details.is_some()).then_some(true),
                 deny: can_reject.then_some(false),
                 details: details.unwrap_or_else(|| "请求无法完整显示，请拒绝。".into()),
+                review: Default::default(),
                 respond: DecisionPort::Local(reply),
             }));
             return;

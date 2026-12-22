@@ -183,12 +183,6 @@ impl Render for ComposerView {
 struct HeaderDigest {
     transcript_visible: bool,
     has_content: bool,
-    can_find: bool,
-    last_turn_start_visible: bool,
-    latest_visible: bool,
-    new_content_below: bool,
-    tool_count: usize,
-    tool_running: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,12 +264,6 @@ impl Desk {
         HeaderDigest {
             transcript_visible: self.transcript_visible(),
             has_content: !self.data.turns.is_empty() || !self.question.is_empty(),
-            can_find: self.can_find(),
-            last_turn_start_visible: self.show_last_turn_start(),
-            latest_visible: self.transcript_visible() && self.transcript_list.item_count() > 0,
-            new_content_below: self.has_content_below(),
-            tool_count: self.report.omitted + self.report.steps.len(),
-            tool_running: self.report.running_tools().is_some(),
         }
     }
 
@@ -564,8 +552,7 @@ mod tests {
         assert_eq!(c4.header, c4_open.header);
         assert_eq!(c4.side_panel, c4_open.side_panel);
 
-        // 5. Tool step update while Files is open: Header badge + Timeline update,
-        //    while Sidebar and Files SidePanel stay cached.
+        // Tool counts are read on menu open. Only the timeline changes here.
         cx.update_window(handle.into(), |_, _, cx| {
             desk.update(cx, |s, cx| {
                 s.report.merge(
@@ -582,7 +569,7 @@ mod tests {
         draw_frame(handle, cx);
         let c5 = cx.update(|cx| counts(&desk, cx));
         assert_eq!(c5.timeline, c4.timeline + 1);
-        assert_eq!(c5.header, c4.header + 1);
+        assert_eq!(c5.header, c4.header);
         assert_eq!(c5.sidebar, c4.sidebar);
         assert_eq!(c5.side_panel, c4.side_panel);
 
@@ -610,7 +597,7 @@ mod tests {
         draw_frame(handle, cx);
         let c6 = cx.update(|cx| counts(&desk, cx));
         assert_eq!(c6.timeline, c6_base.timeline + 1);
-        assert_eq!(c6.header, c6_base.header + 1);
+        assert_eq!(c6.header, c6_base.header);
         assert_eq!(c6.side_panel, c6_base.side_panel + 1);
         assert_eq!(c6.sidebar, c6_base.sidebar);
 

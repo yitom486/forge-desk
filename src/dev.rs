@@ -113,7 +113,7 @@ fn idle(cx: &mut App) -> Option<Resume> {
 
 fn restart(next: &Path, resume: Resume) -> io::Result<()> {
     let mut cmd = quiet(next);
-    cmd.arg("--dev-watch");
+    cmd.arg("--dev-restart");
     if let Some((root, topic)) = resume.0 {
         cmd.arg(root).arg(topic);
     }

@@ -1,4 +1,5 @@
 mod center;
+mod notifications;
 use super::*;
 use crate::agent::{Phase, TurnObserver};
 use std::{collections::VecDeque, time::Instant};
@@ -63,7 +64,7 @@ impl TaskFilter {
     }
 }
 
-// Shared metadata only. Never retain the job, prompt, output or interaction handles.
+// A weak route to the current owner must never retain a job, prompt or interaction handle.
 #[derive(Clone)]
 struct Info {
     number: usize,
@@ -93,6 +94,7 @@ impl Info {
     }
 }
 struct Running {
+    desk: WeakEntity<Desk>,
     info: Info,
     observer: TurnObserver,
     window: AnyWindowHandle,
@@ -113,6 +115,8 @@ impl Tasks {
     // Discovery requests metadata only. Never fetch transcripts, card contents
     // or form answers on behalf of a task list.
     pub(crate) fn watch_detached(db: PathBuf, cx: &mut App) {
+        #[cfg(windows)]
+        notifications::install(cx);
         let executor = cx.background_executor().clone();
         cx.spawn(async move |cx| {
             loop {
@@ -146,7 +150,7 @@ impl Tasks {
                     .await;
                 if next != previous {
                     cx.update(|cx| {
-                        cx.update_global::<Tasks, _>(|tasks, _| tasks.reconcile(&next, ended))
+                        cx.update_global::<Tasks, _>(|tasks, cx| tasks.reconcile(&next, ended, cx))
                     });
                 }
                 executor
@@ -161,16 +165,17 @@ impl Tasks {
         .detach()
     }
 
-    pub(crate) fn register(&mut self, meta: worker::Summary) {
+    pub(crate) fn register(&mut self, meta: worker::Summary, cx: &mut App) {
         if !self.remote.iter().any(|r| r.meta.id == meta.id) {
-            self.reconcile(&[meta], Vec::new());
+            self.reconcile(&[meta], Vec::new(), cx);
         }
     }
 
-    fn reconcile(&mut self, live: &[worker::Summary], ended: Vec<(String, Phase)>) {
+    fn reconcile(&mut self, live: &[worker::Summary], ended: Vec<(String, Phase)>, cx: &mut App) {
         for (request, phase) in ended {
             if let Some(ix) = self.remote.iter().position(|r| r.info.request == request) {
                 let row = self.remote.remove(ix);
+                Self::alert(Some(row.info.number), phase, cx);
                 self.remember(Record {
                     info: row.info,
                     phase,
@@ -187,6 +192,9 @@ impl Tasks {
                 worker::Status::Running => Phase::Executing,
             };
             if let Some(r) = self.remote.iter_mut().find(|r| r.info.request == request) {
+                if r.phase != phase {
+                    Self::alert(Some(r.info.number), phase, cx);
+                }
                 r.phase = phase;
                 r.meta.status = m.status;
                 continue;
@@ -197,6 +205,7 @@ impl Tasks {
                 .as_secs()
                 .saturating_sub(m.started);
             self.serial += 1;
+            Self::alert(Some(self.serial), phase, cx);
             self.remote.push(Remote {
                 meta: m.clone(),
                 info: Info {
@@ -237,10 +246,30 @@ impl Tasks {
     }
     // A window can own multiple background runs across different topics.
     // Match by unique task serial when known, falling back to window handle for tests.
+    pub(crate) fn route(&self, serial: usize) -> Option<(AnyWindowHandle, WeakEntity<Desk>)> {
+        self.running
+            .iter()
+            .find(|r| r.info.number == serial)
+            .map(|r| (r.window, r.desk.clone()))
+    }
+
+    pub(super) fn reassign(
+        &mut self,
+        serial: usize,
+        window: AnyWindowHandle,
+        desk: WeakEntity<Desk>,
+    ) {
+        if let Some(r) = self.running.iter_mut().find(|r| r.info.number == serial) {
+            r.window = window;
+            r.desk = desk;
+        }
+    }
+
     pub fn stop_tracking_task(number: usize, cx: &mut App) {
         cx.update_global::<Self, _>(|tasks, cx| {
             if let Some(i) = tasks.running.iter().position(|r| r.info.number == number) {
                 let task = tasks.running.remove(i);
+                Self::alert(Some(task.info.number), task.observer.snapshot(), cx);
                 cx.set_global(Finished {
                     root: task.info.root.clone(),
                     topic: task.info.topic.clone(),
@@ -259,6 +288,7 @@ impl Tasks {
         cx.update_global::<Self, _>(|tasks, cx| {
             if let Some(i) = tasks.running.iter().position(|r| r.window == owner) {
                 let task = tasks.running.remove(i);
+                Self::alert(Some(task.info.number), task.observer.snapshot(), cx);
                 cx.set_global(Finished {
                     root: task.info.root.clone(),
                     topic: task.info.topic.clone(),
@@ -319,10 +349,12 @@ impl Desk {
         let agent = self.agent_name();
         let write = self.agent_write || !self.native();
         let mut assigned = 0;
+        let owner = cx.weak_entity();
         cx.update_global::<Tasks, _>(|tasks, _| {
             tasks.serial += 1;
             assigned = tasks.serial;
             tasks.running.push(Running {
+                desk: owner,
                 info: Info {
                     number: tasks.serial,
                     agent,
@@ -344,6 +376,35 @@ impl Desk {
         self.task_watches = watch_tasks_with(cx, |s, cx| s.notify_sidebar(cx));
         self.notify_sidebar(cx);
         self.notify_header(cx);
+    }
+
+    fn task_title(&self, info: &Info, window: Option<AnyWindowHandle>, cx: &App) -> String {
+        let label = cx
+            .global::<Library>()
+            .labels(&info.root)
+            .and_then(|labels| labels.get(&info.topic))
+            .map(|n| n.title.as_str())
+            .filter(|t| !t.is_empty());
+        let saved = || {
+            self.workspace.as_ref().filter(|ws| ws.root == info.root)?;
+            self.data
+                .sessions
+                .iter()
+                .find(|row| row.0 == info.topic)
+                .map(|row| row.1.as_str())
+                .filter(|t| *t != "未完成的任务")
+                .or_else(|| {
+                    if window == Some(self.window) && info.topic == self.selected {
+                        self.question.trim().lines().next()
+                    } else {
+                        None
+                    }
+                })
+        };
+        match label.or_else(saved) {
+            Some(title) => title.chars().take(45).collect(),
+            None => format!("#{} · {} · {}", info.number, info.agent, info.project()),
+        }
     }
 
     pub(super) fn parallel(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -378,13 +439,10 @@ impl Desk {
             .iter()
             .filter(|r| r.phase == Phase::CheckReceipt)
             .count();
-        let last = registry.history.front();
         let summary = if waiting + checks > 0 {
             format!("{} 待处理", waiting + checks)
         } else if total > 0 {
             format!("{total} 进行中")
-        } else if last.is_some() {
-            format!("{} 条记录", registry.history.len())
         } else {
             String::new()
         };
@@ -404,7 +462,7 @@ impl Desk {
                         },
                         16.,
                     ))
-                    .child(div().flex_1().child("任务中心"))
+                    .child(div().flex_1().text_size(px(13.)).child("任务中心"))
                     .child(
                         div()
                             .text_size(px(11.))
@@ -415,56 +473,42 @@ impl Desk {
                             }))
                             .child(summary),
                     )
-                    .child(icon(I::ChevronRight, palette().muted, 14.))
                     .tooltip("查看运行中的任务、执行历史与回执")
                     .on_click(cx.listener(|s, _, _, cx| center::Center::open(s, cx))),
             )
-            .when_some(last.filter(|_| total == 0), |el, last| {
-                el.child(
-                    div()
-                        .px_2()
-                        .text_size(px(12.))
-                        .truncate()
-                        .text_color(rgb(if last.phase == Phase::CheckReceipt {
-                            palette().accent
-                        } else {
-                            palette().muted
-                        }))
-                        .child(format!(
-                            "#{} · {} · {} · {}",
-                            last.info.number,
-                            last.phase.label(),
-                            last.info.agent,
-                            last.info.project()
-                        )),
-                )
-            })
+            .when(
+                total > 1 || (total == 1 && self.task_filter != TaskFilter::All),
+                |el| {
+                    el.child(
+                        h_flex().gap_1().children(
+                            [
+                                (TaskFilter::All, "全部"),
+                                (TaskFilter::Workspace, "本项目"),
+                                (TaskFilter::Waiting, "待响应"),
+                            ]
+                            .map(|(filter, name)| {
+                                Button::new(name)
+                                    .small()
+                                    .ghost()
+                                    .flex_1()
+                                    .label(name)
+                                    .when(self.task_filter == filter, |b| {
+                                        b.bg(rgb(palette().surface))
+                                    })
+                                    .disabled(
+                                        filter == TaskFilter::Workspace && self.workspace.is_none(),
+                                    )
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.task_filter = filter;
+                                        s.notify_sidebar(cx);
+                                    }))
+                            }),
+                        ),
+                    )
+                },
+            )
             .when(total > 0, |el| {
-                el.child(
-                    h_flex().gap_1().children(
-                        [
-                            (TaskFilter::All, "全部"),
-                            (TaskFilter::Workspace, "本项目"),
-                            (TaskFilter::Waiting, "待响应"),
-                        ]
-                        .map(|(filter, name)| {
-                            Button::new(name)
-                                .small()
-                                .ghost()
-                                .flex_1()
-                                .label(name)
-                                .when(self.task_filter == filter, |b| b.bg(rgb(palette().surface)))
-                                .disabled(
-                                    filter == TaskFilter::Workspace && self.workspace.is_none(),
-                                )
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.task_filter = filter;
-                                    s.notify_sidebar(cx);
-                                }))
-                        }),
-                    ),
-                )
-                .when(visible.is_empty(), |el| {
+                el.when(visible.is_empty(), |el| {
                     el.child(
                         div()
                             .px_2()
@@ -482,7 +526,7 @@ impl Desk {
                         .children(visible.into_iter().map(|(info, window, phase)| {
                             Button::new(("running", info.number))
                                 .small()
-                                .h(px(49.))
+                                .h(px(32.))
                                 .ghost()
                                 .flex_shrink_0()
                                 .w_full()
@@ -495,58 +539,30 @@ impl Desk {
                                     },
                                     15.,
                                 ))
-                                .tooltip(format!("{} · {}", info.root.display(), info.access()))
+                                .tooltip(format!(
+                                    "#{} · {} · {} · {}",
+                                    info.number,
+                                    info.agent,
+                                    info.root.display(),
+                                    info.access()
+                                ))
                                 .child(
-                                    v_flex()
-                                        .min_w_0()
+                                    div()
                                         .flex_1()
-                                        .child(div().truncate().child(
-                                            if window == Some(self.window) {
-                                                self.question
-                                                    .trim()
-                                                    .lines()
-                                                    .next()
-                                                    .unwrap_or("当前任务")
-                                                    .chars()
-                                                    .take(45)
-                                                    .collect::<String>()
-                                            } else {
-                                                format!(
-                                                    "#{} · {} · {}",
-                                                    info.number,
-                                                    info.agent,
-                                                    info.project()
-                                                )
-                                            },
-                                        ))
-                                        .child(
-                                            h_flex()
-                                                .gap_1()
-                                                .text_size(px(11.))
-                                                .child(
-                                                    div()
-                                                        .text_color(rgb(if phase.waiting() {
-                                                            palette().accent
-                                                        } else {
-                                                            palette().success
-                                                        }))
-                                                        .child(phase.label()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .truncate()
-                                                        .text_color(rgb(palette().muted))
-                                                        .child(if window == Some(self.window) {
-                                                            format!(
-                                                                "#{} · {}",
-                                                                info.number, info.agent
-                                                            )
-                                                        } else {
-                                                            "打开任务窗口".to_string()
-                                                        }),
-                                                ),
-                                        ),
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(self.task_title(info, window, cx)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(if phase.waiting() {
+                                            palette().accent
+                                        } else {
+                                            palette().success
+                                        }))
+                                        .child(phase.label()),
                                 )
                                 .on_click(cx.listener({
                                     let root = info.root.clone();

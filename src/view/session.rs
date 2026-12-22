@@ -33,68 +33,124 @@ fn transcript_text(
     text
 }
 
+#[derive(Clone, Copy)]
+enum SessionAction {
+    Copy,
+    Find,
+    Start,
+    PauseFollow,
+    Pin,
+    Rename,
+    Archive,
+}
+
 impl Desk {
-    pub(super) fn copy_conversation(&self, cx: &Context<Self>) -> impl IntoElement {
-        if self.data.oldest_cursor.is_some() {
-            return Button::new("copy-conversation")
-                .small()
-                .ghost()
-                .icon(I::Copy)
-                .tooltip("复制整个会话 · 包含全部历史记录")
-                .accessibility_label("复制整个会话")
-                .disabled(self.loading)
-                .on_click(cx.listener(|s, _, _, cx| {
-                    let Some(ws) = s.workspace.clone() else {
-                        return;
-                    };
-                    let db = s.db.clone();
-                    let topic = s.selected.clone();
-                    let request = s.report_id.clone();
-                    let question = s.question.clone();
-                    let answer = s.partial.clone();
-                    let agent = s.agent_name();
-                    s.reading.copy_token = Default::default();
-                    let token = std::sync::Arc::downgrade(&s.reading.copy_token);
-                    let task = cx.background_spawn(async move {
-                        ws.load_all_turns(&db, &topic).map(|turns| {
-                            transcript_text(&turns, Some((&request, &question, &answer)), &agent)
-                        })
-                    });
-                    cx.spawn(async move |this, cx| {
-                        let result = task.await;
-                        let _ = this.update(cx, |s, cx| {
-                            if token.strong_count() == 0 {
-                                return;
-                            }
-                            match result {
-                                Ok(text) => {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                    s.notice = Some("已复制完整会话。".into());
-                                }
-                                Err(e) => s.notice = Some(format!("无法复制完整会话 · {e}")),
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                }))
-                .into_any_element();
+    fn copy_conversation(&mut self, cx: &mut Context<Self>) {
+        if self.data.oldest_cursor.is_none() {
+            let text = transcript_text(
+                &self.data.turns,
+                Some((&self.report_id, &self.question, &self.partial)),
+                &self.agent_name(),
+            );
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            if self.notice.is_none() {
+                self.notice = Some("已复制完整会话。".into());
+                cx.notify();
+            }
+            return;
         }
-        let desk = cx.entity();
-        gpui_kit::component::clipboard::Clipboard::new("copy-conversation")
-            .small()
-            .tooltip("复制整个会话 · 已发送的提问和已收到的回复（Markdown）")
-            .accessibility_label("复制整个会话")
-            .value_fn(move |_, cx| {
-                let s = desk.read(cx);
-                transcript_text(
-                    &s.data.turns,
-                    Some((&s.report_id, &s.question, &s.partial)),
-                    &s.agent_name(),
-                )
-                .into()
-            })
-            .into_any_element()
+        if self.loading {
+            return;
+        }
+        let Some(ws) = self.workspace.clone() else {
+            return;
+        };
+        let db = self.db.clone();
+        let topic = self.selected.clone();
+        let request = self.report_id.clone();
+        let question = self.question.clone();
+        let answer = self.partial.clone();
+        let agent = self.agent_name();
+        self.reading.copy_token = Default::default();
+        let token = std::sync::Arc::downgrade(&self.reading.copy_token);
+        let task = cx.background_spawn(async move {
+            ws.load_all_turns(&db, &topic)
+                .map(|turns| transcript_text(&turns, Some((&request, &question, &answer)), &agent))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                if token.strong_count() == 0 {
+                    return;
+                }
+                match result {
+                    Ok(text) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        s.notice = Some("已复制完整会话。".into());
+                    }
+                    Err(e) => s.notice = Some(format!("无法复制完整会话 · {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // Only selected, settled sessions of enabled built-ins may trigger a listing.
+    // Opening a workspace never runs user-defined programs to populate the tree.
+    pub(crate) fn refresh_acp_title(&self, cx: &mut Context<Self>) {
+        if self.data.total_turns == 0
+            || self.job.is_some()
+            || self.data.pending
+            || self.data.background.is_some()
+            || !self.data.queued.is_empty()
+            || self.session_note(cx).is_some_and(|n| !n.title.is_empty())
+        {
+            return;
+        }
+        let (Some(ws), Some(profile)) = (&self.workspace, self.profile()) else {
+            return;
+        };
+        if profile.native() || profile.builtin.is_none() || !profile.enabled {
+            return;
+        }
+        let Some(program) = profile.program.clone() else {
+            return;
+        };
+        let request = crate::agent::Request::for_profile(
+            profile,
+            program,
+            self.db.clone(),
+            ws,
+            &self.selected,
+            String::new(),
+            String::new(),
+        );
+        let key = (ws.root.clone(), self.selected.clone());
+        let token = std::sync::Arc::downgrade(&self.reading.load_token);
+        let task = cx.background_spawn(async move {
+            let agent = request.agent().ok()?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            runtime
+                .block_on(agent.lookup_title(&request.db, &request.key))
+                .ok()
+                .flatten()
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some(title) = task.await {
+                let _ = this.update(cx, |s, cx| {
+                    if token.strong_count() != 0 && s.is_current_session(&key) && s.job.is_none() {
+                        s.data.set_title(&key.1, &title, &s.question);
+                        s.notify_header(cx);
+                        s.notify_sidebar(cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub(super) fn session_note<'a>(&self, cx: &'a App) -> Option<&'a library::Label> {
@@ -109,13 +165,6 @@ impl Desk {
             lib.save(&self.db);
         });
     }
-    pub(super) fn session_tools(&self, title: String, cx: &mut Context<Self>) -> impl IntoElement {
-        let pinned = self.session_note(cx).is_some_and(|n| n.pinned);
-        let archived = self.session_note(cx).is_some_and(|n| n.archived);
-        let blocked = self.archive_blocked(cx);
-        self.actions_menu(title, pinned, archived, blocked, cx)
-    }
-
     fn archive_blocked(&self, cx: &App) -> bool {
         self.job.is_some()
             || self.loading
@@ -127,71 +176,161 @@ impl Desk {
                     .is_some()
             })
     }
-    fn actions_menu(
+
+    fn can_pause_follow(&self) -> bool {
+        (self.job.is_some() || self.data.background.is_some())
+            && self.follows_reply()
+            && !self.cancelling
+            && self.agents.approval.is_none()
+            && self.form.is_none()
+    }
+
+    pub(super) fn session_tools(
         &self,
         title: String,
-        pinned: bool,
-        archived: bool,
-        blocked: bool,
+        saved: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let owner = cx.weak_entity();
-        let session = self.selected.clone();
+        let key = self.current_session_key();
         Button::new("session-actions")
             .ghost()
             .small()
             .icon(I::Ellipsis)
-            .tooltip("会话操作 · 置顶、重命名、归档")
-            .dropdown_menu(move |menu, _, _| {
-                let pin_owner = owner.clone();
-                let rename_owner = owner.clone();
-                let archive_owner = owner.clone();
-                let pin_id = session.clone();
-                let rename_id = session.clone();
-                let archive_id = session.clone();
-                let title = title.clone();
-                menu.item(
-                    PopupMenuItem::new(if pinned { "取消置顶" } else { "置顶" }).on_click(
-                        move |_, _, cx| {
-                            let _ = pin_owner.update(cx, |s, cx| {
-                                if s.selected == pin_id {
-                                    s.update_note(cx, |n| n.pinned = !n.pinned);
+            .accessibility_label("会话与面板")
+            .tooltip("会话与面板")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let mut menu = menu
+                    .min_w(px(222.))
+                    .check_side(gpui_kit::component::Side::Right);
+                let Some(desk) = owner.upgrade() else {
+                    return menu;
+                };
+                let s = desk.read(cx);
+                if s.current_session_key() != key {
+                    return menu;
+                }
+                if !s.transcript_visible() {
+                    return s.panel_menu(menu, &desk, cx);
+                }
+                let item = |label: &'static str, action: SessionAction| {
+                    let owner = owner.clone();
+                    let key = key.clone();
+                    let title = title.clone();
+                    let glyph = match action {
+                        SessionAction::Copy => I::Copy,
+                        SessionAction::Find => I::Search,
+                        SessionAction::Start => I::ArrowUp,
+                        SessionAction::PauseFollow => I::Pause,
+                        SessionAction::Pin => I::Star,
+                        SessionAction::Rename => I::CaseSensitive,
+                        SessionAction::Archive => I::Inbox,
+                    };
+                    PopupMenuItem::new(label)
+                        .icon(glyph)
+                        .on_click(move |_, w, cx| {
+                            let _ = owner.update(cx, |s, cx| {
+                                if s.current_session_key() == key && s.transcript_visible() {
+                                    s.run_session_action(action, &title, w, cx);
                                 }
                             });
-                        },
-                    ),
-                )
-                .item(PopupMenuItem::new("重命名").on_click(move |_, w, cx| {
-                    let _ = rename_owner.update(cx, |s, cx| {
-                        if s.selected == rename_id {
-                            s.start_rename(&title, w, cx);
-                        }
-                    });
-                }))
-                .separator()
-                .item(
-                    PopupMenuItem::new(if archived {
-                        "移出归档"
-                    } else if blocked {
-                        "归档 · 需先处理任务"
-                    } else {
-                        "归档"
-                    })
-                    .disabled(!archived && blocked)
-                    .on_click(move |_, _, cx| {
-                        let _ = archive_owner.update(cx, |s, cx| {
-                            if s.selected != archive_id || (!archived && s.archive_blocked(cx)) {
-                                return;
-                            }
-                            s.update_note(cx, |n| n.archived = !archived);
-                            s.history.archived = !archived;
-                            s.history.collapsed = false;
-                            cx.notify();
-                        });
-                    }),
-                )
+                        })
+                };
+                let has_content = !s.data.turns.is_empty() || !s.question.is_empty();
+                if has_content {
+                    menu = menu.item(
+                        item("复制整个会话", SessionAction::Copy)
+                            .disabled(s.loading && s.data.oldest_cursor.is_some()),
+                    );
+                }
+                if s.can_find() {
+                    menu = menu.item(item("查找对话", SessionAction::Find));
+                }
+                if s.show_last_turn_start() {
+                    menu = menu.item(item("本轮开头", SessionAction::Start));
+                }
+                if s.can_pause_follow() {
+                    menu = menu.item(item("暂停跟随", SessionAction::PauseFollow));
+                }
+                if has_content || s.can_pause_follow() {
+                    menu = menu.separator();
+                }
+                menu = s.panel_menu(menu, &desk, cx);
+                if !saved {
+                    return menu;
+                }
+                let note = s.session_note(cx);
+                let pinned = note.is_some_and(|n| n.pinned);
+                let archived = note.is_some_and(|n| n.archived);
+                let blocked = !archived && s.archive_blocked(cx);
+                menu.separator()
+                    .item(
+                        item(if pinned { "取消置顶" } else { "置顶" }, SessionAction::Pin)
+                            .checked(pinned),
+                    )
+                    .item(item("重命名", SessionAction::Rename))
+                    .item(
+                        item(
+                            if archived {
+                                "移出归档"
+                            } else if blocked {
+                                "归档 · 需先处理任务"
+                            } else {
+                                "归档"
+                            },
+                            SessionAction::Archive,
+                        )
+                        .disabled(blocked),
+                    )
             })
     }
+
+    fn run_session_action(
+        &mut self,
+        action: SessionAction,
+        title: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SessionAction::Copy => self.copy_conversation(cx),
+            SessionAction::Find => self.open_find(w, cx),
+            SessionAction::PauseFollow => {
+                if self.can_pause_follow() {
+                    self.pause_reply_follow();
+                    self.notify_timeline(cx);
+                }
+            }
+            SessionAction::Start => {
+                if !self.show_last_turn_start() {
+                    return;
+                }
+                if self.find.is_some() {
+                    self.close_find(w, cx);
+                }
+                let ix = self
+                    .data
+                    .turns
+                    .len()
+                    .saturating_sub(usize::from(self.question.is_empty()));
+                self.show_row(self.reading.rows.first(ix));
+                self.notify_timeline(cx);
+            }
+            SessionAction::Pin => self.update_note(cx, |n| n.pinned = !n.pinned),
+            SessionAction::Rename => self.start_rename(title, w, cx),
+            SessionAction::Archive => {
+                let archived = self.session_note(cx).is_some_and(|n| n.archived);
+                if !archived && self.archive_blocked(cx) {
+                    return;
+                }
+                self.update_note(cx, |n| n.archived = !archived);
+                self.history.archived = !archived;
+                self.history.collapsed = false;
+                cx.notify();
+            }
+        }
+    }
+
     fn start_rename(&mut self, title: &str, w: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
             InputState::new(w, cx)

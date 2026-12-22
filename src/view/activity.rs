@@ -424,8 +424,7 @@ impl Desk {
                             .on_click(cx.listener(|s, _, _, cx| s.preview(cx))),
                     )
                 },
-            )
-            .child("仅显示调用摘要，不含参数和输出。"),
+            ),
         )
     }
 

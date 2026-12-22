@@ -65,21 +65,16 @@ impl Question {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Choice {
-    Mode(String),
-    Select(String, String),
-    Toggle(String, bool),
-}
-impl Choice {
-    pub fn key(&self) -> Option<&str> {
-        match self {
-            Self::Mode(_) => None,
-            Self::Select(k, _) | Self::Toggle(k, _) => Some(k),
-        }
-    }
+pub use turnforge::native::Setting as Choice;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    Model,
+    Thinking,
+    Mode,
+    Other,
 }
 pub struct Group {
+    pub role: Role,
     pub label: String,
     pub values: Vec<(String, Choice, bool)>,
 }
@@ -89,18 +84,27 @@ pub struct Controls {
     pub commands: Vec<(String, String)>,
 }
 
+#[derive(Default)]
+pub(crate) enum Review {
+    #[default]
+    Summary,
+    Original,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Approval {
     pub id: uuid::Uuid,
     pub title: String,
     pub details: String,
+    #[serde(skip)]
+    pub(crate) review: Review,
     pub allow: Option<bool>,
     pub deny: Option<bool>,
     #[serde(skip)]
     pub respond: DecisionPort,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Model {
     pub model: String,
     pub display_name: String,

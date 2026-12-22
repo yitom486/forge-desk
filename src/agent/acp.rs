@@ -1,10 +1,10 @@
 //! Desktop choices and display limits for TurnForge's ACP controls.
 use super::Request;
 pub use crate::interaction::Choice;
-use crate::interaction::{Controls, Group};
+use crate::interaction::{Controls, Group, Role};
 use std::{path::Path, time::Duration};
 use turnforge::native::{
-    AcpControls, Agent, Error, Probe, Setting,
+    AcpControls, Agent, Error, Probe,
     stdio::{self, SessionConfigKind as Kind, SessionConfigSelectOptions as Options},
 };
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -44,21 +44,34 @@ impl Launch {
                 options,
             )?,
         };
-        agent.with_acp_settings(
-            self.selection
-                .iter()
-                .cloned()
-                .map(|v| match v {
-                    Choice::Mode(m) => Setting::Mode(m),
-                    Choice::Select(k, v) => Setting::Select(k, v),
-                    Choice::Toggle(k, v) => Setting::Toggle(k, v),
-                })
-                .collect(),
-        )
+        agent.with_acp_settings(self.selection.clone())
     }
 }
 fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(96).collect()
+}
+impl Request {
+    /// Match the capture and interaction capabilities of a real foreground job.
+    /// There is no prompt or interactive approval during preparation.
+    pub(crate) async fn restore_acp_controls(
+        &self,
+        pool: &super::SessionPool,
+    ) -> Result<Controls, Error> {
+        self.agent()?
+            .with_history_parts()
+            .with_interactions(drop)
+            .restore_acp_controls(pool, self.key.clone(), &self.db)
+            .await
+            .map(Controls::read)
+    }
+
+    pub(crate) async fn prepare_acp(&self, pool: &super::SessionPool) -> Result<Controls, Error> {
+        let agent = self.agent()?.with_history_parts().with_interactions(drop);
+        agent
+            .prepare_acp(pool, self.key.clone())
+            .await
+            .map(Controls::read)
+    }
 }
 impl Controls {
     pub(super) fn read(chat: AcpControls) -> Self {
@@ -98,12 +111,19 @@ impl Controls {
                 _ => continue,
             };
             groups.push(Group {
+                role: match o.category {
+                    Some(stdio::SessionConfigOptionCategory::Model) => Role::Model,
+                    Some(stdio::SessionConfigOptionCategory::ThoughtLevel) => Role::Thinking,
+                    Some(stdio::SessionConfigOptionCategory::Mode) => Role::Mode,
+                    _ => Role::Other,
+                },
                 label: clean(&o.name),
                 values,
             });
         }
         if let Some(modes) = chat.modes {
             groups.push(Group {
+                role: Role::Mode,
                 label: "会话模式".into(),
                 values: modes
                     .available_modes
@@ -119,6 +139,7 @@ impl Controls {
                     .collect(),
             });
         }
+        groups.sort_by_key(|g| g.role);
         let commands = chat
             .commands
             .unwrap_or_default()

@@ -63,6 +63,18 @@ pub(crate) enum Storage {
 }
 
 impl ParkedSession {
+    pub(super) fn change_window(&mut self) {
+        self.agent.auto = false;
+        self.agent.agent_write = false;
+        self.agent.write = false;
+        self.agent.ask = false;
+        self.queue.paused = true;
+        // Packing callbacks belong to the old window. The hot data is still intact.
+        if matches!(self.cold_pack, Storage::Packing) {
+            self.cold_pack = Storage::Hot;
+        }
+    }
+
     /// Sessions carrying live execution or unresolved interactive prompts are pinned
     /// and never evicted by LRU pressure.
     pub(crate) fn is_pinned(&self) -> bool {
@@ -280,7 +292,7 @@ impl Desk {
         }
         let anchor = self.transcript_list.logical_scroll_top();
         let mark =
-            if self.follows_reply() || anchor.item_ix >= self.reading.row_count(&self.question) {
+            if self.remember_tail() || anchor.item_ix >= self.reading.row_count(&self.question) {
                 None
             } else {
                 let (turn, source, _) = self.reading.rows.locate(anchor.item_ix);
@@ -453,8 +465,32 @@ impl SessionCache {
                 a.ask = false;
                 a.choices.clear();
                 a.controls = Default::default();
+                a.draft_options = Default::default();
             }
         }
+    }
+
+    pub(super) fn live_keys(&self) -> Vec<SessionKey> {
+        self.entries
+            .iter()
+            .filter(|(_, s)| s.job.is_some())
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    pub(super) fn can_move(&self, key: &SessionKey) -> bool {
+        self.entries.get(key).is_none_or(|s| {
+            s.data.background.is_none()
+                && s.form.is_none()
+                && s.agent.approval.is_none()
+                && !s.queue.editing
+                && !s.queue.steering
+                && !s.pending_completed_reload
+        })
+    }
+
+    pub(super) fn can_receive(&self, key: &SessionKey) -> bool {
+        self.entries.get(key).is_none_or(|s| !s.is_pinned())
     }
 
     pub(crate) fn get_mut(&mut self, key: &SessionKey) -> Option<&mut ParkedSession> {
@@ -485,7 +521,15 @@ impl SessionCache {
     ) -> impl Iterator<Item = (&'a str, &'a str)> {
         self.entries.iter().filter_map(move |((r, topic), s)| {
             if r == root && (s.job.is_some() || s.data.background.is_some()) {
-                let title = s.question.trim().lines().next().unwrap_or("新会话");
+                let title = s
+                    .data
+                    .sessions
+                    .iter()
+                    .find(|row| &row.0 == topic)
+                    .map(|row| row.1.as_str())
+                    .filter(|t| *t != "未完成的任务")
+                    .or_else(|| s.question.trim().lines().next())
+                    .unwrap_or("新会话");
                 Some((topic.as_str(), title))
             } else {
                 None
@@ -768,6 +812,92 @@ mod tests {
 
     #[cfg(feature = "ui-tests")]
     #[gpui_kit::test]
+    fn restart_preserves_a_single_long_answer_and_return_to_latest(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use super::super::{Desk, Library, Preferences, Tasks, syntax};
+        use gpui_kit::{base::Root, px, size, test::TestWindowExt};
+        use turnforge::{Harness, Start};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sessions.sqlite");
+        let ws = crate::store::Workspace::open(tmp.path()).unwrap();
+        let mut h = Harness::open(&db).unwrap();
+        let Start::Ready { ticket, .. } = h
+            .begin(&ws.key("history"), "codex-app-server", "first", "提问")
+            .unwrap()
+        else {
+            panic!()
+        };
+        h.bind(&ticket, "original").unwrap();
+        h.complete(
+            &ticket,
+            &"一段长回答，含有 **Markdown** 正文。\n\n".repeat(90),
+        )
+        .unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            syntax::install_palette(cx);
+            cx.set_global(Library::load(&db));
+            cx.set_global(Preferences::load(&db));
+            cx.set_global(Tasks::default());
+        });
+        for pass in 0..4 {
+            cx.update(|cx| cx.set_global(Positions::load(&db)));
+            let mut desk = None;
+            let window = cx.open_window(size(px(1080.), px(720.)), |w, cx| {
+                let view = cx.new(|cx| {
+                    let mut s = Desk::new(db.clone(), None, w, cx);
+                    s.open_workspace(&ws.root, Some("history".into()), w, cx);
+                    s
+                });
+                desk = Some(view.clone());
+                Root::new(view, w, cx)
+            });
+            let desk = desk.unwrap();
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, w, cx| {
+                w.render_frame(cx);
+                w.render_frame(cx);
+                desk.update(cx, |s, cx| {
+                    let list = s.transcript_list.clone();
+                    assert!(list.max_offset_for_scrollbar().y > px(200.));
+                    match pass {
+                        0 => {
+                            assert!(s.follows_reply());
+                            list.scroll_to(ListOffset {
+                                item_ix: 0,
+                                offset_in_item: px(93.),
+                            });
+                        }
+                        1 => {
+                            assert_eq!(list.logical_scroll_top().offset_in_item, px(93.));
+                            s.show_row(0);
+                        }
+                        2 => {
+                            assert!(!s.follows_reply());
+                            assert_eq!(list.logical_scroll_top().offset_in_item, px(0.));
+                            list.set_follow_mode(gpui_kit::FollowMode::Normal);
+                            list.set_offset_from_scrollbar(gpui_kit::point(
+                                px(0.),
+                                -list.max_offset_for_scrollbar().y,
+                            ));
+                            assert!(s.remember_tail());
+                        }
+                        _ => assert!(s.follows_reply()),
+                    }
+                    s.save_position(true, cx);
+                });
+                w.remove_window();
+            })
+            .unwrap();
+            drop(desk);
+            cx.run_until_parked();
+        }
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
     fn long_session_opens_hot_tail_copies_all_and_prepends_older_page_without_jump(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -849,7 +979,11 @@ mod tests {
                 s.close_find(w, cx);
             });
             w.render_frame(cx);
-            w.click("copy-conversation", cx);
+            w.click("session-actions", cx);
+            w.render_frame(cx);
+            assert!(w.find("popup-menu").visible());
+            w.press("down", cx);
+            w.press("enter", cx);
         })
         .unwrap();
         cx.run_until_parked();

@@ -121,7 +121,8 @@ impl Desk {
         cx.notify();
     }
     pub(crate) fn next(&mut self, cx: &mut Context<Self>) {
-        if self.job.is_some()
+        if self.agents.draft_options.loading()
+            || self.job.is_some()
             || self.cancelling
             || self.queue.paused
             || self.queue.editing

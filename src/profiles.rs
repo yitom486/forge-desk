@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use turnforge::{
-    native::{find_program, mcp::McpServer},
+    native::mcp::McpServer,
     runtime::{self, Feature, Protocol},
 };
 
@@ -24,6 +24,8 @@ fn display_name(id: &str) -> &str {
     match id {
         "codex" => "Codex",
         "claude-native" => "Claude Code",
+        "gemini" => "Gemini CLI",
+        "claude-acp" => "Claude Code · ACP",
         "pi-native" => "Pi",
         "antigravity" => "Antigravity",
         "cursor" => "Cursor",
@@ -54,7 +56,7 @@ struct Custom {
     args: Vec<String>,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, serde::Serialize)]
 pub struct Profile {
     pub id: String,
     pub builtin: Option<&'static str>,
@@ -163,24 +165,17 @@ pub(crate) fn parse(raw: &str) -> Result<Vec<Profile>> {
         });
     }
     // Compatibility only. Neither legacy bridge may be mapped to another protocol.
-    for (id, label, cmd, args) in [
-        ("gemini", "Gemini CLI", "gemini", vec!["--acp".into()]),
-        (
-            "claude-acp",
-            "Claude Code · ACP",
-            "claude-agent-acp",
-            vec![],
-        ),
-    ] {
-        let program = find_program(cmd);
+    for recipe in runtime::LEGACY_ACP {
+        let id = recipe.id;
+        let program = recipe.discover();
         if !all.iter().any(|p| p.id == id)
             && (program.is_some() || cfg.mcp.contains_key(id) || cfg.accounts.contains_key(id))
         {
             all.push(Profile {
                 id: id.into(),
-                label: label.into(),
+                label: display_name(id).into(),
                 program,
-                args,
+                args: recipe.acp_args.iter().map(|v| v.to_string()).collect(),
                 builtin: None,
                 protocol: "ACP · 兼容",
                 enabled: true,
@@ -201,7 +196,7 @@ pub(crate) fn parse(raw: &str) -> Result<Vec<Profile>> {
                 && !all
                     .iter()
                     .any(|p| p.id == a.id || (p.enabled && p.label == a.name))
-                && !matches!(a.id.as_str(), "gemini" | "claude-acp")
+                && !runtime::LEGACY_ACP.iter().any(|recipe| recipe.id == a.id)
                 && !a.name.trim().is_empty()
                 && a.name.len() <= 96
                 && !a.name.chars().any(char::is_control)

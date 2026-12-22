@@ -1,4 +1,4 @@
-//! Window-local tools. Opening a tab never starts a shell or changes a write grant.
+//! Local terminals start on explicit open and stay bound to their workspace.
 mod explorer;
 mod git;
 #[cfg(all(test, feature = "ui-tests"))]
@@ -6,6 +6,7 @@ mod tests;
 use super::*;
 use explorer::Explorer;
 use git::Git;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use std::collections::HashMap;
 use terminal::Terminal;
 
@@ -23,6 +24,17 @@ enum Target {
 }
 
 #[derive(Default)]
+struct Terminals {
+    tabs: Vec<(usize, Entity<Terminal>)>,
+    serial: usize,
+    active: usize,
+}
+impl Terminals {
+    fn running(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|(_, t)| t.read(cx).running())
+    }
+}
+#[derive(Default)]
 pub(crate) struct Dock {
     active: Option<Pane>,
     pub(super) bottom: Option<Entity<Terminal>>,
@@ -31,19 +43,17 @@ pub(crate) struct Dock {
     focus: Option<FocusHandle>,
     explorer: Option<Entity<Explorer>>,
     git: Option<Entity<Git>>,
-    terminals: HashMap<PathBuf, Entity<Terminal>>,
+    terminals: HashMap<PathBuf, Terminals>,
 }
 
 impl Dock {
     #[cfg(any(feature = "dev-reload", all(windows, target_arch = "x86_64")))]
     pub(crate) fn any_running(&self, cx: &App) -> bool {
-        self.terminals.values().any(|t| t.read(cx).running())
+        self.terminals.values().any(|t| t.running(cx))
     }
 
     pub(super) fn running(&self, root: &Path, cx: &App) -> bool {
-        self.terminals
-            .get(root)
-            .is_some_and(|t| t.read(cx).running())
+        self.terminals.get(root).is_some_and(|t| t.running(cx))
     }
     pub(crate) fn task_finished(&self, cx: &mut App) {
         if self.active == Some(Pane::Changes)
@@ -58,7 +68,7 @@ impl Dock {
         self.explorer = None;
         self.git = None;
         // Keep live jobs tied to their original root, never redirect input across projects.
-        self.terminals.retain(|_, t| t.read(cx).running());
+        self.terminals.retain(|_, t| t.running(cx));
     }
     pub(super) fn hide(&mut self) {
         self.active = None;
@@ -91,6 +101,123 @@ impl Desk {
     pub(super) fn toggle_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.toggle_target(Target::Terminal, w, cx);
     }
+    pub(super) fn new_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() || self.loading_changes || !self.transcript_visible() {
+            return;
+        }
+        if let Some(ws) = &self.workspace {
+            self.show_terminal(ws.root.clone(), true, w, cx);
+        }
+    }
+
+    fn show_terminal(&mut self, root: PathBuf, new: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let group = self.dock.terminals.entry(root.clone()).or_default();
+        if new || group.tabs.is_empty() {
+            let term = Terminal::new(root, cx);
+            let owner = cx.weak_entity();
+            term.update(cx, |t, _| t.origin = Some((owner, None)));
+            cx.subscribe(&term, |_, _, _: &terminal::ShellChanged, cx| cx.notify())
+                .detach();
+            group.serial += 1;
+            group.active = group.tabs.len();
+            group.tabs.push((group.serial, term));
+        }
+        let term = group.tabs[group.active].1.clone();
+        self.dock.bottom = Some(term.clone());
+        term.update(cx, |t, cx| t.activate(w, cx));
+        cx.notify();
+    }
+
+    fn select_terminal(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(group) = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| self.dock.terminals.get_mut(&ws.root))
+        else {
+            return;
+        };
+        let Some((_, term)) = group.tabs.get(index) else {
+            return;
+        };
+        group.active = index;
+        self.dock.bottom = Some(term.clone());
+        term.update(cx, |t, cx| t.focus_input(w, cx));
+        cx.notify();
+    }
+
+    fn close_terminal(&mut self, id: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(group) = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| self.dock.terminals.get_mut(&ws.root))
+        else {
+            return;
+        };
+        let Some(index) = group.tabs.iter().position(|(n, _)| *n == id) else {
+            return;
+        };
+        group.tabs.remove(index);
+        if group.tabs.is_empty() {
+            self.dock.bottom = None;
+            self.input.update(cx, |i, cx| i.focus(w, cx));
+            cx.notify();
+            return;
+        }
+        let active = if index < group.active {
+            group.active - 1
+        } else {
+            group.active.min(group.tabs.len() - 1)
+        };
+        self.select_terminal(active, w, cx);
+    }
+
+    pub(super) fn terminal_stack(
+        &self,
+        term: &Entity<Terminal>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        use gpui_kit::component::tab::{Tab, TabBar};
+        let group = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| self.dock.terminals.get(&ws.root));
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .when_some(group.filter(|g| g.tabs.len() > 1), |el, g| {
+                el.child(
+                    TabBar::new("shell-tabs")
+                        .underline()
+                        .small()
+                        .menu(true)
+                        .max_width(px(154.))
+                        .selected_index(g.active)
+                        .children(g.tabs.iter().map(|(id, t)| {
+                            let id = *id;
+                            let suffix = if t.read(cx).running() {
+                                ""
+                            } else {
+                                " · 已结束"
+                            };
+                            Tab::new().label(format!("终端 {id}{suffix}")).suffix(
+                                Button::new(("close-shell-tab", id))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(I::Close)
+                                    .tooltip(format!("关闭终端 {id} 并结束进程"))
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        cx.stop_propagation();
+                                        s.close_terminal(id, w, cx);
+                                    })),
+                            )
+                        }))
+                        .on_click(
+                            cx.listener(|s, index: &usize, w, cx| s.select_terminal(*index, w, cx)),
+                        ),
+                )
+            })
+            .child(div().flex_1().min_h_0().w_full().child(term.clone()))
+    }
     pub(super) fn toggle_pane(&mut self, pane: Pane, w: &mut Window, cx: &mut Context<Self>) {
         self.toggle_target(Target::Right(pane), w, cx);
     }
@@ -118,16 +245,7 @@ impl Desk {
         self.close_review(cx);
         self.confirm_commit = None;
         let Target::Right(pane) = target else {
-            let term = self.dock.terminals.entry(root.clone()).or_insert_with(|| {
-                let term = Terminal::new(root, cx);
-                let owner = cx.weak_entity();
-                term.update(cx, |t, _| t.origin = Some((owner, None)));
-                cx.subscribe(&term, |_, _, _: &terminal::ShellChanged, cx| cx.notify())
-                    .detach();
-                term
-            });
-            self.dock.bottom = Some(term.clone());
-            cx.notify();
+            self.show_terminal(root, false, w, cx);
             return;
         };
         self.dock.active = Some(pane);
@@ -151,21 +269,16 @@ impl Desk {
         cx.notify();
     }
 
-    pub(super) fn tool_buttons(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
-        let mut row = h_flex().flex_shrink_0().gap_1();
-        let host = self.workspace.as_ref();
-        if !compact && let Some(ws) = host {
-            row = row.child(
-                div()
-                    .max_w(px(128.))
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette().muted))
-                    .pr_2()
-                    .child(ws.name()),
-            );
-        }
-        for (id, pane, glyph, label) in [
+    pub(super) fn panel_menu(
+        &self,
+        mut menu: PopupMenu,
+        desk: &Entity<Self>,
+        cx: &App,
+    ) -> PopupMenu {
+        let Some(key) = self.current_session_key() else {
+            return menu;
+        };
+        for (id, target, glyph, label) in [
             (
                 "tools",
                 Target::Right(Pane::Tools),
@@ -176,77 +289,66 @@ impl Desk {
             ("changes", Target::Right(Pane::Changes), I::FileText, "变更"),
             ("files", Target::Right(Pane::Files), I::FolderOpen, "文件"),
         ] {
-            let active = if pane == Target::Terminal {
-                self.transcript_visible() && self.dock.bottom.is_some()
-            } else {
-                self.active_pane().map(Target::Right) == Some(pane)
+            let active = match target {
+                Target::Terminal => self.transcript_visible() && self.dock.bottom.is_some(),
+                Target::Right(pane) => self.active_pane() == Some(pane),
             };
-            let busy = self.loading_changes || self.form.is_some();
-            let refreshing = pane == Target::Right(Pane::Changes) && self.changes.is_some();
-            let running =
-                pane == Target::Terminal && host.is_some_and(|ws| self.dock.running(&ws.root, cx));
-            row = row.child(
-                Button::new(id)
-                    .small()
-                    .ghost()
-                    .icon(if refreshing { I::RefreshCw } else { glyph })
-                    .when(!compact, |b| {
-                        b.label(if refreshing { "刷新" } else { label })
-                    })
-                    .when(
-                        pane == Target::Right(Pane::Tools) && !self.report.steps.is_empty(),
-                        |b| {
-                            b.child(
+            let refreshing = target == Target::Right(Pane::Changes) && self.changes.is_some();
+            let (label, glyph) = if refreshing {
+                ("刷新变更", I::RefreshCw)
+            } else {
+                (label, glyph)
+            };
+            let hint = match target {
+                Target::Terminal if !active && self.dock.running(&key.0, cx) => "运行中".into(),
+                Target::Terminal => "Ctrl+`".into(),
+                Target::Right(Pane::Tools) if self.report.running_tools().is_some() => {
+                    "执行中".into()
+                }
+                Target::Right(Pane::Tools) if !self.report.steps.is_empty() => {
+                    format!("{} 次", self.report.omitted + self.report.steps.len())
+                }
+                Target::Right(_) if active => "Ctrl+Shift+B".into(),
+                _ => String::new(),
+            };
+            let owner = desk.downgrade();
+            let key = key.clone();
+            menu = menu.item(
+                PopupMenuItem::element(move |_, _| {
+                    h_flex()
+                        .id(id)
+                        .test_support()
+                        .flex_1()
+                        .justify_between()
+                        .child(label)
+                        .when(!hint.is_empty(), |row| {
+                            row.child(
                                 div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(if self.report.running_tools().is_some() {
-                                        palette().success
-                                    } else {
-                                        palette().muted
-                                    }))
-                                    .child(
-                                        (self.report.omitted + self.report.steps.len()).to_string(),
-                                    ),
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette().muted))
+                                    .child(hint.clone()),
                             )
-                        },
-                    )
-                    .when(active, |b| {
-                        b.bg(rgb(palette().surface))
-                            .text_color(rgb(palette().accent))
-                    })
-                    .when(running, |b| {
-                        b.child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(palette().success))
-                                .child("运行中"),
-                        )
-                    })
-                    .tooltip(if refreshing {
-                        "刷新完整 Git 审查".to_string()
-                    } else if pane == Target::Terminal {
-                        "切换本机终端 (Ctrl+`)".to_string()
-                    } else if pane == Target::Right(Pane::Tools) {
-                        "工具调用和 Token 用量".to_string()
-                    } else {
-                        format!(
-                            "{}{}面板{}",
-                            if active { "收起" } else { "打开" },
-                            label,
-                            if active { " (Ctrl+Shift+B)" } else { "" }
-                        )
-                    })
-                    .disabled(busy)
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        if refreshing {
-                            s.preview(cx)
-                        } else {
-                            s.toggle_target(pane, w, cx)
+                        })
+                })
+                .accessibility_label(label)
+                .icon(glyph)
+                .checked(active)
+                .disabled(self.loading_changes || self.form.is_some())
+                .on_click(move |_, w, cx| {
+                    let _ = owner.update(cx, |s, cx| {
+                        if !s.is_current_session(&key) || s.loading_changes || s.form.is_some() {
+                            return;
                         }
-                    })),
+                        if refreshing && s.changes.is_some() {
+                            s.preview(cx);
+                        } else {
+                            s.toggle_target(target, w, cx);
+                        }
+                    });
+                }),
             );
         }
-        row
+        menu
     }
 
     pub(super) fn side_panel_width(w: &Window) -> Pixels {

@@ -700,6 +700,7 @@ impl Render for Project {
         });
         h_flex()
             .size_full()
+            .child(crate::view::wheel::listener(w, cx))
             .bg(rgb(palette().background))
             .text_color(rgb(palette().text))
             .text_size(px(14.))

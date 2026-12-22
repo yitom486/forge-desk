@@ -7,10 +7,15 @@ mod changes;
 mod dev;
 mod drafts;
 mod files;
+mod instance;
 mod interaction;
+mod ipc;
 mod library;
+#[cfg(feature = "frame-profiler")]
+mod scroll_bench;
 use library::Library;
 mod preferences;
+mod session_settings;
 use preferences::Preferences;
 mod profiles;
 mod report;
@@ -69,6 +74,7 @@ struct Desk {
     window: AnyWindowHandle,
     workspace: Option<Workspace>,
     workspace_panel: bool,
+    navigation_focus: FocusHandle,
     dock: view::Dock,
     restoring: bool,
     window_note: Option<String>,
@@ -94,6 +100,7 @@ struct Desk {
     job: Option<Job>,
     task_serial: Option<usize>,
     frames: turn::ProgressFrames,
+    closing: view::Closing,
     cancelling: bool,
     question: String,
     partial: String,
@@ -134,7 +141,23 @@ impl Desk {
         if cx.try_global::<view::Positions>().is_none() {
             cx.set_global(view::Positions::load(&db));
         }
+        if cx
+            .try_global::<session_settings::SessionSettings>()
+            .is_none()
+        {
+            cx.set_global(session_settings::SessionSettings::load(&db));
+        }
+        cx.observe_global::<session_settings::SessionSettings>(|s, cx| s.notify_composer(cx))
+            .detach();
         view::theme::watch(window);
+        instance::track(window, cx);
+        cx.observe_window_bounds(window, |s, _, cx| view::placement::schedule(&s.db, cx))
+            .detach();
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |w, cx| {
+            weak.update(cx, |desk, cx| desk.request_close(w, cx))
+                .unwrap_or(true)
+        });
         cx.observe_self(|s, cx| s.notify_all_panes(cx)).detach();
         cx.observe_global::<Library>(|s, cx| {
             if cx.global::<Library>().drafts.is_none() {
@@ -261,6 +284,7 @@ impl Desk {
             window: window.window_handle(),
             workspace: None,
             workspace_panel: false,
+            navigation_focus: cx.focus_handle(),
             dock: Default::default(),
             restoring: false,
             window_note: None,
@@ -277,6 +301,7 @@ impl Desk {
             job: None,
             task_serial: None,
             frames: Default::default(),
+            closing: Default::default(),
             cancelling: false,
             question: String::new(),
             partial: String::new(),
@@ -569,7 +594,7 @@ impl Desk {
             pending_completed_reload = completed;
         }
         let scroll_anchor = self.transcript_list.logical_scroll_top();
-        let follow_tail = self.follows_reply();
+        let follow_tail = self.remember_tail();
         self.save_position(false, cx);
         self.reading.prepare_for_park();
         // Honor the safety invariant: queued follow-ups always pause on session switch.
@@ -676,6 +701,7 @@ impl Desk {
             .as_ref()
             .is_some_and(|ws| cx.global::<Library>().archived(&ws.root, &id));
         self.selected = id.clone();
+        view::placement::schedule(&self.db, cx);
         self.find = None;
 
         let switch_notice = if conflict {
@@ -976,6 +1002,9 @@ impl Desk {
                             .clone()
                             .filter(|t| Some(t) != s.data.background.as_ref());
                         s.data = data;
+                        if completed || show_loading {
+                            view::placement::schedule(&s.db, cx);
+                        }
                         if let Some(active) = attach {
                             s.watch_background(active, cx);
                         }
@@ -991,6 +1020,12 @@ impl Desk {
                             s.search_history(cx);
                         }
                         s.reveal_task(cx);
+                        if completed || show_loading {
+                            s.refresh_acp_title(cx);
+                        }
+                        if show_loading && !completed && !settled {
+                            s.restore_session_controls(cx);
+                        }
                         if completed {
                             s.next(cx);
                             if let Handoff::Submit { text, media } = handoff {
@@ -1093,16 +1128,24 @@ impl Desk {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(feature = "frame-profiler")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--measure-scroll")) {
+        return scroll_bench::run();
+    }
     if std::env::args_os()
         .nth(1)
         .is_some_and(|v| v == "--forge-background-turn")
     {
         return worker::run();
     }
-    let db = store::database()?;
+    let db = store::database_path()?;
     let mut args = std::env::args_os().skip(1).peekable();
     #[cfg(feature = "dev-reload")]
-    let watching = args.next_if(|s| s == "--dev-watch").is_some();
+    let restarting = args.next_if(|s| s == "--dev-restart").is_some();
+    #[cfg(not(feature = "dev-reload"))]
+    let restarting = false;
+    #[cfg(feature = "dev-reload")]
+    let watching = restarting || args.next_if(|s| s == "--dev-watch").is_some();
     #[cfg(not(feature = "dev-reload"))]
     let watching = false;
     let updated = !watching && args.next_if(|s| s == "--after-update").is_some();
@@ -1111,9 +1154,31 @@ fn main() -> anyhow::Result<()> {
         .then(|| args.next())
         .flatten()
         .and_then(|s| s.into_string().ok());
+    let launch = if restarting || updated {
+        instance::Launch::Replacement
+    } else {
+        instance::Launch::Normal
+    };
+    run_desktop(db, path, resume, launch, watching)
+}
+
+fn run_desktop(
+    db: PathBuf,
+    path: Option<PathBuf>,
+    resume: Option<String>,
+    launch: instance::Launch,
+    watching: bool,
+) -> anyhow::Result<()> {
+    #[cfg(not(any(feature = "dev-reload", all(windows, target_arch = "x86_64"))))]
+    let _ = watching;
+    let Some((_host, requests)) = instance::claim(&db, path.as_deref(), launch)? else {
+        return Ok(());
+    };
+    turnforge::Harness::open(&db)?;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
+            cx.set_app_identity("TurnForge.ForgeDesk", "ForgeDesk");
             gpui_kit::init(cx);
             cx.set_global(Preferences::load(&db));
             view::theme::install(cx);
@@ -1132,15 +1197,7 @@ fn main() -> anyhow::Result<()> {
             cx.set_global(AgentPool::default());
             #[cfg(all(windows, target_arch = "x86_64"))]
             updates::init(cx, watching);
-            let path = path.or_else(|| {
-                let prefs = cx.global::<Preferences>();
-                prefs
-                    .remember
-                    .then(|| prefs.recent.first().cloned())
-                    .flatten()
-                    .filter(|p| p.is_dir())
-            });
-            open_desk(db, path, resume, cx);
+            instance::serve(db, path, resume, requests, cx);
             #[cfg(feature = "dev-reload")]
             if watching {
                 dev::watch(cx);
@@ -1165,8 +1222,17 @@ fn window_options(title: &'static str, cx: &App) -> WindowOptions {
         ..Default::default()
     }
 }
-fn open_desk(db: PathBuf, path: Option<PathBuf>, resume: Option<String>, cx: &mut App) {
-    let options = window_options("ForgeDesk", cx);
+fn open_desk(
+    db: PathBuf,
+    path: Option<PathBuf>,
+    resume: Option<String>,
+    bounds: Option<WindowBounds>,
+    cx: &mut App,
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<Desk>)>> {
+    let mut options = window_options("ForgeDesk", cx);
+    if bounds.is_some() {
+        options.window_bounds = bounds;
+    }
     gpui_kit::open_window(options, cx, move |w, cx| {
         cx.new(|cx| {
             let mut desk = Desk::new(db, None, w, cx);
@@ -1176,5 +1242,4 @@ fn open_desk(db: PathBuf, path: Option<PathBuf>, resume: Option<String>, cx: &mu
             desk
         })
     })
-    .detach_and_log_err(cx);
 }

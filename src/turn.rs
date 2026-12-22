@@ -22,6 +22,16 @@ impl ProgressFrame {
 pub(crate) struct ProgressFrames(std::collections::VecDeque<(ProgressFrame, view::SessionKey)>);
 
 impl ProgressFrames {
+    pub(crate) fn relinquish(&mut self, key: &view::SessionKey) {
+        self.0.retain(|(frame, current)| {
+            if current == key {
+                frame.take();
+                return false;
+            }
+            true
+        });
+    }
+
     fn drain(
         &mut self,
         mut budget: view::state::FrameBudget,
@@ -82,6 +92,9 @@ impl Desk {
     }
 
     pub(crate) fn send_background(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.agents.draft_options.loading() {
+            return;
+        }
         if self.loading
             || self.picking
             || self.queue.editing
@@ -138,7 +151,7 @@ impl Desk {
             text.clone(),
         );
         if let Some(launch) = &mut request.acp {
-            launch.auto = self.agents.auto;
+            launch.auto = self.auto_once(cx);
             launch.selection = self.agents.choices.clone();
         }
         request.plan = self.agents.plan;
@@ -163,7 +176,8 @@ impl Desk {
                         s.notice = None;
                         s.data.pending = true;
                         s.data.background = Some(active.clone());
-                        cx.update_global::<view::Tasks, _>(|tasks, _| tasks.register(meta));
+                        s.start_send_flight(active.request_id(), cx);
+                        cx.update_global::<view::Tasks, _>(|tasks, cx| tasks.register(meta, cx));
                         s.save_position(false, cx);
                         s.watch_background(active, cx);
                     }
@@ -359,6 +373,9 @@ impl Desk {
     }
 
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agents.draft_options.loading() {
+            return;
+        }
         if self.reading.finish_after_drain.is_some() {
             self.complete_drained_turn(cx);
         }
@@ -467,7 +484,7 @@ impl Desk {
             input.clone(),
         );
         if let Some(launch) = &mut request.acp {
-            launch.auto = self.agents.auto;
+            launch.auto = self.auto_once(cx);
             launch.selection = self.agents.choices.clone();
         }
         if queued.is_none() {
@@ -492,7 +509,7 @@ impl Desk {
             cx.notify();
             return;
         };
-        let (job, mut events) =
+        let (job, events) =
             match Job::submit_pooled(request, queued.is_some(), pool.as_ref(), |future| {
                 cx.background_spawn(async move {
                     let _locks = locks;
@@ -512,7 +529,7 @@ impl Desk {
         self.job = Some(job);
         self.reading.live_summary.clear();
         self.report_id = id;
-        let owner = self.window;
+
         self.reply = cx.new(|cx| TextViewState::markdown("", cx));
         self.notice = None;
         if queued.is_none() {
@@ -529,7 +546,28 @@ impl Desk {
         self.agents.stop_note = None;
         self.status = launch_status(&label, warm);
         self.start_reply(queued.is_some());
+        if queued.is_none() {
+            self.start_send_flight(self.report_id.clone(), cx);
+        }
+        self.watch_turn(session_key, task_serial, events, cx);
+    }
+
+    pub(crate) fn watch_turn(
+        &self,
+        session_key: view::SessionKey,
+        task_serial: Option<usize>,
+        mut events: tokio::sync::mpsc::Receiver<()>,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self.window;
         cx.spawn(async move |this, cx| {
+            // A window handoff changes only the recipient. The original worker
+            // and its event stream keep running and are never submitted again.
+            let route = |cx: &mut App| {
+                task_serial
+                    .and_then(|serial| cx.global::<view::Tasks>().route(serial))
+                    .unwrap_or_else(|| (owner, this.clone()))
+            };
             #[cfg(feature = "frame-profiler")]
             let baseline = owner.update(cx, |_, window, _| {
                 window.reset_debug_frame_overlay_stats();
@@ -541,9 +579,9 @@ impl Desk {
                     continue;
                 }
                 let pending = frame.clone();
-                let target = this.clone();
+                let (window, target) = cx.update(route);
                 let key = session_key.clone();
-                if owner
+                if window
                     .update(cx, |_, window, cx| {
                         let _ = target.update(cx, |desk, cx| {
                             if desk.frames.0.is_empty() {
@@ -570,9 +608,11 @@ impl Desk {
             }
             // The worker owns every sender. Closure also covers replay, setup
             // failures and tasks which produced no text at all.
-            if this
+            let (_, target) = cx.update(route);
+            if target
                 .update(cx, |desk, cx| {
-                    desk.finish_turn_for(&session_key, task_serial, cx)
+                    desk.finish_turn_for(&session_key, task_serial, cx);
+                    desk.finish_close(cx);
                 })
                 .is_err()
             {
@@ -605,7 +645,7 @@ impl Desk {
         let Some(parked) = self.sessions.get_mut(key) else {
             return false;
         };
-        drain_parked_progress(parked, bounded)
+        drain_parked_progress(parked, &key.1, bounded, cx)
     }
 
     pub(crate) fn apply_progress_slice(&mut self, bounded: bool, cx: &mut Context<Self>) -> bool {
@@ -658,13 +698,21 @@ impl Desk {
         if let Some(input) = update.claimed {
             self.question = input;
         }
+        if let Some(title) = update.title {
+            self.data.set_title(&self.selected, &title, &self.question);
+            self.notify_header(cx);
+            self.notify_sidebar(cx);
+        }
         if let Some(form) = update.form {
+            view::Tasks::alert(self.task_serial, agent::Phase::WaitingForInput, cx);
             self.form = Some(view::FormView::new(form));
         }
         if let Some(a) = update.approval {
+            view::Tasks::alert(self.task_serial, agent::Phase::WaitingForApproval, cx);
             self.agents.approval = Some(a);
         }
         if let Some(c) = update.controls {
+            self.agents.draft_options = Default::default();
             self.agents.controls = c;
         }
         if let Some(n) = update.stop_note {
@@ -705,7 +753,7 @@ impl Desk {
             }
             return;
         };
-        let _ = drain_parked_progress(parked, false);
+        let _ = drain_parked_progress(parked, &key.1, false, cx);
         let Some(job) = parked.job.take() else {
             return;
         };
@@ -763,7 +811,12 @@ impl Desk {
     }
 }
 
-fn drain_parked_progress(parked: &mut view::ParkedSession, bounded: bool) -> bool {
+fn drain_parked_progress(
+    parked: &mut view::ParkedSession,
+    topic: &str,
+    bounded: bool,
+    cx: &mut App,
+) -> bool {
     if parked.job.is_none() {
         return false;
     }
@@ -790,13 +843,19 @@ fn drain_parked_progress(parked: &mut view::ParkedSession, bounded: bool) -> boo
     if let Some(input) = update.claimed {
         parked.question = input;
     }
+    if let Some(title) = update.title {
+        parked.data.set_title(topic, &title, &parked.question);
+    }
     if let Some(form) = update.form {
+        view::Tasks::alert(parked.task_serial, agent::Phase::WaitingForInput, cx);
         parked.form = Some(view::FormView::new(form));
     }
     if let Some(a) = update.approval {
+        view::Tasks::alert(parked.task_serial, agent::Phase::WaitingForApproval, cx);
         parked.agent.approval = Some(a);
     }
     if let Some(c) = update.controls {
+        parked.agent.draft_options = Default::default();
         parked.agent.controls = c;
     }
     if let Some(n) = update.stop_note {

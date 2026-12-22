@@ -14,7 +14,15 @@ pub enum Appearance {
     System,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Placement {
+    pub project: String,
+    pub topic: Option<String>,
+    pub rect: [i32; 4],
+    pub maximized: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preferences {
     #[serde(skip_serializing_if = "empty_widths")]
@@ -24,9 +32,17 @@ pub struct Preferences {
     pub appearance: Appearance,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub check_updates: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub direct_wheel: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mute_notifications: bool,
     pub split_diff: bool,
     pub installed_only: bool,
     pub remember: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restore_windows: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layout: Vec<Placement>,
     pub recent: Vec<PathBuf>,
     #[serde(skip)]
     pub error: Option<String>,
@@ -82,21 +98,20 @@ impl Preferences {
         if self.read_failed {
             return;
         }
-        let saved = Self {
-            appearance: self.appearance,
-            widths: self.widths,
-            terminal_height: self.terminal_height,
-            check_updates: self.check_updates,
-            split_diff: self.split_diff,
-            installed_only: self.installed_only,
-            remember: self.remember,
-            recent: if self.remember {
-                self.recent.clone()
-            } else {
-                vec![]
-            },
-            ..Default::default()
-        };
+        self.restore_windows &= self.remember;
+        if !self.restore_windows {
+            self.layout.clear();
+        } else {
+            self.layout.retain(|p| {
+                self.recent
+                    .iter()
+                    .any(|r| crate::library::scope(r) == p.project)
+            });
+        }
+        let mut saved = self.clone();
+        if !saved.remember {
+            saved.recent.clear();
+        }
         let write = || -> anyhow::Result<()> {
             let mut tmp = tempfile::NamedTempFile::new_in(db.parent().unwrap_or(Path::new(".")))?;
             serde_json::to_writer_pretty(&mut tmp, &saved)?;
@@ -122,12 +137,20 @@ mod tests {
         assert_eq!(prefs.appearance, Appearance::Dark);
         assert!(!prefs.check_updates);
         prefs.check_updates = true;
+        prefs.direct_wheel = true;
+        prefs.mute_notifications = true;
         prefs.appearance = Appearance::System;
         prefs.save(&db);
         let restored = Preferences::load(&db);
         assert_eq!(restored.appearance, Appearance::System);
         assert!(restored.split_diff);
         assert!(restored.check_updates);
+        assert!(restored.direct_wheel && restored.mute_notifications);
+        prefs.direct_wheel = false;
+        prefs.mute_notifications = false;
+        prefs.save(&db);
+        let restored = Preferences::load(&db);
+        assert!(!restored.direct_wheel && !restored.mute_notifications);
     }
 
     #[test]

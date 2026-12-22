@@ -1,4 +1,5 @@
 use super::*;
+mod settings;
 use crate::{
     interaction::{Approval, Choice, Controls},
     profiles::{self, Profile},
@@ -10,7 +11,42 @@ pub(crate) enum Panel {
 }
 
 #[derive(Default)]
+pub(crate) enum DraftOptions {
+    #[default]
+    Idle,
+    Loading(Uuid),
+    Ready,
+    Failed(String),
+}
+impl DraftOptions {
+    pub(crate) fn loading(&self) -> bool {
+        matches!(self, Self::Loading(_))
+    }
+
+    fn finish(
+        &mut self,
+        id: Uuid,
+        controls: &mut Controls,
+        choices: &mut Vec<Choice>,
+        result: Result<(Controls, Vec<Choice>), String>,
+    ) {
+        if !matches!(self, Self::Loading(active) if *active == id) {
+            return;
+        }
+        match result {
+            Ok((snapshot, confirmed)) => {
+                *choices = confirmed;
+                *controls = snapshot;
+                *self = Self::Ready;
+            }
+            Err(message) => *self = Self::Failed(message),
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct SessionAgentState {
+    pub draft_options: DraftOptions,
     pub controls: Controls,
     pub choices: Vec<Choice>,
     pub auto: bool,
@@ -27,6 +63,7 @@ pub(crate) struct Agents {
     pub all: Vec<Profile>,
     pub error: Option<String>,
     pub panel: Option<Panel>,
+    pub draft_options: DraftOptions,
     pub controls: Controls,
     pub choices: Vec<Choice>,
     pub auto: bool,
@@ -83,6 +120,7 @@ impl Agents {
     pub fn reset(&mut self) {
         self.probe = None;
         self.panel = None;
+        self.draft_options = DraftOptions::Idle;
         self.controls = Controls::default();
         self.choices.clear();
         self.auto = false;
@@ -95,6 +133,7 @@ impl Agents {
         self.probe = None;
         self.panel = None;
         SessionAgentState {
+            draft_options: std::mem::take(&mut self.draft_options),
             controls: std::mem::take(&mut self.controls),
             choices: std::mem::take(&mut self.choices),
             auto: std::mem::take(&mut self.auto),
@@ -109,6 +148,7 @@ impl Agents {
     pub(crate) fn restore_session(&mut self, state: SessionAgentState) -> (bool, bool) {
         self.probe = None;
         self.panel = None;
+        self.draft_options = state.draft_options;
         self.controls = state.controls;
         self.choices = state.choices;
         self.auto = state.auto;
@@ -121,6 +161,159 @@ impl Agents {
 }
 
 impl Desk {
+    pub(super) fn can_prepare_acp(&self) -> bool {
+        !self.native()
+            && self.job.is_none()
+            && self.data.queued.is_empty()
+            && !self.data.pending
+            && self.data.background.is_none()
+    }
+
+    pub(crate) fn restore_session_controls(&mut self, cx: &mut Context<Self>) {
+        if self.data.total_turns > 0
+            && self
+                .profile()
+                .is_some_and(|p| p.builtin.is_some() && p.selectable())
+            && self.agents.controls.groups.is_empty()
+            && matches!(self.agents.draft_options, DraftOptions::Idle)
+        {
+            self.prepare_acp(cx);
+        }
+    }
+
+    pub(super) fn prepare_acp(&mut self, cx: &mut Context<Self>) {
+        self.prepare_choices(self.agents.choices.clone(), cx);
+    }
+
+    fn prepare_choices(&mut self, choices: Vec<Choice>, cx: &mut Context<Self>) {
+        if !self.can_prepare_acp() || self.agents.draft_options.loading() {
+            return;
+        }
+        let (Some(ws), Some(profile), Some(pool)) = (
+            &self.workspace,
+            self.profile(),
+            cx.try_global::<AgentPool>(),
+        ) else {
+            return;
+        };
+        let Some(program) = profile.program.clone() else {
+            return;
+        };
+        let pool = pool.0.clone();
+        let key = (ws.root.clone(), self.selected.clone());
+        let id = Uuid::new_v4();
+        let mut request = Request::for_profile(
+            profile,
+            program,
+            self.db.clone(),
+            ws,
+            &self.selected,
+            id.to_string(),
+            String::new(),
+        );
+        let Some(launch) = request.acp.as_mut() else {
+            return;
+        };
+        launch.auto = self.auto_once(cx);
+        let bound = self.data.total_turns > 0;
+        let saved = choices
+            .is_empty()
+            .then(|| self.saved_settings(cx))
+            .flatten()
+            .map(|v| v.choices.clone())
+            .unwrap_or_default();
+        if !bound {
+            launch.selection = choices.clone();
+        }
+        self.agents.draft_options = DraftOptions::Loading(id);
+        let work = cx.background_spawn(async move {
+            let _locks =
+                worker::reserve(&request).map_err(|_| "工作区正在使用，请稍后重试".to_string())?;
+            if bound {
+                request.restore_acp_controls(&pool).await
+            } else {
+                request.prepare_acp(&pool).await
+            }
+            .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await.map(|controls| {
+                let selected = if choices.is_empty() {
+                    crate::session_settings::validated(&controls, &saved)
+                } else {
+                    choices
+                };
+                (controls, selected)
+            });
+            let _ = this.update(cx, |s, cx| {
+                if s.is_current_session(&key) {
+                    let save = matches!(s.agents.draft_options, DraftOptions::Loading(active) if active == id)
+                        && !bound && result.as_ref().is_ok_and(|(_, choices)| !choices.is_empty());
+                    s.agents.draft_options.finish(
+                        id,
+                        &mut s.agents.controls,
+                        &mut s.agents.choices,
+                        result,
+                    );
+                    if save {
+                        s.persist_acp_choices(cx);
+                    }
+                    cx.notify();
+                } else if let Some(parked) = s.sessions.get_mut(&key) {
+                    parked.agent.draft_options.finish(
+                        id,
+                        &mut parked.agent.controls,
+                        &mut parked.agent.choices,
+                        result,
+                    );
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn choose_acp(&mut self, value: Choice, cx: &mut Context<Self>) {
+        use crate::interaction::Role;
+        if self.agents.draft_options.loading() || self.job.is_some() {
+            return;
+        }
+        let role = |choice: &Choice| {
+            self.agents
+                .controls
+                .groups
+                .iter()
+                .find(|g| g.values.iter().any(|(_, v, _)| v == choice))
+                .map(|g| g.role)
+        };
+        let model = role(&value) == Some(Role::Model);
+        let mut choices = self.agents.choices.clone();
+        choices.retain(|v| v.key() != value.key() && !(model && role(v) == Some(Role::Thinking)));
+        if model {
+            choices.insert(0, value);
+        } else {
+            choices.push(value);
+        }
+        if self.data.total_turns == 0
+            && matches!(
+                self.agents.draft_options,
+                DraftOptions::Ready | DraftOptions::Failed(_)
+            )
+        {
+            self.prepare_choices(choices, cx);
+            return;
+        }
+        self.agents.choices = choices;
+        self.persist_acp_choices(cx);
+        cx.notify();
+    }
+
+    fn persist_acp_choices(&mut self, cx: &mut Context<Self>) {
+        let choices =
+            crate::session_settings::validated(&self.agents.controls, &self.agents.choices);
+        self.edit_settings(cx, |saved| saved.choices = choices);
+    }
+
     pub(crate) fn profile(&self) -> Option<&Profile> {
         Profile::for_topic(&self.agents.all, &self.selected)
     }
@@ -148,17 +341,21 @@ impl Desk {
                 |p| format!("{} · {} · 管理智能体", p.label, p.protocol),
             ))
             .child(div().max_w(px(132.)).truncate().child(self.agent_name()))
-            .on_click(cx.listener(|s, _, _, cx| {
-                s.workspace_panel = false;
-                s.close_review(cx);
-                s.agents.panel = if s.agents.panel == Some(Panel::Agents) {
-                    None
-                } else {
-                    Some(Panel::Agents)
-                };
-                cx.notify()
-            }))
+            .on_click(cx.listener(|s, _, w, cx| s.toggle_agents(w, cx)))
     }
+
+    pub(super) fn toggle_agents(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.agents.panel == Some(Panel::Agents) {
+            self.dismiss_escape_layer(state::EscapeLayer::AgentsPanel, w, cx);
+            return;
+        }
+        self.workspace_panel = false;
+        self.close_review(cx);
+        self.agents.panel = Some(Panel::Agents);
+        self.navigation_focus.focus(w, cx);
+        cx.notify();
+    }
+
     fn probe(&mut self, ix: usize, cx: &mut Context<Self>) {
         if self.agents.probing.is_some() {
             return;
@@ -197,71 +394,7 @@ impl Desk {
             .min_h_0()
             .overflow_y_scroll();
         if settings {
-            body = body.child("选项由智能体在对话时报告，下一轮发送前会再次校验。");
-            if self.agents.controls.groups.is_empty() && self.agents.controls.commands.is_empty() {
-                body = body.child("还没有可用的设置或命令。发送一轮消息后再查看。");
-            }
-            body = body.child(
-                Button::new("defaults")
-                    .outline()
-                    .label("清除本地选择")
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.agents.choices.clear();
-                        cx.notify()
-                    })),
-            );
-            let mut n = 0usize;
-            for group in &self.agents.controls.groups {
-                let mut row = h_flex().flex_wrap().gap_2();
-                for (name, choice, current) in &group.values {
-                    n += 1;
-                    let chosen = self.agents.choices.iter().find(|c| c.key() == choice.key());
-                    let selected = chosen.map_or(*current, |c| c == choice);
-                    let value = choice.clone();
-                    row = row.child(
-                        Button::new(("opt", n))
-                            .small()
-                            .outline()
-                            .label(if selected {
-                                format!("✓ {name}")
-                            } else {
-                                name.clone()
-                            })
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.agents.choices.retain(|v| v.key() != value.key());
-                                s.agents.choices.push(value.clone());
-                                cx.notify();
-                            })),
-                    );
-                }
-                body = body.child(
-                    v_flex()
-                        .flex_shrink_0()
-                        .p_3()
-                        .gap_2()
-                        .rounded_lg()
-                        .bg(rgb(palette().surface))
-                        .child(group.label.clone())
-                        .child(row),
-                );
-            }
-            for (ix, (name, description)) in self.agents.controls.commands.iter().enumerate() {
-                let cmd = format!("/{name} ");
-                body = body.child(
-                    Button::new(("slash", ix))
-                        .ghost()
-                        .label(format!("/{name}   {description}"))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            let text = format!("{}{}", cmd, s.input.read(cx).value());
-                            s.input.update(cx, |i, cx| {
-                                i.set_value(text, w, cx);
-                                i.focus(w, cx);
-                            });
-                            s.agents.panel = None;
-                            cx.notify()
-                        })),
-                );
-            }
+            body = body.child(self.settings_content(cx));
         } else {
             body = body.gap_1();
             if let Some(err) = &self.agents.error {
@@ -464,7 +597,7 @@ impl Desk {
             .py_4()
             .gap_3()
             .w_full()
-            .max_w(px(860.))
+            .when(!settings, |el| el.max_w(px(860.)))
             .flex_1()
             .min_h_0()
             .child(
@@ -472,20 +605,31 @@ impl Desk {
                     .gap_3()
                     .child(
                         Button::new("back")
+                            .track_focus(&self.navigation_focus)
                             .ghost()
                             .icon(I::ArrowLeft)
-                            .label("返回对话")
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.agents.panel = None;
-                                cx.notify()
+                            .accessibility_label("返回对话")
+                            .tooltip("返回对话 (Esc)")
+                            .when(!settings, |b| b.label("返回对话"))
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                s.dismiss_escape_layer(state::EscapeLayer::AgentsPanel, w, cx)
                             })),
                     )
-                    .child(if settings {
-                        "会话设置与命令"
-                    } else {
-                        "智能体管理"
-                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(settings, |el| {
+                                el.text_size(px(17.)).font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .child(if settings {
+                                "会话设置与命令"
+                            } else {
+                                "智能体管理"
+                            }),
+                    )
                     .child(div().flex_1())
+                    .when(settings, |el| el.child(self.settings_actions(cx)))
                     .when(!settings, |el| {
                         el.child(
                             Button::new("reload-agents")
@@ -546,6 +690,25 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::{Agents, Choice, Profile, profiles};
+
+    #[test]
+    fn draft_options_reject_stale_and_unconfirmed_selections() {
+        use super::{Controls, DraftOptions, Uuid};
+        let id = Uuid::new_v4();
+        let mut state = DraftOptions::Loading(id);
+        let mut controls = Controls::default();
+        let mut choices = vec![Choice::Mode("read".into())];
+        state.finish(
+            Uuid::new_v4(),
+            &mut controls,
+            &mut choices,
+            Ok((Controls::default(), vec![])),
+        );
+        assert!(state.loading());
+        state.finish(id, &mut controls, &mut choices, Err("refused".into()));
+        assert!(matches!(state, DraftOptions::Failed(_)));
+        assert_eq!(choices, [Choice::Mode("read".into())]);
+    }
 
     fn catalog() -> Vec<Profile> {
         let mut list = profiles::parse("{}").unwrap();

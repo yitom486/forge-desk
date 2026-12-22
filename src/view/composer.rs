@@ -38,6 +38,7 @@ impl Desk {
     }
 
     pub(super) fn composer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let composer_bounds = self.reading.composer_bounds.clone();
         let left = if self.sessions_visible(window) {
             PanelSize::Sessions.extent(window, cx, 242., px(0.))
         } else {
@@ -77,24 +78,13 @@ impl Desk {
                         .child(hint),
                 )
             })
-            .when(
-                setup.is_none() && !self.native() && self.agents.approval.is_none(),
-                |el| {
-                    el.child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette().accent))
-                            .child("外部 ACP 程序使用本机权限，授权选项仅控制它主动发起的请求。"),
-                    )
-                },
-            )
             .when_some(self.notice.clone(), |el, msg| {
                 el.child(div().text_color(rgb(palette().accent)).child(msg))
             })
             .when(self.data.background.is_some(),|el|{
                 el.child(h_flex().w_full().gap_2()
                     .child(div().flex_1().min_w_0().text_color(rgb(palette().accent))
-                        .child("后台执行中 · 关闭窗口后仍会继续"))
+                        .child("后台执行中"))
                     .child(Button::new("stop-background").small().outline().label("停止后台任务")
                         .on_click(cx.listener(|s,_,_,cx|s.stop_background(cx)))))
             })
@@ -102,7 +92,7 @@ impl Desk {
                 el.child(
                     h_flex().w_full().gap_2()
                         .child(div().flex_1().min_w_0().text_color(rgb(palette().accent))
-                        .child("上次执行结果尚未确认，已暂停发送。请核对智能体记录和文件变更，避免重复执行。"))
+                        .child("上次执行结果未确认，已暂停发送。请核对记录和文件变更。"))
                         .child(Button::new("refresh-receipt").small().outline().icon(I::RefreshCw)
                             .label("刷新回执").tooltip("重新读取本地会话状态，不向智能体发送请求")
                             .disabled(self.loading || busy)
@@ -118,6 +108,8 @@ impl Desk {
             .child(
                 v_flex()
                     .id("composer-box")
+                    .relative()
+                    .child(canvas(move |bounds, _, _| composer_bounds.set(Some(bounds)), |_, _, _, _| {}).absolute().inset_0().size_full())
                     .on_drop::<ExternalPaths>(cx.listener(|s,files:&ExternalPaths,w,cx|s.import(media::Import::Paths(files.paths().to_vec()),w,cx)))
                     .drag_over::<ExternalPaths>(|style,_,_,_|style.border_color(rgb(palette().accent)).border_2())
                     .test_support()
@@ -169,12 +161,13 @@ impl Desk {
                                 },
                             )
                             .when(!self.native() && setup.is_none(), |el| {
-                                el.child(
+                                el.children(self.acp_menus(busy || blocked, compact, cx)).child(
                                     Button::new("acp-settings")
                                         .small()
                                         .ghost()
                                         .icon(I::Cpu)
-                                        .label("设置与命令")
+                                        .when(self.agents.controls.groups.is_empty(), |b| b.label("设置与命令"))
+                                        .tooltip("设置与命令")
                                         .disabled(busy || blocked)
                                         .on_click(cx.listener(|s, _, _, cx| {
                                             s.agents.panel = Some(Panel::Settings);
@@ -200,7 +193,7 @@ impl Desk {
                                     }
                                 })
                             })
-                            .child(self.permission_menu(busy || blocked, compact, cx))
+                            .child(self.permission_menu(busy || blocked || self.agents.draft_options.loading(), compact, cx))
                             .when(self.native(), |el| {
                                 el.child(
                                     Button::new("plan")
@@ -220,7 +213,7 @@ impl Desk {
                                 el.child(Button::new("send-background").small().ghost()
                                     .when(compact, |b|b.icon(I::Play)).when(!compact,|b|b.label("后台发送"))
                                     .tooltip("后台发送 · 关闭后仍继续，可重开会话查看输出、审批或回答问题。")
-                                    .disabled(blocked || self.reading.finish_after_drain.is_some())
+                                    .disabled(blocked || self.agents.draft_options.loading() || self.reading.finish_after_drain.is_some())
                                     .on_click(cx.listener(|s,_,w,cx|s.send_background(w,cx))))
                             })
                             .when(!busy, |el| {
@@ -236,7 +229,7 @@ impl Desk {
                                         .small()
                                         .primary()
                                         .disabled(
-                                            blocked || (setup.is_some() && self.loading_changes),
+                                            blocked || self.agents.draft_options.loading() || (setup.is_some() && self.loading_changes),
                                         )
                                         .icon(if setup.is_some() { I::Cpu } else { I::ArrowUp })
                                         .label(if setup.is_some() {

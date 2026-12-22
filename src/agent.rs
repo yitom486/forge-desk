@@ -28,6 +28,7 @@ use turnforge::{
 pub struct Progress {
     pub form: Option<Form>,
     pub claimed: Option<String>,
+    pub title: Option<String>,
     pub status: String,
     pub text: String,
     pub summary: String,
@@ -220,6 +221,9 @@ impl Job {
         let summary = feed.clone();
         let interactions = feed.clone();
         let text = feed.clone();
+        let titles = feed.clone();
+        let metadata = Arc::new(Mutex::new(None));
+        let latest = metadata.clone();
         let label = request
             .acp
             .as_ref()
@@ -227,6 +231,10 @@ impl Job {
         let agent = request
             .agent()?
             .with_stop_note(note)
+            .with_session_title(move |id, value| {
+                *latest.lock().unwrap() = Some((id.to_owned(), value.to_owned()));
+                titles.update(|p| p.title = Some(value.to_owned()));
+            })
             .with_summary(move |delta| summary.update(|p| p.summary.push_str(delta)))
             .with_queue_claim(move |input| claim.update(|p| p.claimed = Some(input.into())))
             .with_context(move |used, cap| context.observe(|r| r.context = Some((used, cap))))
@@ -247,6 +255,11 @@ impl Job {
         } else {
             Submission::Text(request.input)
         };
+        let identity = (
+            request.db.clone(),
+            request.key.clone(),
+            agent.profile().to_owned(),
+        );
         let db = request.db;
         let open_store = move || Harness::open(db);
         let emit = move |chunk: &str| text.update(|p| p.text.push_str(chunk));
@@ -283,6 +296,14 @@ impl Job {
                 }
             };
             let (reply, ()) = tokio::join!(worker.finish(), observe);
+            // Persist only after the session binding has settled. Metadata is
+            // best-effort and cannot change the outcome of the submission.
+            if let Some((thread, title)) = metadata.lock().unwrap().take() {
+                let (db, key, profile) = identity;
+                let _ = Harness::open(db).and_then(|mut ledger| {
+                    ledger.cache_title(&key, &profile, &thread, &title, true)
+                });
+            }
             *result.lock().unwrap() = Some(
                 reply
                     .map(|reply| {
@@ -340,6 +361,7 @@ impl Job {
             let mut update = Progress {
                 form: pending.form.take(),
                 claimed: pending.claimed.take(),
+                title: pending.title.take(),
                 status: std::mem::take(&mut pending.status),
                 text: String::new(),
                 summary: std::mem::take(&mut pending.summary),

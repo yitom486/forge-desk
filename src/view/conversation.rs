@@ -1,10 +1,12 @@
 mod disclosure;
 mod drip;
 mod estimate;
+mod flight;
 mod parts;
 mod rail;
 pub(super) mod rich;
 mod scroll;
+mod segment_cache;
 mod snap;
 mod trace;
 use super::*;
@@ -20,6 +22,13 @@ use gpui_kit::{base::ScrollBounce, component::scroll::ScrollableElement as _};
 pub(crate) use parts::AnswerParts;
 
 use std::collections::HashSet;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JumpAction {
+    Latest,
+    Unread,
+    Resume,
+}
 
 const REPLY_FADE: Duration = Duration::from_millis(150);
 const REPLY_STAGGER: Duration = Duration::from_millis(4);
@@ -48,6 +57,9 @@ impl ReplyFrame {
 
 #[derive(Default)]
 pub(crate) struct Reading {
+    pub(crate) segments: segment_cache::Segments,
+    flight: Option<flight::Flight>,
+    pub(super) composer_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     pub(crate) live_summary: String,
     trace_open: HashSet<(String, &'static str)>,
     pub(super) navigation: scroll::Navigation,
@@ -79,6 +91,8 @@ pub(crate) struct Reading {
 
 impl Reading {
     pub(crate) fn prepare_for_park(&mut self) {
+        self.segments.trim(6);
+        self.flight = None;
         self.load_token = Default::default();
         self.copy_token = Default::default();
         self.drip_wake = None;
@@ -95,6 +109,7 @@ impl Reading {
     /// parked session is compressed into a [`super::cold_pack::ColdPack`], while keeping
     /// user reading state (`folded`, `raw_answers`, `full_questions`, `located`, `row_hint`).
     pub(crate) fn release_derived_for_cold_pack(&mut self) {
+        self.segments.trim(0);
         self.rows = Default::default();
         self.references.clear();
         self.references.shrink_to_fit();
@@ -696,72 +711,85 @@ impl Desk {
     pub(super) fn transcript(&self, cx: &Context<Self>) -> impl IntoElement {
         let desk = cx.entity();
         let following = self.follows_reply();
+        let jump = self.jump_action();
         let rows = list(self.transcript_list.clone(), move |row, window, cx| {
-            let state = desk.read(cx);
-            let (ix, start, end) = state.reading.rows.locate(row);
-            // TextView samples its fade at paint time. Only request extra samples
-            // for the visible tail. Word staggering spans at most one more fade.
-            if ix == state.data.turns.len()
-                && end.is_none()
-                && following
-                && (state.job.is_some() || state.reading.finish_after_drain.is_some())
-                && !state.cancelling
-                && !cx.reduce_motion()
-                && window.is_visible()
-                && window.is_window_active()
-                && state
-                    .turn_bar
-                    .last_delta
-                    .is_some_and(|t| t.elapsed() < REPLY_FADE * 2)
-            {
-                state.schedule_reply_frame(window, desk.downgrade(), ReplyFrame::Paint);
-            }
-            let folded = state
-                .data
-                .turns
-                .get(ix)
-                .is_some_and(|t| state.reading.folded.contains(&t.request));
-            let tail = folded || end.is_none();
-            let body = if start == 0 {
-                state.turn_row(ix, end, desk.clone(), cx).into_any_element()
-            } else if let Some(turn) = state.data.turns.get(ix)
-                && state.reading.raw_answers.contains(&turn.request)
-            {
-                div()
+            desk.update(cx, |state, cx| {
+                let (ix, start, end) = state.reading.rows.locate(row);
+                // TextView samples its fade at paint time. Only request extra samples
+                // for the visible tail. Word staggering spans at most one more fade.
+                if ix == state.data.turns.len()
+                    && end.is_none()
+                    && following
+                    && (state.job.is_some() || state.reading.finish_after_drain.is_some())
+                    && !state.cancelling
+                    && !cx.reduce_motion()
+                    && window.is_visible()
+                    && window.is_window_active()
+                    && state
+                        .turn_bar
+                        .last_delta
+                        .is_some_and(|t| t.elapsed() < REPLY_FADE * 2)
+                {
+                    state.schedule_reply_frame(window, desk.downgrade(), ReplyFrame::Paint);
+                }
+                let folded = state
+                    .data
+                    .turns
+                    .get(ix)
+                    .is_some_and(|t| state.reading.folded.contains(&t.request));
+                let tail = folded || end.is_none();
+                let body = if start == 0 {
+                    state
+                        .turn_row(
+                            ix,
+                            end,
+                            desk.clone(),
+                            following
+                                && window.is_visible()
+                                && window.is_window_active()
+                                && !cx.reduce_motion(),
+                            cx,
+                        )
+                        .into_any_element()
+                } else if let Some(turn) = state.data.turns.get(ix)
+                    && state.reading.raw_answers.contains(&turn.request)
+                {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_2()
+                        .child(state.source_page(ix, start, end, cx))
+                        .into_any_element()
+                } else {
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_2()
+                        .when(
+                            !tail && !state.reading.rows.parts(ix).code_page(start, end).1,
+                            |el| el.pb_3(),
+                        )
+                        .child(state.answer_bubble(ix, start, end, &desk, cx))
+                        .into_any_element()
+                };
+                if !tail {
+                    return body;
+                }
+                // Folded messages have only a header row, even when the underlying
+                // document has more cuts. Emit exactly one footer in all modes.
+                let animate = following
+                    && window.is_visible()
+                    && window.is_window_active()
+                    && !cx.reduce_motion();
+                v_flex()
                     .w_full()
                     .min_w_0()
-                    .px_2()
-                    .child(state.source_page(ix, start, end, cx))
+                    .pb_3()
+                    .gap_1()
+                    .child(body)
+                    .child(state.answer_footer(ix, desk.clone(), following, animate))
                     .into_any_element()
-            } else {
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px_2()
-                    .when(
-                        !tail && !state.reading.rows.parts(ix).code_page(start, end).1,
-                        |el| el.pb_3(),
-                    )
-                    .child(state.answer_bubble(ix, start, end, &desk))
-                    .into_any_element()
-            };
-            if !tail {
-                return body;
-            }
-            // Folded messages have only a header row, even when the underlying
-            // document has more cuts. Emit exactly one footer in all modes.
-            let animate = following
-                && window.is_visible()
-                && window.is_window_active()
-                && !cx.reduce_motion();
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .pb_3()
-                .gap_1()
-                .child(body)
-                .child(state.answer_footer(ix, desk.clone(), following, animate))
-                .into_any_element()
+            })
         })
         .size_full()
         .min_h_0();
@@ -798,6 +826,53 @@ impl Desk {
                         },
                     ),
             )
+            .when(!following, |el| {
+                // Measuring variable-height rows can bring the tail back into view.
+                // Reconcile only a changed action, without polling the next frame.
+                let owner = cx.weak_entity();
+                el.child(
+                    canvas(
+                        move |_, _, cx| {
+                            let Some(desk) = owner.upgrade() else { return };
+                            if desk.read(cx).jump_action() != jump {
+                                cx.defer(move |cx| desk.update(cx, |s, cx| s.notify_timeline(cx)));
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute(),
+                )
+            })
+            .when_some(jump, |el, action| {
+                use gpui_kit::component::ActiveTheme;
+                let label = match action {
+                    JumpAction::Latest => "跳到最新",
+                    JumpAction::Unread => "有新内容",
+                    JumpAction::Resume => "继续跟随",
+                };
+                el.child(
+                    h_flex()
+                        .absolute()
+                        .bottom(px(16.))
+                        .left_0()
+                        .right_0()
+                        .justify_center()
+                        .child(
+                            Button::new("latest")
+                                .primary()
+                                .small()
+                                .rounded(cx.theme().radius_full())
+                                .h(px(32.))
+                                .px_3()
+                                .shadow_sm()
+                                .icon(I::ArrowDown)
+                                .label(label)
+                                .accessibility_label(label)
+                                .tooltip("跳到最新消息并恢复跟随")
+                                .on_click(cx.listener(|s, _, w, cx| s.latest(w, cx))),
+                        ),
+                )
+            })
     }
 
     fn question_message(
@@ -806,6 +881,7 @@ impl Desk {
         request: &str,
         question: &str,
         desk: Entity<Self>,
+        motion: bool,
     ) -> Message {
         let preview = question_preview(question);
         let expanded = self.reading.full_questions.contains(request);
@@ -817,54 +893,52 @@ impl Desk {
             _ => question.to_owned(),
         };
         let source = desk.clone();
+        let bubble = Bubble::new()
+            .with_variant(BubbleVariant::Secondary)
+            .alignment(MessageAlignment::End)
+            .content(
+                BubbleContent::new()
+                    .bg(rgb(palette().surface))
+                    .text_color(rgb(palette().text))
+                    .px_4()
+                    .py_3()
+                    .text_size(px(14.))
+                    .rounded_xl()
+                    .rounded_tr_sm()
+                    .when(
+                        self.find.as_ref().and_then(Find::current) == Some(ix),
+                        |el| el.border_color(rgb(palette().accent)),
+                    )
+                    .when_some(
+                        self.reading
+                            .located
+                            .as_ref()
+                            .filter(|(_, id)| id == request),
+                        |el, (number, _)| {
+                            el.child(
+                                div()
+                                    .text_color(rgb(palette().accent))
+                                    .text_size(px(12.))
+                                    .child(format!("任务 #{number} · 第 {} 轮", ix + 1)),
+                            )
+                        },
+                    )
+                    .child(disclosure::animated_clip(
+                        div().child(shown),
+                        q_frame,
+                        palette().surface,
+                    )),
+            );
+        let bubble = match &self.reading.flight {
+            Some(flight) if motion => flight.bubble(request, bubble),
+            _ => bubble.into_any_element(),
+        };
         Message::new()
             .id(SharedString::from(format!("question-{request}")))
             .role(Role::ListItem)
             .alignment(MessageAlignment::End)
             .gap_1()
-            .content(
-                MessageContent::new().bubble(
-                    Bubble::new()
-                        .with_variant(BubbleVariant::Secondary)
-                        .alignment(MessageAlignment::End)
-                        .content(
-                            BubbleContent::new()
-                                .bg(rgb(palette().surface))
-                                .text_color(rgb(palette().text))
-                                .px_4()
-                                .py_3()
-                                .text_size(px(14.))
-                                .rounded_xl()
-                                .rounded_tr_sm()
-                                .when(
-                                    self.find.as_ref().and_then(Find::current) == Some(ix),
-                                    |el| el.border_color(rgb(palette().accent)),
-                                )
-                                .when_some(
-                                    self.reading
-                                        .located
-                                        .as_ref()
-                                        .filter(|(_, id)| id == request),
-                                    |el, (number, _)| {
-                                        el.child(
-                                            div()
-                                                .text_color(rgb(palette().accent))
-                                                .text_size(px(12.))
-                                                .child(format!(
-                                                    "任务 #{number} · 第 {} 轮",
-                                                    ix + 1
-                                                )),
-                                        )
-                                    },
-                                )
-                                .child(disclosure::animated_clip(
-                                    div().child(shown),
-                                    q_frame,
-                                    palette().surface,
-                                )),
-                        ),
-                ),
-            )
+            .content(MessageContent::new().child(bubble))
             .footer(
                 MessageFooter::new()
                     .content_inset(false)
@@ -994,7 +1068,6 @@ impl Desk {
                 live && following && self.agents.approval.is_none() && self.form.is_none(),
                 |el| {
                     let label = self.progress_label();
-                    let handle = desk.clone();
                     el.child(div().flex_1().min_w_0().truncate().map(|slot| {
                         if animate && !self.cancelling {
                             slot.child(
@@ -1008,21 +1081,6 @@ impl Desk {
                             slot.child(label)
                         }
                     }))
-                    .when(!self.cancelling, |el| {
-                        el.child(
-                            Button::new("stream-follow")
-                                .small()
-                                .ghost()
-                                .label("暂停跟随")
-                                .tooltip("仅暂停自动滚动，智能体会继续执行")
-                                .on_click(move |_, _, cx| {
-                                    handle.update(cx, |s, cx| {
-                                        s.pause_reply_follow();
-                                        s.notify_timeline(cx);
-                                    })
-                                }),
-                        )
-                    })
                 },
             )
             .when(current, |el| {
@@ -1057,6 +1115,7 @@ impl Desk {
         start: usize,
         end: Option<usize>,
         desk: &Entity<Self>,
+        cx: &mut App,
     ) -> Bubble {
         let saved = self.data.turns.get(ix);
         let answer = saved.map_or(self.displayed_partial(), |t| t.output.as_str());
@@ -1078,10 +1137,18 @@ impl Desk {
         };
         let text = match state {
             Some(view) => TextView::new(view),
-            None => TextView::markdown(
-                SharedString::from(format!("answer-{ix}-{start}")),
-                parts.display(answer, start, end).into_owned(),
-            ),
+            None => {
+                let request = saved.map_or(&self.report_id, |turn| &turn.request);
+                let source = parts.display(answer, start, end);
+                if let Some(state) = self.reading.segments.get(request, start, &source, cx) {
+                    TextView::new(&state)
+                } else {
+                    TextView::markdown(
+                        SharedString::from(format!("answer-{ix}-{start}")),
+                        source.into_owned(),
+                    )
+                }
+            }
         };
         let live = saved.is_none()
             && (self.job.is_some()
@@ -1177,7 +1244,8 @@ impl Desk {
         ix: usize,
         end: Option<usize>,
         desk: Entity<Self>,
-        cx: &App,
+        motion: bool,
+        cx: &mut App,
     ) -> impl IntoElement {
         let active = ix == self.data.turns.len();
         let show_report = active
@@ -1197,7 +1265,7 @@ impl Desk {
             ),
         };
         let trace = self.data.timeline.get(request);
-        let user = self.question_message(ix, request, question, desk.clone());
+        let user = self.question_message(ix, request, question, desk.clone(), motion);
         let long = !active && long_answer(answer);
         let folded = long && self.reading.folded.contains(request);
         let raw = !active && self.reading.raw_answers.contains(request);
@@ -1288,12 +1356,12 @@ impl Desk {
                 |el| {
                     if ans_frame.is_some() {
                         el.child(disclosure::animated_clip(
-                            self.answer_bubble(ix, 0, body_end, &answer_desk),
+                            self.answer_bubble(ix, 0, body_end, &answer_desk, cx),
                             ans_frame,
                             palette().background,
                         ))
                     } else {
-                        el.bubble(self.answer_bubble(ix, 0, end, &answer_desk))
+                        el.bubble(self.answer_bubble(ix, 0, end, &answer_desk, cx))
                     }
                 },
             );

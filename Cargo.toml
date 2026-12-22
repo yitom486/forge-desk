@@ -13,6 +13,11 @@ ui-tests = ["gpui-kit/test-support"]
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "=3.0.12"
 
+[target.'cfg(windows)'.dependencies]
+winrt-toast-reborn = "=0.3.8"
+winsafe = { version = "=0.0.29", features = ["user"] }
+raw-window-handle = "0.6"
+
 [dependencies]
 hayro = "=0.10.0"
 markdown = "=1.0.0"
@@ -30,7 +35,7 @@ sha2 = "0.10"
 flate2 = "1.1"
 turnforge = { path = "../turnforge", version = "=0.1.5", features = ["native", "chord"] }
 gpui-kit = { version = "=1.0.0", features = ["syntect"] }
-tokio = { version = "1", features = ["macros", "io-util", "rt", "sync", "time", "process", "net"] }
+tokio = { version = "1", features = ["macros", "io-util", "rt-multi-thread", "sync", "time", "process", "net"] }
 directories = "6"
 uuid = { version = "1", features = ["v4", "serde"] }
 anyhow = "1"
@@ -54,3 +59,6 @@ debug = 0
 
 [profile.release]
 strip = true
+
+[lints.rust]
+unsafe_code = "forbid"

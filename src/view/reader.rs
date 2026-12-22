@@ -187,7 +187,7 @@ impl Reader {
 }
 
 impl Render for Reader {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut bar = h_flex().gap_1().flex_shrink_0();
         if self.detached {
             bar = bar.child(
@@ -253,7 +253,9 @@ impl Render for Reader {
             .text_size(px(13.))
             .text_color(rgb(palette().text))
             .bg(rgb(palette().background))
-            .when(self.detached, |el| el.p_4())
+            .when(self.detached, |el| {
+                el.p_4().child(crate::view::wheel::listener(window, cx))
+            })
             .when(!self.detached, |el| el.p_2().rounded_md())
             .child(bar)
             .child(

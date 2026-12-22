@@ -41,6 +41,113 @@ fn done(job: Job) -> Result<String, String> {
 }
 #[test]
 #[ignore = "requires both local test peers"]
+fn acp_title_survives_partial_updates_and_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = request(dir.path(), "first", "title-test", "controls");
+    let db = req.db.clone();
+    let key = req.key.clone();
+    let profile = req.agent().unwrap().profile().to_owned();
+    let job = start(req);
+    wait_for(|| job.done());
+    assert_eq!(job.progress().title.as_deref(), Some("Title demo"));
+    done(job).unwrap();
+    let data = Workspace::open(dir.path())
+        .unwrap()
+        .load(&db, "test~peer")
+        .unwrap();
+    assert_eq!(data.sessions, [("test~peer".into(), "Title demo".into())]);
+    let mut store = turnforge::Harness::open(&db).unwrap();
+    assert!(
+        store
+            .cache_title(&key, &profile, "wrong-thread", "other", true)
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore = "optional installed ACP session/list check, requires a known titled session"]
+fn installed_acp_title_lookup() {
+    let Ok(thread) = std::env::var("FORGEDESK_TITLE_THREAD") else {
+        return;
+    };
+    let root = std::env::var("FORGEDESK_TITLE_ROOT").unwrap();
+    let topic = std::env::var("FORGEDESK_TITLE_TOPIC").unwrap();
+    let ws = Workspace::open(Path::new(&root)).unwrap();
+    let profiles = crate::profiles::parse("{}").unwrap();
+    let profile = crate::profiles::Profile::for_topic(&profiles, &topic).unwrap();
+    assert!(profile.builtin.is_some());
+    let tmp = tempfile::tempdir().unwrap();
+    let req = Request::for_profile(
+        profile,
+        profile.program.clone().unwrap(),
+        tmp.path().join("test.db"),
+        &ws,
+        &topic,
+        String::new(),
+        String::new(),
+    );
+    let agent = req.agent().unwrap();
+    let mut store = turnforge::Harness::open(&req.db).unwrap();
+    let turnforge::Start::Ready { ticket, .. } = store
+        .begin(&req.key, agent.profile(), "test", "first line")
+        .unwrap()
+    else {
+        panic!()
+    };
+    store.bind(&ticket, &thread).unwrap();
+    store.complete(&ticket, "done").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let lookup = || {
+        runtime
+            .block_on(agent.lookup_title(&req.db, &req.key))
+            .unwrap()
+    };
+    if std::env::var_os("FORGEDESK_CHECK_RESTORE").is_some() {
+        let pool = crate::agent::SessionPool::new();
+        let controls = runtime.block_on(req.restore_acp_controls(&pool)).unwrap();
+        for role in [
+            crate::interaction::Role::Model,
+            crate::interaction::Role::Thinking,
+            crate::interaction::Role::Mode,
+        ] {
+            let value = controls
+                .groups
+                .iter()
+                .find(|g| g.role == role)
+                .and_then(|g| g.values.iter().find(|v| v.2));
+            eprintln!("{role:?} = {:?}", value.map(|v| &v.0));
+            assert!(value.is_some());
+        }
+        pool.shutdown_and_wait(std::time::Duration::from_secs(2));
+    }
+    let title = lookup().expect("missing session title");
+    assert!(!title.is_empty());
+    assert!(lookup().is_none());
+    assert!(
+        ws.load(&req.db, &topic).unwrap().sessions[0].1
+            == title.chars().take(45).collect::<String>()
+    );
+    assert!(
+        !store
+            .cache_title(&req.key, agent.profile(), &thread, "stale", false)
+            .unwrap()
+    );
+    assert!(
+        store
+            .cache_title(&req.key, agent.profile(), &thread, "", true)
+            .unwrap()
+    );
+    assert_eq!(
+        ws.load(&req.db, &topic).unwrap().sessions[0].1,
+        "first line"
+    );
+}
+
+#[test]
+#[ignore = "requires both local test peers"]
 fn acp_stream_restore_replay_and_cancel() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path();
@@ -120,6 +227,42 @@ fn permission_replies_are_scoped_and_never_choose_always() {
         assert_eq!(done(j).unwrap(), expected);
     }
 }
+#[test]
+#[ignore = "requires both local test peers"]
+fn pooled_auto_once_handles_embedded_tool_calls_and_respects_policy_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = crate::agent::SessionPool::new();
+    let prompt = serde_json::json!({
+        "toolCall":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"run_command",
+                    "title":"Get-ChildItem","rawInput":{"CommandLine":"Get-ChildItem"}},
+        "options":[{"name":"Always","optionId":"always","kind":"allow_always"},
+                   {"name":"Once","optionId":"once","kind":"allow_once"},
+                   {"name":"No","optionId":"no","kind":"reject_once"}]
+    })
+    .to_string();
+    for (id, auto) in [
+        ("manual", false),
+        ("auto", true),
+        ("warm", true),
+        ("manual-again", false),
+    ] {
+        let mut req = request(dir.path(), id, &prompt, "policy");
+        req.acp.as_mut().unwrap().auto = auto;
+        let job = Job::start_pooled(req, &pool).unwrap().0;
+        let mut review = None;
+        wait_for(|| {
+            review = job.progress().approval;
+            review.is_some() || job.done()
+        });
+        assert_eq!(review.is_none(), auto, "{id}");
+        if let Some(card) = review {
+            card.respond.send(card.deny).unwrap();
+        }
+        assert_eq!(done(job).unwrap(), if auto { "once" } else { "no" });
+    }
+    pool.shutdown_and_wait(std::time::Duration::from_secs(2));
+}
+
 #[test]
 #[ignore = "requires both local test peers"]
 fn changing_the_agent_cannot_reuse_a_bound_thread() {
@@ -328,6 +471,105 @@ fn codex_steering_stays_in_one_turn() {
 #[cfg(feature = "ui-tests")]
 #[gpui_kit::test]
 #[ignore = "requires both local test peers"]
+fn reopening_acp_history_populates_the_composer_without_sending(cx: &mut gpui_kit::TestAppContext) {
+    use crate::{AgentPool, Desk, Library, Preferences, view::Tasks};
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let req = request(dir.path(), "first", "title-test", "controls");
+    let db = req.db.clone();
+    let program = req.program.clone();
+    let args = req.acp.as_ref().unwrap().args.clone();
+    done(start(req)).unwrap();
+    // The real TurnForge worker wakes GPUI from its own runtime thread.
+    cx.executor().allow_parking();
+    let pool = AgentPool::default();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+        cx.set_global(pool.clone());
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(1080.), px(720.)), |w, cx| {
+        let view = cx.new(|cx| {
+            let mut s = Desk::new(db.clone(), None, w, cx);
+            // An installed profile on a legacy topic uses its catalog arguments.
+            let profile = s
+                .agents
+                .all
+                .iter_mut()
+                .find(|p| p.id == "opencode")
+                .unwrap();
+            profile.id = "peer".into();
+            profile.program = Some(program);
+            profile.args = args;
+            s.open_workspace(dir.path(), Some("test~peer".into()), w, cx);
+            s
+        });
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    wait_for(|| {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let s = desk.read(cx);
+            !s.loading && !s.agents.draft_options.loading()
+        })
+    });
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let s = desk.read(cx);
+        assert_eq!(s.data.total_turns, 1);
+        assert!(!s.agents.auto && !s.agent_write && !s.write);
+        assert!(w.find(("acp-option", 0usize)).visible());
+        assert!(w.try_find("acp-load").is_none());
+        assert!(w.find("permissions").visible());
+        assert!(w.find("send").visible());
+        w.click(("acp-option", 0usize), cx);
+        w.render_frame(cx);
+        w.press("escape", cx);
+    })
+    .unwrap();
+    use crate::session_settings::{ApprovalMode, SessionSettings};
+    for (down, active, after_reload) in [
+        (3, ApprovalMode::Remember, ApprovalMode::Remember),
+        (2, ApprovalMode::Temporary, ApprovalMode::Ask),
+        (3, ApprovalMode::Remember, ApprovalMode::Remember),
+        (1, ApprovalMode::Ask, ApprovalMode::Ask),
+    ] {
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("permissions", cx);
+            w.render_frame(cx);
+            for _ in 0..down {
+                w.press("down", cx);
+            }
+            w.press("enter", cx);
+            assert_eq!(desk.read(cx).approval_mode(cx), active);
+            cx.set_global(SessionSettings::load(&db));
+            desk.update(cx, |s, cx| {
+                s.agents.auto = false;
+                assert_eq!(s.approval_mode(cx), after_reload);
+                assert_eq!(s.auto_once(cx), after_reload != ApprovalMode::Ask);
+                assert!(!s.agent_write && !s.write);
+            });
+        })
+        .unwrap();
+    }
+    pool.0.shutdown_and_wait(std::time::Duration::from_secs(2));
+    let log = fs::read_to_string(dir.path().join("events")).unwrap();
+    assert_eq!(log.matches("session/prompt").count(), 1);
+    assert_eq!(log.matches("session/load").count(), 1);
+    assert_eq!(log.matches("session/new").count(), 1);
+}
+
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires both local test peers"]
 fn acp_controls_and_cards_round_trip_in_the_window(cx: &mut gpui_kit::TestAppContext) {
     use crate::{Desk, Library, Preferences, interaction::Choice, view::Tasks};
     use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
@@ -367,9 +609,17 @@ fn acp_controls_and_cards_round_trip_in_the_window(cx: &mut gpui_kit::TestAppCon
             cx.notify();
         });
         w.render_frame(cx);
+        w.click(("acp-option", 0usize), cx);
+        w.render_frame(cx);
+        w.press("escape", cx);
+        w.render_frame(cx);
         w.click("acp-settings", cx);
         w.render_frame(cx);
-        w.click(("opt", 2usize), cx);
+        w.click(("setting-picker", 0usize), cx);
+        w.render_frame(cx);
+        w.press("down", cx);
+        w.press("down", cx);
+        w.press("enter", cx);
         assert!(desk.read(cx).agents.choices == [Choice::Select("llm".into(), "big".into())]);
         w.click("back", cx);
     })
@@ -394,6 +644,14 @@ fn acp_controls_and_cards_round_trip_in_the_window(cx: &mut gpui_kit::TestAppCon
             w.render_frame(cx);
             if mode == "policy" {
                 assert!(w.find("deny").visible());
+                assert!(w.find("review").visible());
+                assert!(w.try_find("review-original").is_none());
+                w.click("approval-details", cx);
+                w.render_frame(cx);
+                assert!(w.find("review-original").visible());
+                w.click("approval-details", cx);
+                w.render_frame(cx);
+                assert!(w.find("review").visible());
                 w.click("grant", cx);
             } else {
                 w.click("submit-form", cx);
@@ -838,4 +1096,159 @@ fn pooled_codex_and_acp_skip_cold_start_and_preserve_safety() {
     wait_for(|| acp_pool.stats().idle == 0);
     assert!(acp_pool.stats().evictions >= 1);
     acp_pool.shutdown_and_wait(Duration::from_secs(2));
+}
+
+#[test]
+#[ignore = "requires both local test peers"]
+fn acp_draft_negotiates_before_prompt_and_reuses_the_connection() {
+    use crate::{
+        agent::{SessionPool, acp::Choice},
+        interaction::Role,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let pool = SessionPool::new();
+    let mut req = request(path, "first", "x", "controls");
+    let io = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let prepare = |r: &Request| io.block_on(r.prepare_acp(&pool)).unwrap();
+    let initial = prepare(&req);
+    assert_eq!(initial.groups.len(), 1);
+    assert_eq!(initial.groups[0].role, Role::Model);
+    assert!(initial.groups[0].values[0].2);
+    req.acp.as_mut().unwrap().selection = vec![Choice::Select("llm".into(), "big".into())];
+    let updated = prepare(&req);
+    assert_eq!(updated.groups[1].role, Role::Thinking);
+    assert_eq!(updated.groups[1].values[0].0, "High");
+    assert!(pool.has_warm(&req.key));
+    assert!(!req.db.exists());
+    let log = || fs::read_to_string(path.join("events")).unwrap();
+    assert!(!log().contains("session/prompt"));
+    done(Job::start_pooled(req, &pool).unwrap().0).unwrap();
+    let events = log();
+    for method in [
+        "initialize",
+        "session/new",
+        "session/set_config_option",
+        "session/prompt",
+    ] {
+        assert_eq!(
+            events.lines().filter(|line| *line == method).count(),
+            1,
+            "{events}"
+        );
+    }
+    assert!(!events.contains("session/load"));
+    let bound = request(path, "second", "y", "controls");
+    assert!(io.block_on(bound.prepare_acp(&pool)).is_err());
+    assert!(pool.has_warm(&bound.key));
+    pool.shutdown_and_wait(std::time::Duration::from_secs(2));
+}
+
+#[test]
+#[ignore = "requires both local test peers"]
+fn acp_bound_controls_restore_without_prompt_and_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let pool = crate::agent::SessionPool::new();
+    let io = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let make = |id| request(path, id, "x", "controls");
+    assert!(
+        io.block_on(make("absent").restore_acp_controls(&pool))
+            .is_err()
+    );
+    assert!(!path.join("events").exists());
+    done(start(make("first"))).unwrap();
+    for _ in 0..2 {
+        let controls = io
+            .block_on(make("restore").restore_acp_controls(&pool))
+            .unwrap();
+        assert_eq!(controls.groups[0].role, crate::interaction::Role::Model);
+        assert!(controls.groups[0].values[0].2);
+    }
+    let log = || fs::read_to_string(path.join("events")).unwrap();
+    assert_eq!(log().matches("session/prompt").count(), 1);
+    assert!(!log().contains("session/set_config_option"));
+    done(Job::start_pooled(make("second"), &pool).unwrap().0).unwrap();
+    let events = log();
+    for (method, expected) in [
+        ("session/new", 1),
+        ("session/prompt", 2),
+        ("session/load", 1),
+        ("initialize", 2),
+    ] {
+        assert_eq!(
+            events.lines().filter(|line| *line == method).count(),
+            expected,
+            "{events}"
+        );
+    }
+    pool.shutdown_and_wait(std::time::Duration::from_secs(2));
+}
+
+#[test]
+#[ignore = "requires both local test peers"]
+fn acp_draft_modes_are_unique_and_keep_their_protocol() {
+    use crate::{agent::SessionPool, interaction::Role};
+    let io = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for (mode, method) in [
+        ("legacy", "session/set_mode"),
+        ("dual", "session/set_config_option"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SessionPool::new();
+        let mut req = request(dir.path(), "mode", "", mode);
+        let controls = io.block_on(req.prepare_acp(&pool)).unwrap();
+        assert_eq!(controls.groups.len(), 1);
+        let group = &controls.groups[0];
+        assert_eq!(group.role, Role::Mode);
+        req.acp.as_mut().unwrap().selection = vec![group.values[1].1.clone()];
+        let updated = io.block_on(req.prepare_acp(&pool)).unwrap();
+        assert!(updated.groups[0].values[1].2);
+        let log = fs::read_to_string(dir.path().join("events")).unwrap();
+        assert_eq!(log.matches(method).count(), 1);
+        assert!(!log.contains("session/prompt"));
+        pool.shutdown_and_wait(std::time::Duration::from_secs(2));
+    }
+}
+
+#[test]
+#[ignore = "opt-in installed ACP agent, never sends a prompt"]
+fn installed_acp_draft_smoke() {
+    let Ok(id) = std::env::var("FORGEDESK_SMOKE_ACP_BUILTIN") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::open(dir.path()).unwrap();
+    let profile = crate::profiles::parse("{}")
+        .unwrap()
+        .into_iter()
+        .find(|p| p.builtin == Some(id.as_str()))
+        .expect("unknown ACP builtin");
+    let pool = crate::agent::SessionPool::new();
+    let request = Request::for_profile(
+        &profile,
+        profile.program.clone().expect("not installed"),
+        dir.path().join("ledger"),
+        &ws,
+        &profile.topic(),
+        String::new(),
+        String::new(),
+    );
+    let io = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let controls = io.block_on(request.prepare_acp(&pool)).unwrap();
+    for group in controls.groups {
+        eprintln!("{:?} options = {}", group.role, group.values.len());
+        assert!(group.values.iter().any(|(_, _, current)| *current));
+    }
+    assert!(pool.has_warm(&request.key));
+    assert!(!request.db.exists());
+    pool.shutdown_and_wait(std::time::Duration::from_secs(3));
 }

@@ -129,16 +129,6 @@ impl Desk {
                                 s.notify_timeline(cx);
                             })),
                     )
-                    .when(live, |el| {
-                        el.child(
-                            Button::new("stream-resume")
-                                .small()
-                                .outline()
-                                .label("继续跟随")
-                                .tooltip("回到最新输出")
-                                .on_click(cx.listener(|s, _, w, cx| s.latest(w, cx))),
-                        )
-                    })
                     .when(
                         !live && self.turn_bar.phase != Some(Phase::SetupFailed),
                         |el| {

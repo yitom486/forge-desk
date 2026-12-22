@@ -450,7 +450,8 @@ impl Center {
 }
 
 impl Render for Center {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let wheel = crate::view::wheel::listener(window, cx);
         let scope = self.project.as_deref().filter(|_| self.local);
         let all = cx.global::<Tasks>().rows(scope);
         let live = all.iter().filter(|r| r.ended.is_none()).count();
@@ -471,6 +472,7 @@ impl Render for Center {
         let empty = visible.peek().is_none();
         v_flex()
             .size_full()
+            .child(wheel)
             .bg(rgb(palette().background))
             .text_color(rgb(palette().text))
             .text_size(px(14.))
@@ -487,9 +489,14 @@ impl Render for Center {
                             .child("任务中心"),
                     )
                     .child(div().flex_1())
-                    .child(div().text_color(rgb(palette().muted)).text_size(px(12.)).child(format!(
-                        "本次运行 · 最多保留最近 {HISTORY_LIMIT} 条结束记录"
-                    ))),
+                    .child(
+                        div()
+                            .text_color(rgb(palette().muted))
+                            .text_size(px(12.))
+                            .child(format!(
+                                "本次运行 · 最多保留最近 {HISTORY_LIMIT} 条结束记录"
+                            )),
+                    ),
             )
             .child(
                 h_flex()
@@ -515,7 +522,10 @@ impl Render for Center {
                                 .outline()
                                 .small()
                                 .max_w(px(250.))
-                                .when(self.local, |b| b.bg(rgb(palette().border)).text_color(rgb(palette().accent)))
+                                .when(self.local, |b| {
+                                    b.bg(rgb(palette().border))
+                                        .text_color(rgb(palette().accent))
+                                })
                                 .tooltip(path.display().to_string())
                                 .child(div().truncate().child(format!(
                                         "仅本项目 · {}",
@@ -559,9 +569,6 @@ impl Render for Center {
                     })
                     .children(visible.map(|row| self.row(row, cx))),
             )
-            .child(div().text_size(px(12.)).text_color(rgb(palette().muted)).child(
-                "审批、回答和停止请回到发起窗口。历史记录显示结束时的状态，查看回执不会重试任务。",
-            ))
     }
 }
 

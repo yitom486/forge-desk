@@ -297,13 +297,198 @@ impl Desk {
                     .session_models
                     .get(&(ws.root.clone(), self.selected.clone()))
                     .cloned()
+                    .or_else(|| {
+                        let (selected, models) = self.saved_settings(cx)?.native.as_ref()?;
+                        models
+                            .iter()
+                            .any(|m| {
+                                m.model == selected.model
+                                    && selected
+                                        .effort
+                                        .as_ref()
+                                        .is_none_or(|e| m.efforts.contains(e))
+                            })
+                            .then(|| Catalog {
+                                selection: Some(selected.clone()),
+                                list: Arc::new(models.clone()),
+                            })
+                    })
                     .unwrap_or_default();
                 Models::build(program, ws.root.clone(), saved, w, cx)
             });
+        if let Some(models) = &self.models {
+            let mut last = self.model_selection(cx);
+            cx.observe(models, move |s, source, cx| {
+                if s.models.as_ref() != Some(&source) {
+                    return;
+                }
+                let selected = s.model_selection(cx);
+                if selected != last {
+                    last = selected;
+                    s.persist_catalog(cx);
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub(super) fn persist_catalog(&mut self, cx: &mut Context<Self>) {
+        let Some(models) = &self.models else { return };
+        let catalog = &models.read(cx).catalog;
+        let native = catalog
+            .selection
+            .clone()
+            .map(|choice| (choice, catalog.list.as_ref().clone()));
+        self.edit_settings(cx, |saved| saved.native = native);
     }
 
     pub(crate) fn model_selection(&self, cx: &App) -> Option<Selection> {
         self.models.as_ref()?.read(cx).catalog.selection.clone()
+    }
+
+    pub(super) fn acp_picker(
+        &self,
+        index: usize,
+        disabled: bool,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let settings = self.agents.panel == Some(Panel::Settings);
+        let pending = self.agents.draft_options.loading();
+        let group = &self.agents.controls.groups[index];
+        let title = group.display_label().to_owned();
+        let choice = group
+            .values
+            .first()
+            .and_then(|(_, first, _)| self.agents.choices.iter().find(|v| v.key() == first.key()));
+        let current = group
+            .values
+            .iter()
+            .find(|(_, v, active)| choice.map_or(*active, |c| c == v));
+        let name = current
+            .map_or(title.as_str(), |(name, _, _)| name.as_str())
+            .to_owned();
+        let owner = cx.weak_entity();
+        let session = self.current_session_key();
+        Button::new((
+            if settings {
+                "setting-picker"
+            } else {
+                "acp-option"
+            },
+            index,
+        ))
+        .small()
+        .when(settings, |b| b.outline())
+        .when(!settings, |b| b.ghost())
+        .disabled(disabled || pending)
+        .tooltip(format!("{title} · {name}"))
+        .child(
+            div()
+                .max_w(px(if settings {
+                    252.
+                } else if compact {
+                    104.
+                } else {
+                    170.
+                }))
+                .truncate()
+                .child(name),
+        )
+        .child(icon(I::ChevronDown, palette().muted, 12.))
+        .dropdown_menu_with_anchor(
+            if settings {
+                Anchor::TopLeft
+            } else {
+                Anchor::BottomLeft
+            },
+            move |mut menu, _, context| {
+                menu = menu.label(title.clone()).scrollable(true).max_h(px(310.));
+                let Some(desk) = owner.upgrade() else {
+                    return menu;
+                };
+                let state = desk.read(context);
+                if state.current_session_key() != session {
+                    return menu;
+                }
+                let Some(group) = state.agents.controls.groups.get(index) else {
+                    return menu;
+                };
+                for (label, value, active) in &group.values {
+                    let selected = state
+                        .agents
+                        .choices
+                        .iter()
+                        .find(|v| v.key() == value.key())
+                        .map_or(*active, |v| v == value);
+                    let desk = owner.clone();
+                    let topic = session.clone();
+                    let v = value.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(selected)
+                            .on_click(move |_, _, cx| {
+                                let _ = desk.update(cx, |s, cx| {
+                                    if s.current_session_key() == topic
+                                        && !s.composer_blocked()
+                                        && !s.native()
+                                    {
+                                        s.choose_acp(v.clone(), cx);
+                                    }
+                                });
+                            }),
+                    );
+                }
+                menu
+            },
+        )
+    }
+
+    pub(super) fn acp_menus(
+        &self,
+        disabled: bool,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        use super::agents::DraftOptions;
+        use crate::interaction::Role;
+        let mut result = vec![];
+        let pending = self.agents.draft_options.loading();
+        for (index, group) in self.agents.controls.groups.iter().enumerate() {
+            if group.role != Role::Other && !group.values.is_empty() {
+                result.push(
+                    self.acp_picker(index, disabled, compact, cx)
+                        .into_any_element(),
+                );
+            }
+        }
+        if result.is_empty()
+            && self.can_prepare_acp()
+            && !matches!(self.agents.draft_options, DraftOptions::Ready)
+        {
+            let (label, hint) = match &self.agents.draft_options {
+                DraftOptions::Failed(error) => ("重试加载", error.clone()),
+                DraftOptions::Loading(_) => ("加载选项…", "正在读取智能体会话配置".into()),
+                _ if self.data.total_turns > 0 => {
+                    ("恢复模型与模式", "从原会话读取选项，不发送消息".into())
+                }
+                _ => (
+                    "加载模型与模式",
+                    "启动智能体，读取会话选项，不发送消息".into(),
+                ),
+            };
+            result.push(
+                Button::new("acp-load")
+                    .small()
+                    .ghost()
+                    .label(label)
+                    .tooltip(hint)
+                    .disabled(disabled || pending)
+                    .on_click(cx.listener(|s, _, _, cx| s.prepare_acp(cx)))
+                    .into_any_element(),
+            );
+        }
+        result
     }
 
     pub(super) fn permission_menu(
@@ -315,7 +500,15 @@ impl Desk {
         let native = self.native();
         let write = self.agent_write;
         let local = self.write;
-        let auto = self.agents.auto;
+        use crate::session_settings::ApprovalMode;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Permission {
+            Sandbox(bool),
+            Acp(ApprovalMode),
+        }
+        use Permission::{Acp, Sandbox};
+        let policy = self.approval_mode(cx);
+        let scope = self.settings_key();
         let ask = self.agents.ask;
         let owner = cx.weak_entity();
         let session = self.selected.clone();
@@ -326,10 +519,13 @@ impl Desk {
                 (true, false) => "工作区可写",
                 (false, false) => "只读",
             }
-        } else if auto {
-            "自动允许单次"
         } else {
-            "逐次询问"
+            match policy {
+                ApprovalMode::Ask => "逐次询问",
+                ApprovalMode::Temporary => "自动单次",
+                ApprovalMode::Remember if compact => "自动单次",
+                ApprovalMode::Remember => "自动单次 · 已记住",
+            }
         };
         Button::new("permissions")
             .small()
@@ -353,34 +549,41 @@ impl Desk {
                 menu = menu.label(if native {
                     "Codex 沙箱"
                 } else {
-                    "外部程序 · 仅处理主动发起的审批"
+                    "ACP 使用本机权限，仅审批主动请求"
                 });
-                for enabled in [false, true] {
+                let items: &[(&str, Permission)] = if native {
+                    &[("只读", Sandbox(false)), ("工作区可写", Sandbox(true))]
+                } else {
+                    &[
+                        ("逐次询问", Acp(ApprovalMode::Ask)),
+                        ("自动单次 · 临时", Acp(ApprovalMode::Temporary)),
+                        ("自动单次并记住此会话", Acp(ApprovalMode::Remember)),
+                    ]
+                };
+                let selected = if native { Sandbox(write) } else { Acp(policy) };
+                for &(name, mode) in items {
                     let desk = owner.clone();
                     let target = session.clone();
-                    let name = match (native, enabled) {
-                        (true, false) => "只读",
-                        (true, true) => "工作区可写",
-                        (false, false) => "逐次询问",
-                        (false, true) => "自动允许普通单次请求",
-                    };
+                    let scope = scope.clone();
                     menu = menu.item(
                         PopupMenuItem::new(name)
-                            .checked(enabled == if native { write } else { auto })
+                            .checked(selected == mode)
+                            .disabled(mode == Acp(ApprovalMode::Remember) && scope.is_none())
                             .on_click(move |_, _, cx| {
                                 let _ = desk.update(cx, |s, cx| {
-                                    if s.selected == target
-                                        && !s.composer_blocked()
-                                        && s.job.is_none()
-                                        && s.native() == native
+                                    if s.selected != target
+                                        || s.settings_key() != scope
+                                        || s.composer_blocked()
+                                        || s.job.is_some()
+                                        || s.native() != native
                                     {
-                                        if native {
-                                            s.agent_write = enabled;
-                                        } else {
-                                            s.agents.auto = enabled;
-                                        }
-                                        cx.notify();
+                                        return;
                                     }
+                                    match mode {
+                                        Acp(mode) => s.set_approval_mode(mode, cx),
+                                        Sandbox(enabled) => s.agent_write = enabled,
+                                    }
+                                    cx.notify();
                                 });
                             }),
                     );
@@ -435,7 +638,7 @@ mod tests {
     #[gpui_kit::test]
     fn session_controls_fit_and_search_reopens_the_tree(cx: &mut gpui_kit::TestAppContext) {
         use crate::{Desk, Library, Preferences, view::Tasks};
-        use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+        use gpui_kit::{AppContext, BorrowAppContext, base::Root, px, size, test::TestWindowExt};
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("sessions.sqlite");
         cx.update(|cx| {
@@ -489,10 +692,7 @@ mod tests {
                 });
                 w.render_frame(cx);
                 for id in [
-                    "terminal",
-                    "tools",
                     "session-actions",
-                    "changes",
                     "choose-model",
                     "choose-effort",
                     "permissions",
@@ -507,16 +707,52 @@ mod tests {
                         node.bounds()
                     );
                 }
+                let title = w.find("session-title").bounds();
+                let more = w.find("session-actions").bounds();
+                let chat = w.find("chat-pane").bounds();
+                let agent = w.find("agents").bounds();
+                assert!(
+                    title.size.width >= px(80.)
+                        && agent.right() <= title.left()
+                        && title.right() <= more.left()
+                        && (title.left() + title.right() - chat.left() - chat.right()).abs()
+                            <= px(2.),
+                    "header at {width}: {title:?} {more:?} {chat:?} {agent:?}"
+                );
                 #[cfg(windows)]
                 {
-                    let files = w.find("files").bounds();
                     let min = w.find("minimize").bounds();
+                    let max = w.find("maximize").bounds();
                     let close = w.find("close").bounds();
                     assert!(
-                        files.right() <= min.left() && close.right() <= px(width),
-                        "caption overlaps at {width}: files={files:?}, min={min:?}, close={close:?}"
+                        more.right() <= min.left()
+                            && close.right() <= px(width)
+                            && min.right() == max.left()
+                            && max.right() == close.left()
+                            && [min, max, close]
+                                .iter()
+                                .all(|b| b.size.width == px(46.) && b.size.height >= px(50.)),
+                        "caption overlaps at {width}: more={more:?}, min={min:?}, close={close:?}"
                     );
                 }
+                for id in ["terminal", "tools", "changes", "files"] {
+                    assert!(w.try_find(id).is_none());
+                }
+                w.click("session-actions", cx);
+                w.render_frame(cx);
+                let popup = w.find("popup-menu").bounds();
+                assert!(popup.bottom() <= px(height) && popup.right() <= px(width));
+                for id in ["terminal", "tools", "changes", "files"] {
+                    assert!(w.find(id).visible());
+                }
+                w.press("escape", cx);
+            })
+            .unwrap();
+            // Popup dismissal is dispatched after the current window update.
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.try_find("popup-menu").is_none());
                 let send = w.find("send").bounds();
                 let model = w.find("choose-model").bounds();
                 assert!(
@@ -534,8 +770,16 @@ mod tests {
                     assert_eq!(height > initial, grow, "{width}: {initial:?} to {height:?}");
                     assert!(height <= px(224.));
                 }
-                w.click("terminal", cx);
+                w.click("session-actions", cx);
                 w.render_frame(cx);
+                w.click("terminal", cx);
+            })
+            .unwrap();
+            // Popup dismissal is dispatched after the current window update.
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.try_find("popup-menu").is_none());
                 let terminal = w.find("terminal-dock").bounds();
                 let chat = w.find("chat-pane").bounds();
                 assert!(
@@ -544,8 +788,16 @@ mod tests {
                 );
                 assert!(w.try_find("workspace-list").is_some());
                 assert!(w.try_find("side-panel").is_none());
-                w.click("tools", cx);
+                w.click("session-actions", cx);
                 w.render_frame(cx);
+                w.click("tools", cx);
+            })
+            .unwrap();
+            // Popup dismissal is dispatched after the current window update.
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.try_find("popup-menu").is_none());
                 let pane = w.find("side-panel").bounds();
                 assert!(pane.bottom() <= w.find("terminal-dock").bounds().top());
                 let chat = w.find("chat-pane").bounds();
@@ -565,12 +817,63 @@ mod tests {
                 w.click("hide-terminal", cx);
                 w.render_frame(cx);
                 assert!(w.try_find("terminal-dock").is_none());
+                assert!(w.try_find("history-full").is_none());
+                assert!(w.try_find("history-archive").is_none());
+                let root = desk.read(cx).workspace.as_ref().unwrap().root.clone();
+                cx.update_global::<Library, _>(|lib, _| {
+                    lib.edit(&root, "old", |label| {
+                        label.created = true;
+                        label.archived = true;
+                    })
+                });
+                desk.update(cx, |s, cx| s.notify_sidebar(cx));
+                w.render_frame(cx);
+                w.click("history-archive", cx);
+                w.render_frame(cx);
+                assert!(desk.read(cx).history.archived);
+                assert!(w.find(("session", 0usize)).visible());
+                w.click("history-archive", cx);
+                w.render_frame(cx);
+                assert!(!desk.read(cx).history.archived);
+                cx.update_global::<Library, _>(|lib, _| {
+                    lib.edit(&root, "old", |label| *label = Default::default())
+                });
                 w.click(("open-project", 0usize), cx);
                 assert!(desk.read(cx).history.collapsed);
                 w.click("search-sessions", cx);
                 assert!(!desk.read(cx).history.collapsed && desk.read(cx).history.searching);
+                w.render_frame(cx);
+                assert!(w.find("history-full").visible());
+                w.click("history-full", cx);
+                assert!(desk.read(cx).history.full);
+                w.render_frame(cx);
                 w.press("escape", cx);
+                w.render_frame(cx);
                 assert!(!desk.read(cx).history.searching);
+                assert!(w.try_find("history-full").is_none());
+                assert!(w.try_find("history-archive").is_none());
+                let agents = w.find("manage-agents").bounds();
+                let tasks = w.find("task-center").bounds();
+                let projects = w.find("workspace-list").bounds();
+                let settings = w.find("preferences").bounds();
+                assert!(agents.bottom() <= tasks.top() && tasks.bottom() <= projects.top());
+                assert!(projects.bottom() <= settings.top() && settings.bottom() <= px(height));
+                assert_eq!(settings.left(), agents.left());
+                assert_eq!(agents.left(), tasks.left());
+                w.click("preferences", cx);
+                w.render_frame(cx);
+                assert!(desk.read(cx).workspace_panel);
+                w.press("escape", cx);
+                w.render_frame(cx);
+                assert!(desk.read(cx).transcript_visible());
+                w.click("preferences", cx);
+                w.render_frame(cx);
+                w.click("manage-agents", cx);
+                w.render_frame(cx);
+                assert!(!desk.read(cx).workspace_panel);
+                w.press("escape", cx);
+                w.render_frame(cx);
+                assert!(desk.read(cx).transcript_visible());
                 w.click("manage-agents", cx);
                 w.render_frame(cx);
                 let ix = desk
@@ -630,6 +933,80 @@ mod tests {
             });
         }
     }
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
+    fn native_model_and_effort_survive_a_cold_reopen(cx: &mut gpui_kit::TestAppContext) {
+        use crate::{Desk, Library, Preferences, session_settings::SessionSettings, view::Tasks};
+        use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sessions.sqlite");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Library::load(&db));
+            cx.set_global(Preferences::load(&db));
+            cx.set_global(Tasks::default());
+        });
+        let mut desk = None;
+        let handle = cx.open_window(size(px(1080.), px(720.)), |w, cx| {
+            let view = cx.new(|cx| Desk::new(db.clone(), Some(tmp.path().to_owned()), w, cx));
+            desk = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        let desk = desk.unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                let profile = s.agents.all.iter_mut().find(|p| p.native()).unwrap();
+                profile.program = Some(tmp.path().join("fixture.exe"));
+                s.selected = profile.topic();
+                let key = s.current_session_key().unwrap();
+                s.session_models.insert(
+                    key,
+                    Catalog {
+                        list: Arc::new(vec![Model {
+                            model: "big".into(),
+                            display_name: "Large".into(),
+                            efforts: vec!["high".into()],
+                            default_effort: None,
+                        }]),
+                        selection: None,
+                    },
+                );
+                s.reset_models(w, cx);
+                cx.notify();
+            });
+        })
+        .unwrap();
+        for id in ["choose-model", "choose-effort"] {
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.render_frame(cx);
+                w.within(id).click("input", cx);
+                w.press("down", cx);
+                w.press("enter", cx);
+            })
+            .unwrap();
+        }
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            cx.set_global(SessionSettings::load(&db));
+            desk.update(cx, |s, cx| {
+                s.session_models.clear();
+                s.models = None;
+                s.reset_models(w, cx);
+                assert_eq!(
+                    s.model_selection(cx),
+                    Some(Selection {
+                        model: "big".into(),
+                        effort: Some("high".into()),
+                    })
+                );
+                assert!(!s.auto_once(cx));
+            });
+        })
+        .unwrap();
+    }
+
     #[test]
     fn model_change_never_carries_over_an_effort_or_invents_a_model() {
         let mut c = Catalog {

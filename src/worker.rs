@@ -269,7 +269,7 @@ fn execute(request: Request, task: &Active, record: &Record) -> Result<Phase> {
         .build()?;
     runtime.block_on(async {
         let state = std::sync::Arc::new(std::sync::Mutex::new(link::State::new(&request, task.id)));
-        let _listener = link::Listener::bind(task, state.clone())?;
+        let _listener = link::listen(task, state.clone())?;
         record.publish(&task.path)?;
         let (job, mut events) = Job::submit_pooled(request, false, None, |future| {
             tokio::spawn(future);

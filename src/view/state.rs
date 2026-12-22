@@ -87,6 +87,7 @@ pub(crate) enum ShortcutAction {
     ToggleSidebar,
     TogglePane,
     Terminal,
+    NewTerminal,
     FocusDraft,
     OpenProject,
     Switcher,
@@ -114,10 +115,12 @@ pub(crate) fn resolve_shortcut(
             "b" if ctx.has_workspace && ctx.surface == ActiveSurface::Transcript => {
                 Some(ShortcutAction::TogglePane)
             }
-            "`" | "backtick"
-                if !shift && ctx.has_workspace && ctx.surface == ActiveSurface::Transcript =>
-            {
-                Some(ShortcutAction::Terminal)
+            "`" | "backtick" if ctx.has_workspace && ctx.surface == ActiveSurface::Transcript => {
+                Some(if shift {
+                    ShortcutAction::NewTerminal
+                } else {
+                    ShortcutAction::Terminal
+                })
             }
             "l" if !shift && ctx.surface == ActiveSurface::Transcript => {
                 Some(ShortcutAction::FocusDraft)

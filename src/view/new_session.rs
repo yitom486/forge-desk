@@ -159,14 +159,6 @@ impl Render for Draft {
                         .child("请先在智能体管理中检测程序或配置 ACP。"),
                 )
             })
-            .when(self.profile(cx).is_some() && !native, |el| {
-                el.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette().muted))
-                        .child("模型由智能体提供，收到会话选项后可调整。外部程序使用本机权限。"),
-                )
-            })
             .when(native, |el| {
                 el.child(
                     h_flex()
@@ -220,20 +212,14 @@ impl Render for Draft {
                         cx.notify()
                     })),
             )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette().muted))
-                    .child(if native {
-                        if self.ask {
-                            "Codex 申请额外权限时，可核对请求并仅允许本次或拒绝。"
-                        } else {
-                            "Codex 在所选沙箱内运行，不申请额外权限。"
-                        }
-                    } else {
-                        "审批设置只适用于智能体主动发起的请求。"
-                    }),
-            )
+            .when(!native && self.profile(cx).is_some(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette().muted))
+                        .child("外部程序使用本机权限，仅主动请求会触发审批。"),
+                )
+            })
             .when_some(self.error.clone(), |el, e| {
                 el.child(div().text_color(rgb(palette().accent)).child(e))
             })
@@ -459,11 +445,18 @@ impl Desk {
         self.agents.plan = c.agent.native() && c.plan;
         self.agents.auto = !c.agent.native() && c.auto;
         self.write = c.local;
+        if !c.agent.native() && c.agent.builtin.is_some() {
+            self.prepare_acp(cx);
+        }
         if c.agent.native()
-            && let Some(program) = c.agent.program
-            && let Some(ws) = &self.workspace
+            && let Some(key) = self.current_session_key()
         {
-            self.models = Some(Models::build(program, ws.root.clone(), c.models, w, cx));
+            let chosen = c.models.selection.is_some();
+            self.session_models.insert(key, c.models);
+            self.reset_models(w, cx);
+            if chosen {
+                self.persist_catalog(cx);
+            }
         }
         cx.notify();
     }
