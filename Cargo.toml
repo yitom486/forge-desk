@@ -64,7 +64,11 @@ strip = true
 [profile.compact]
 inherits = "release"
 opt-level = "s"
-lto = "thin"
+lto = "fat"
+
+[profile.compact.package.forge-desk]
+codegen-units = 1
+strip = "symbols"
 
 [lints.rust]
 unsafe_code = "forbid"

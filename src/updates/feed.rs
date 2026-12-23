@@ -114,10 +114,8 @@ struct Feed {
     client: Client,
 }
 
-pub(super) fn configured() -> bool {
-    option_env!("FORGEDESK_UPDATE_URL").is_some_and(|s| !s.is_empty())
-        && option_env!("FORGEDESK_UPDATE_PUBLIC_KEY").is_some_and(|s| !s.is_empty())
-}
+pub(super) const CONFIGURED: bool = matches!(option_env!("FORGEDESK_UPDATE_URL"), Some(s) if !s.is_empty())
+    && matches!(option_env!("FORGEDESK_UPDATE_PUBLIC_KEY"), Some(s) if !s.is_empty());
 
 impl Feed {
     fn open() -> Result<Self> {

@@ -21,7 +21,6 @@ def test(work, base, target):
     key = work / "sign.pem"
     run("openssl", "genpkey", "-algorithm", "ED25519", "-out", key)
     public = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])
-    (work / "test.pub").write_text(public[-32:].hex(), encoding="ascii")
     if base.suffix.lower() == ".zip":
         with zipfile.ZipFile(base) as archive:
             (work / "base.exe").write_bytes(archive.read("forge-desk.exe"))
@@ -31,7 +30,6 @@ def test(work, base, target):
     output = work / "feed"
     run(sys.executable, Path(__file__).with_name("build-update.py"), "--key", key,
         "--base", work / "base.exe", "--exe", work / "target.exe", "--out", output)
-    folder, = output.iterdir()
     run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
         "-nodes", "-days", "1", "-keyout", work / "ca.key", "-out", work / "ca.pem",
         "-subj", "/CN=ForgeDesk Test", "-addext", "basicConstraints=critical,CA:TRUE")
@@ -43,16 +41,17 @@ def test(work, base, target):
         "-extfile", work / "san")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(work / "server.pem", work / "server.key")
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(folder))
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(output))
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         server.socket = context.wrap_socket(server.socket, server_side=True)
-        (work / "url").write_text(f"https://127.0.0.1:{server.server_port}/", encoding="ascii")
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             subprocess.run(["cargo", "test", "--offline", "--locked", "--features", "ui-tests,dev-reload",
                             "updates::feed::tests::publisher_round_trip", "--", "--exact"],
-                           env=dict(os.environ, FORGEDESK_TEST_FEED=str(work)), check=True)
+                           env=dict(os.environ, FORGEDESK_TEST_FEED=str(work),
+                                    FORGEDESK_UPDATE_URL=f"https://127.0.0.1:{server.server_port}/",
+                                    FORGEDESK_UPDATE_PUBLIC_KEY=public[-32:].hex()), check=True)
         finally:
             server.shutdown()
             thread.join()

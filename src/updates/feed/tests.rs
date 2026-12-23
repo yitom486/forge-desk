@@ -146,11 +146,13 @@ fn publisher_round_trip() {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    let root = Url::parse(&fs::read_to_string(dir.join("url")).unwrap()).unwrap();
-    assert_eq!(root.host_str(), Some("127.0.0.1"));
-    let key = hex::decode(fs::read_to_string(dir.join("test.pub")).unwrap().trim()).unwrap();
+    let mut feed = CONFIGURED
+        .then(Feed::open)
+        .expect("test feed must enable updates")
+        .unwrap();
+    assert_eq!(feed.root.host_str(), Some("127.0.0.1"));
     let ca = reqwest::Certificate::from_pem(&fs::read(dir.join("ca.pem")).unwrap()).unwrap();
-    let client = Client::builder()
+    feed.client = Client::builder()
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -158,7 +160,6 @@ fn publisher_round_trip() {
         .add_root_certificate(ca)
         .build()
         .unwrap();
-    let feed = Feed { root, key, client };
     let bytes = feed.get("windows-x64.json", MANIFEST_LIMIT).unwrap();
     let sig = feed.get("windows-x64.sig", 64).unwrap();
     assert!(verify(&bytes, &sig, &feed.key, VERSION).unwrap().is_none());

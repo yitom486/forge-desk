@@ -75,7 +75,7 @@ impl State {
 }
 
 pub(crate) fn init(cx: &mut App, watching: bool) {
-    if watching || !feed::configured() {
+    if watching || !feed::CONFIGURED {
         cx.set_global(State::Disabled);
         return;
     }
@@ -86,6 +86,11 @@ pub(crate) fn init(cx: &mut App, watching: bool) {
 }
 
 pub(crate) fn run(action: Action, cx: &mut App) {
+    // The settings callback is linked even when init disables updates.
+    // Keep the download and install code unreachable in builds without a feed.
+    if !feed::CONFIGURED {
+        return;
+    }
     let state = cx.global::<State>();
     if state.label().1.map(|a| a.0) != Some(action) {
         return;
