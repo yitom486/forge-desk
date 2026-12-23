@@ -1,4 +1,5 @@
 """Windows E2E probe for the native caption, single UI host and last-window exit."""
+import argparse
 import ctypes as ct
 from ctypes import wintypes as wt
 import json
@@ -66,7 +67,6 @@ def caption_point(hwnd, right):
 
 
 def caption_hit(hwnd, right, expected):
-    screen = caption_point(hwnd, right)
     # GPUI resolves WM_NCHITTEST against the most recent pointer hitboxes.
     # Send events only to this test HWND, never move the system pointer.
     hit = ct.c_size_t()
@@ -75,6 +75,8 @@ def caption_hit(hwnd, right, expected):
         # suppresses repeated client WM_MOUSEMOVE messages with identical points.
         if attempt:
             time.sleep(0.05)
+        # Initial placement can change after the window becomes visible.
+        screen = caption_point(hwnd, right)
         if not user.SendMessageTimeoutW(hwnd, 0xA0, 0, screen, 2, 1000, ct.byref(hit)):
             continue
         if user.SendMessageTimeoutW(hwnd, 0x84, 0, screen, 2, 1000, ct.byref(hit)) and hit.value == expected:
@@ -154,9 +156,9 @@ def exercise_caption(hwnd):
     print("Caption hit zones, cross-button clicks, repeated zoom and minimize passed.")
 
 
-def test_binary():
+def test_binary(profile):
     result = sp.run(
-        ["cargo", "test", "--locked", "--no-run", "--features", "ui-tests,dev-reload",
+        ["cargo", "test", "--locked", "--profile", profile, "--no-run", "--features", "ui-tests,dev-reload",
          "--message-format=json"],
         cwd=ROOT, check=True, stdout=sp.PIPE, text=True, encoding="utf-8",
     )
@@ -235,7 +237,9 @@ def exercise(binary, root, close_last_by_caption):
 
 
 if __name__ == "__main__":
-    exe = test_binary()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", default="test", choices=["test", "release", "compact"])
+    exe = test_binary(parser.parse_args().profile)
     with tempfile.TemporaryDirectory(prefix="forge-window-test-") as temp:
         exercise(exe, Path(temp), False)
         exercise(exe, Path(temp), True)

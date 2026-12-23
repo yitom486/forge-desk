@@ -60,5 +60,11 @@ debug = 0
 [profile.release]
 strip = true
 
+# Keep unwinding for preview renderers that recover from panics.
+[profile.compact]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+
 [lints.rust]
 unsafe_code = "forbid"

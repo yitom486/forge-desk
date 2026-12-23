@@ -4,7 +4,16 @@ ForgeDesk 是用 GPUI Kit 构建的原生编程客户端。应用通过 [TurnFor
 
 ## 启动
 
-Windows 本地预览统一使用 `cargo build --release --locked` 生成的 `target\release\forge-desk.exe`。切换版本前先退出已有桌面实例。可在交互式 Windows 桌面运行 `python scripts/test-window-lifecycle.py`。它用临时数据目录启动原生测试窗口，验证重复启动、标题栏关闭、末窗退出以及单实例资源释放。
+Windows x64 本地预览可按需要选择构建配置。切换版本前先退出已有桌面实例。
+
+| 用途 | 构建命令 | 可执行文件 |
+| --- | --- | --- |
+| 常规发布 | `cargo build --release --locked` | `target\release\forge-desk.exe` |
+| 精简分发 | `cargo build --profile compact --locked` | `target\compact\forge-desk.exe` |
+
+`compact` 继承 `release`，使用 `opt-level = "s"` 和 Thin LTO 优化应用及依赖的体积，保留相同的默认功能和异常展开能力。两个配置的构建目录独立，切换配置后首次编译需重新构建依赖。性能回放需另加 `--features frame-profiler`，分发时请使用上表中的命令。
+
+可在交互式 Windows 桌面运行 `python scripts/test-window-lifecycle.py`。添加 `--profile compact` 可验证精简配置。脚本用临时数据目录启动原生测试窗口，验证重复启动、标题栏关闭、末窗退出以及单实例资源释放。
 
 使用带图形桌面的电脑。将 Git 和选用的智能体 CLI 加入 PATH，先在终端确认程序能正常工作。使用 Codex 时可运行 `codex login` 登录。
 
