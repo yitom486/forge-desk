@@ -1,14 +1,14 @@
 # ForgeDesk 原生运行时迁移反馈
 
-## ForgeDesk 0.1.0-beta.3 依赖
+## ForgeDesk 0.1.0 依赖
 
-[应用清单](../Cargo.toml) 直接依赖 [TurnForge 0.1.6](https://crates.io/crates/turnforge/0.1.6)，由它引入 [acp-client 0.1.1](https://crates.io/crates/acp-client/0.1.1)。[锁文件](../Cargo.lock) 固定两个包的版本和校验值。运行 `cargo tree --locked -i acp-client` 可以核对依赖链。
+[应用清单](../Cargo.toml) 直接依赖 [TurnForge 0.1.7](https://crates.io/crates/turnforge/0.1.7)，由它引入 [acp-client 0.1.2](https://crates.io/crates/acp-client/0.1.2)。[锁文件](../Cargo.lock) 固定两个包的版本和校验值。运行 `cargo tree --locked -i acp-client` 可以核对依赖链。
 
 构建和测试只需检出 ForgeDesk。测试脚本从 crates.io 安装同版的模拟程序，放在 `target/test-peer/bin`，无需全局安装。开发时如需联调未发布的代码，可通过本地 Cargo 配置临时覆盖两项依赖。提交发布版本前恢复注册表来源并检查锁文件。
 
 ## 实际接入
 
-ForgeDesk 通过 TurnForge 的 `Agent::start_pooled` 复用会话连接，无连接池时使用 `Agent::start`。Cargo 只直接引用 [turnforge 0.1.6](../Cargo.toml) 作为智能体运行层，并开启 `native`、`chord` 和默认的 SQLite。应用与测试不直接引用 acp-client 或 ACP SDK。两者仍是 TurnForge 的传递依赖。
+ForgeDesk 通过 TurnForge 的 `Agent::start_pooled` 复用会话连接，无连接池时使用 `Agent::start`。Cargo 只直接引用 [turnforge 0.1.7](../Cargo.toml) 作为智能体运行层，并开启 `native`、`chord` 和默认的 SQLite。应用与测试不直接引用 acp-client 或 ACP SDK。两者仍是 TurnForge 的传递依赖。
 
 | 桌面场景 | 当前实现 |
 | --- | --- |
@@ -268,3 +268,9 @@ FORGEDESK_TEST_CODEX="$PWD/target/test-peer/bin/codex-test-server" cargo test --
 ```
 
 本次复跑复用了已安装的锁定模拟端、离线缓存和本机 `target/ui-test/lib` 链接目录。未运行真实账号、跨平台 GUI 或尚未交付的新运行时。**P1** 在可选长连接、原生多会话或 Chord 启用后，补测订阅落后、重订阅、空闲回收与断线影响范围。
+
+## 项目配置联调
+
+- ForgeDesk 在 [project_env.rs](../src/project_env.rs) 核对工作区内容摘要并合并 MCP。每次启动在子进程应用变量。后台任务通过匿名管道传递快照。配置文件与实际生效顺序见 [项目环境与 MCP](../README.md#项目环境与-mcp)。
+- TurnForge 的 `Agent::with_environment` 同时覆盖探测、首次连接、恢复与池化。进程环境参与内存中的复用判断，保持旧回执与账号标识。相同环境连续发送复用连接，更改变量后必须重新连接。
+- acp-client 通过 ACP SDK 的 `envs` 和 Codex 的进程启动参数设置环境。显式调用 `mcp::probe_stdio` 校验初始化握手，连接测试不调用业务工具。

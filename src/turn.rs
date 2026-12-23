@@ -150,6 +150,13 @@ impl Desk {
             id.to_string(),
             text.clone(),
         );
+        if let Err(e) = request
+            .apply_project(crate::project_env::for_session(cx, &ws.root, &self.selected).as_ref())
+        {
+            self.notice = Some(e.to_string());
+            cx.notify();
+            return;
+        }
         if let Some(launch) = &mut request.acp {
             launch.auto = self.auto_once(cx);
             launch.selection = self.agents.choices.clone();
@@ -483,6 +490,13 @@ impl Desk {
             id,
             input.clone(),
         );
+        if let Err(e) = request
+            .apply_project(crate::project_env::for_session(cx, &ws.root, &self.selected).as_ref())
+        {
+            self.notice = Some(e.to_string());
+            cx.notify();
+            return;
+        }
         if let Some(launch) = &mut request.acp {
             launch.auto = self.auto_once(cx);
             launch.selection = self.agents.choices.clone();

@@ -117,7 +117,8 @@ impl Desk {
         let Some(program) = profile.program.clone() else {
             return;
         };
-        let request = crate::agent::Request::for_profile(
+        let grant = crate::project_env::for_session(cx, &ws.root, &self.selected);
+        let mut request = crate::agent::Request::for_profile(
             profile,
             program,
             self.db.clone(),
@@ -129,6 +130,7 @@ impl Desk {
         let key = (ws.root.clone(), self.selected.clone());
         let token = std::sync::Arc::downgrade(&self.reading.load_token);
         let task = cx.background_spawn(async move {
+            request.apply_project(grant.as_ref()).ok()?;
             let agent = request.agent().ok()?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

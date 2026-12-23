@@ -99,12 +99,16 @@ pub(crate) fn validated(controls: &Controls, choices: &[Choice]) -> Vec<Choice> 
 }
 
 impl Desk {
-    pub(crate) fn settings_key(&self) -> Option<String> {
-        key(
-            &self.workspace.as_ref()?.root,
-            &self.selected,
-            self.profile()?,
-        )
+    pub(crate) fn settings_key(&self, cx: &App) -> Option<String> {
+        let root = &self.workspace.as_ref()?.root;
+        let base = key(root, &self.selected, self.profile()?)?;
+        let Some(grant) = crate::project_env::for_session(cx, root, &self.selected) else {
+            return Some(base);
+        };
+        Some(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(base, grant)).ok()?)
+        ))
     }
 
     pub(crate) fn saved_settings<'a>(&self, cx: &'a App) -> Option<&'a Saved> {
@@ -112,11 +116,11 @@ impl Desk {
         if store.entries.is_empty() {
             return None;
         }
-        store.entries.get(&self.settings_key()?)
+        store.entries.get(&self.settings_key(cx)?)
     }
 
     pub(crate) fn edit_settings(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Saved)) {
-        let Some(id) = self.settings_key() else {
+        let Some(id) = self.settings_key(cx) else {
             return;
         };
         cx.update_global::<SessionSettings, _>(|store, _| {
@@ -139,7 +143,13 @@ impl Desk {
     }
 
     pub(crate) fn approval_mode(&self, cx: &App) -> ApprovalMode {
-        if self.agents.auto {
+        if self.agents.auto
+            && self.agents.auto_grant
+                == self
+                    .workspace
+                    .as_ref()
+                    .and_then(|ws| crate::project_env::for_session(cx, &ws.root, &self.selected))
+        {
             ApprovalMode::Temporary
         } else if !self.native() && self.saved_settings(cx).is_some_and(|v| v.remember_auto) {
             ApprovalMode::Remember
@@ -155,6 +165,10 @@ impl Desk {
     pub(crate) fn set_approval_mode(&mut self, mode: ApprovalMode, cx: &mut Context<Self>) {
         let remember = mode == ApprovalMode::Remember;
         self.agents.auto = mode == ApprovalMode::Temporary;
+        self.agents.auto_grant = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| crate::project_env::for_session(cx, &ws.root, &self.selected));
         if remember || self.saved_settings(cx).is_some_and(|v| v.remember_auto) {
             self.edit_settings(cx, |saved| saved.remember_auto = remember);
         }

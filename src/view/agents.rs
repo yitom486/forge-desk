@@ -50,6 +50,7 @@ pub(crate) struct SessionAgentState {
     pub controls: Controls,
     pub choices: Vec<Choice>,
     pub auto: bool,
+    pub auto_grant: Option<crate::project_env::Grant>,
     pub ask: bool,
     pub plan: bool,
     pub approval: Option<Approval>,
@@ -67,6 +68,7 @@ pub(crate) struct Agents {
     pub controls: Controls,
     pub choices: Vec<Choice>,
     pub auto: bool,
+    pub auto_grant: Option<crate::project_env::Grant>,
     pub ask: bool,
     pub plan: bool,
     pub approval: Option<Approval>,
@@ -124,6 +126,7 @@ impl Agents {
         self.controls = Controls::default();
         self.choices.clear();
         self.auto = false;
+        self.auto_grant = None;
         self.ask = false;
         self.plan = false;
         self.approval = None;
@@ -137,6 +140,7 @@ impl Agents {
             controls: std::mem::take(&mut self.controls),
             choices: std::mem::take(&mut self.choices),
             auto: std::mem::take(&mut self.auto),
+            auto_grant: self.auto_grant.take(),
             ask: std::mem::take(&mut self.ask),
             plan: std::mem::take(&mut self.plan),
             approval: self.approval.take(),
@@ -152,6 +156,7 @@ impl Agents {
         self.controls = state.controls;
         self.choices = state.choices;
         self.auto = state.auto;
+        self.auto_grant = state.auto_grant;
         self.ask = state.ask;
         self.plan = state.plan;
         self.approval = state.approval;
@@ -211,6 +216,7 @@ impl Desk {
             id.to_string(),
             String::new(),
         );
+        let grant = crate::project_env::for_session(cx, &ws.root, &self.selected);
         let Some(launch) = request.acp.as_mut() else {
             return;
         };
@@ -227,6 +233,9 @@ impl Desk {
         }
         self.agents.draft_options = DraftOptions::Loading(id);
         let work = cx.background_spawn(async move {
+            request
+                .apply_project(grant.as_ref())
+                .map_err(|e| e.to_string())?;
             let _locks =
                 worker::reserve(&request).map_err(|_| "工作区正在使用，请稍后重试".to_string())?;
             if bound {
@@ -367,9 +376,12 @@ impl Desk {
         self.agents.probing = Some(ix);
         let cwd = self.workspace.as_ref().map(|ws| ws.root.clone());
         let root = cwd.clone();
+        let grant = root
+            .as_deref()
+            .and_then(|r| crate::project_env::grant(cx, r));
         let task = cx.background_spawn(async move {
             let cwd = cwd.map(Ok).unwrap_or_else(std::env::current_dir)?;
-            profile.probe(&cwd)
+            profile.probe(&cwd, &crate::project_env::active(&cwd, grant.as_ref())?.env)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await.unwrap_or_else(|e| format!("检测失败 · {e}"));

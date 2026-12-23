@@ -32,11 +32,12 @@ pub(super) fn agent(request: &Request) -> Result<Agent, Error> {
 pub(crate) fn discover(
     program: PathBuf,
     cwd: PathBuf,
+    env: &crate::project_env::Env,
 ) -> anyhow::Result<Vec<crate::interaction::Model>> {
     let mut config = codex::Config::default();
     config.program = program;
     config.limits.setup = Duration::from_secs(12);
-    let agent = Agent::codex(Scope::Account("probe"), config)?;
+    let agent = Agent::codex(Scope::Account("probe"), config)?.with_environment(env)?;
     let Probe::Codex(models) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

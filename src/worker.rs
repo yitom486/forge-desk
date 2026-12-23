@@ -24,6 +24,10 @@ struct Input {
     db: PathBuf,
     cwd: PathBuf,
     topic: String,
+    #[serde(default)]
+    servers: Vec<turnforge::native::mcp::McpServer>,
+    #[serde(default)]
+    environment: crate::project_env::Env,
     program: PathBuf,
     account: Option<String>,
     acp: Option<acp::Launch>,
@@ -149,8 +153,8 @@ impl Active {
 
 pub(crate) fn launch(r: Request) -> Result<Active> {
     ensure!(
-        r.attachment.is_none() && r.servers.is_empty() && !r.acp.as_ref().is_some_and(|a| a.auto),
-        "含附件、MCP 或自动授权的任务请使用普通发送。"
+        r.attachment.is_none() && !r.acp.as_ref().is_some_and(|a| a.auto),
+        "含附件或自动授权的任务请使用普通发送。"
     );
     let active = Active {
         path: session(&r.db, &r.cwd, r.key.parts()[3]),
@@ -160,6 +164,8 @@ pub(crate) fn launch(r: Request) -> Result<Active> {
         db: r.db,
         cwd: r.cwd,
         topic: r.key.parts()[3].to_owned(),
+        servers: r.servers,
+        environment: r.environment,
         program: r.program,
         account: r.account,
         acp: r.acp,
@@ -243,7 +249,8 @@ pub(crate) fn run() -> Result<()> {
         input: input.text,
         id: input.id,
         attachment: None,
-        servers: vec![],
+        servers: input.servers,
+        environment: input.environment,
         ask: input.ask,
         plan: input.plan,
     };

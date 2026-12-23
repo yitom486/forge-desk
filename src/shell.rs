@@ -32,10 +32,17 @@ impl Shell {
         self.input.try_send(Input::Resize(size)).is_ok()
     }
 
-    pub(crate) fn start(root: &Path, size: PtySize) -> anyhow::Result<(Self, Receiver<Output>)> {
+    pub(crate) fn start(
+        root: &Path,
+        size: PtySize,
+        env: &crate::project_env::Env,
+    ) -> anyhow::Result<(Self, Receiver<Output>)> {
         let pair = native_pty_system().openpty(size)?;
         let mut cmd = CommandBuilder::new_default_prog();
         cmd.cwd(dunce::simplified(root));
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         let mut reader = pair.master.try_clone_reader()?;
@@ -176,12 +183,16 @@ mod tests {
     #[test]
     fn interactive_shell_accepts_input_and_is_reaped() {
         let tmp = tempfile::tempdir().unwrap();
-        let (shell, mut output) =
-            Shell::start(&tmp.path().canonicalize().unwrap(), PtySize::default()).unwrap();
+        let (shell, mut output) = Shell::start(
+            &tmp.path().canonicalize().unwrap(),
+            PtySize::default(),
+            &[("FORGE_PTY_MARKER".into(), "FORGE_CHECK".into())].into(),
+        )
+        .unwrap();
         let command = if cfg!(windows) {
-            "echo FORGE_CHECK > shell-check.txt\r"
+            "echo %FORGE_PTY_MARKER% > shell-check.txt\r"
         } else {
-            "printf FORGE_CHECK > shell-check.txt\r"
+            "printf \"$FORGE_PTY_MARKER\" > shell-check.txt\r"
         };
         let mut sent = false;
         let mut screen = vt100::Parser::default();

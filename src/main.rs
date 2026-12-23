@@ -18,6 +18,7 @@ mod preferences;
 mod session_settings;
 use preferences::Preferences;
 mod profiles;
+mod project_env;
 mod report;
 #[cfg(any(feature = "dev-reload", all(windows, target_arch = "x86_64")))]
 mod restart;
@@ -74,6 +75,7 @@ struct Desk {
     window: AnyWindowHandle,
     workspace: Option<Workspace>,
     workspace_panel: bool,
+    environment_page: view::environment::Page,
     navigation_focus: FocusHandle,
     dock: view::Dock,
     restoring: bool,
@@ -138,6 +140,16 @@ impl Desk {
         #[cfg(feature = "frame-profiler")]
         window.set_debug_frame_overlay_mode(DebugFrameOverlayMode::Full);
 
+        if cx.try_global::<project_env::Grants>().is_none() {
+            cx.set_global(project_env::Grants::load(&db));
+        }
+        cx.observe_global::<project_env::Grants>(|s, cx| {
+            s.notify_composer(cx);
+            if s.workspace_panel {
+                cx.notify();
+            }
+        })
+        .detach();
         if cx.try_global::<view::Positions>().is_none() {
             cx.set_global(view::Positions::load(&db));
         }
@@ -284,6 +296,7 @@ impl Desk {
             window: window.window_handle(),
             workspace: None,
             workspace_panel: false,
+            environment_page: Default::default(),
             navigation_focus: cx.focus_handle(),
             dock: Default::default(),
             restoring: false,

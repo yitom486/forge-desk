@@ -173,7 +173,11 @@ impl Models {
         self.error = None;
         let program = self.program.clone();
         let root = self.root.clone();
-        let task = cx.background_spawn(async move { agent::discover(program, root) });
+        let grant = crate::project_env::grant(cx, &root);
+        let task = cx.background_spawn(async move {
+            let snapshot = crate::project_env::active(&root, grant.as_ref())?;
+            agent::discover(program, root, &snapshot.env)
+        });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |s, w, cx| {
@@ -508,7 +512,7 @@ impl Desk {
         }
         use Permission::{Acp, Sandbox};
         let policy = self.approval_mode(cx);
-        let scope = self.settings_key();
+        let scope = self.settings_key(cx);
         let ask = self.agents.ask;
         let owner = cx.weak_entity();
         let session = self.selected.clone();
@@ -572,7 +576,7 @@ impl Desk {
                             .on_click(move |_, _, cx| {
                                 let _ = desk.update(cx, |s, cx| {
                                     if s.selected != target
-                                        || s.settings_key() != scope
+                                        || s.settings_key(cx) != scope
                                         || s.composer_blocked()
                                         || s.job.is_some()
                                         || s.native() != native

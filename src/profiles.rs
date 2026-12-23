@@ -1,4 +1,4 @@
-//! Only per-user configuration can register programs. Never load commands from a project.
+//! Only per-user configuration can register agents. Approved project overrides live in project_env.
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -98,20 +98,20 @@ impl Profile {
     pub fn server_count(&self) -> usize {
         self.servers.len()
     }
-    pub fn probe(&self, cwd: &Path) -> Result<String> {
+    pub fn probe(&self, cwd: &Path, env: &crate::project_env::Env) -> Result<String> {
         ensure!(self.enabled, "此程序不可探测");
         let program = self
             .program
             .clone()
             .ok_or_else(|| anyhow::anyhow!("未检测到程序"))?;
         if self.native() {
-            let models = crate::agent::discover(program, cwd.to_owned())?;
+            let models = crate::agent::discover(program, cwd.to_owned(), env)?;
             return Ok(format!(
                 "已连接 Codex · 返回 {} 个模型（尚未验证登录）",
                 models.len()
             ));
         }
-        crate::agent::acp::probe(program, &self.id, self.args.clone(), self.builtin, cwd)
+        crate::agent::acp::probe(program, &self.id, self.args.clone(), self.builtin, cwd, env)
     }
 }
 pub fn path() -> Option<PathBuf> {

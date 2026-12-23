@@ -8,6 +8,7 @@ impl Desk {
         }
         self.close_review(cx);
         self.agents.panel = None;
+        self.environment_page = Default::default();
         self.workspace_panel = true;
         self.navigation_focus.focus(w, cx);
         cx.notify();

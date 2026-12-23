@@ -105,7 +105,11 @@ impl Terminal {
             cols: cols.get(),
             ..Default::default()
         };
-        let launch = cx.background_spawn(async move { Shell::start(&root, size) });
+        let grant = crate::project_env::grant(cx, &root);
+        let launch = cx.background_spawn(async move {
+            let active = crate::project_env::active(&root, grant.as_ref())?;
+            Shell::start(&root, size, &active.env)
+        });
         self.output = Some(cx.spawn(async move |this, cx| {
             let (shell, mut rx) = match launch.await {
                 Ok(pair) => pair,

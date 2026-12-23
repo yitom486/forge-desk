@@ -12,7 +12,10 @@ impl Desk {
         });
     }
 
-    pub(super) fn workspace_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn workspace_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(page) = self.environment_view(cx) {
+            return page;
+        }
         let lib = cx.global::<Library>();
         let prefs = cx.global::<Preferences>();
         let mut panel = v_flex()
@@ -37,6 +40,14 @@ impl Desk {
                             })),
                     )
                     .child(div().flex_1())
+                    .when(self.workspace.is_some(), |row| {
+                        row.child(
+                            Button::new("project-environment")
+                                .outline()
+                                .label("项目环境")
+                                .on_click(cx.listener(|s, _, _, cx| s.inspect_project(cx))),
+                        )
+                    })
                     .child(
                         Button::new("pick-directory")
                             .outline()
@@ -360,6 +371,6 @@ impl Desk {
                     }),
             );
         }
-        panel
+        panel.into_any_element()
     }
 }

@@ -444,6 +444,10 @@ impl Desk {
         self.agents.ask = c.agent.native() && c.ask;
         self.agents.plan = c.agent.native() && c.plan;
         self.agents.auto = !c.agent.native() && c.auto;
+        self.agents.auto_grant = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| crate::project_env::for_session(cx, &ws.root, &self.selected));
         self.write = c.local;
         if !c.agent.native() && c.agent.builtin.is_some() {
             self.prepare_acp(cx);

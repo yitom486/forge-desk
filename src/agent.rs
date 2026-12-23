@@ -77,6 +77,7 @@ pub struct Request {
     pub program: PathBuf,
     pub acp: Option<acp::Launch>,
     pub servers: Vec<McpServer>,
+    pub environment: crate::project_env::Env,
     pub write: bool,
     pub ask: bool,
     pub plan: bool,
@@ -105,6 +106,7 @@ impl Request {
             cwd: ws.root.clone(),
             key: ws.key(topic),
             servers: profile.servers.clone(),
+            environment: Default::default(),
             program,
             db,
             id,
@@ -115,6 +117,21 @@ impl Request {
             ask: false,
             selection: None,
         }
+    }
+
+    pub fn apply_project(
+        &mut self,
+        grant: Option<&crate::project_env::Grant>,
+    ) -> anyhow::Result<()> {
+        if grant.is_some() {
+            let config = crate::project_env::active(&self.cwd, grant)?;
+            config.merge(
+                self.acp.as_ref().map_or("codex", |a| a.agent.as_str()),
+                &mut self.servers,
+            );
+            self.environment = config.env;
+        }
+        Ok(())
     }
 
     fn scope(&self) -> Scope<'_> {
@@ -133,7 +150,8 @@ impl Request {
         match &self.acp {
             Some(launch) => launch.agent(self),
             None => native::agent(self),
-        }
+        }?
+        .with_environment(&self.environment)
     }
 }
 

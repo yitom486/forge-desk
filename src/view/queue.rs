@@ -30,6 +30,7 @@ impl Desk {
         let db = self.db.clone();
         let profile = self.profile().cloned();
         let workspace = ws.clone();
+        let grant = crate::project_env::for_session(cx, &ws.root, &self.selected);
         let adding = add.is_some();
         if adding
             && (self.data.queued.len() >= 32
@@ -62,7 +63,7 @@ impl Desk {
                     .program
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("未检测到原智能体"))?;
-                agent::Request::for_profile(
+                let mut queued = agent::Request::for_profile(
                     &p,
                     program,
                     db,
@@ -70,8 +71,9 @@ impl Desk {
                     key.parts()[3],
                     request,
                     input.clone(),
-                )
-                .enqueue()?;
+                );
+                queued.apply_project(grant.as_ref())?;
+                queued.enqueue()?;
                 Ok::<_, anyhow::Error>(Some(input))
             } else {
                 turnforge::Harness::open(db)?.cancel_queued(&key, &request)?;

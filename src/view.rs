@@ -30,6 +30,7 @@ mod transfer;
 #[cfg(all(test, feature = "ui-tests"))]
 pub(crate) use transfer::CloseAction;
 pub(crate) use transfer::Closing;
+pub(crate) mod environment;
 mod windows;
 mod workspace;
 pub(crate) use conversation::{AnswerParts, Find, Reading};

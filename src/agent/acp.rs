@@ -165,6 +165,7 @@ pub fn probe(
     args: Vec<String>,
     builtin: Option<&str>,
     cwd: &Path,
+    env: &crate::project_env::Env,
 ) -> anyhow::Result<String> {
     let mut options = stdio::SessionOptions::default();
     options.limits.setup = Duration::from_secs(12);
@@ -177,7 +178,8 @@ pub fn probe(
             args,
             options,
         )?,
-    };
+    }
+    .with_environment(env)?;
     let Probe::Acp(info) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

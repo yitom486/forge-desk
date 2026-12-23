@@ -23,6 +23,7 @@ pub(super) fn request(path: &Path, id: &str, input: &str, mode: &str) -> Request
         program,
         acp,
         servers: vec![],
+        environment: Default::default(),
         attachment: None,
         plan: false,
         write: false,
@@ -182,9 +183,16 @@ fn capability_check_does_not_open_a_conversation() {
     let dir = tempfile::tempdir().unwrap();
     let req = request(dir.path(), "a", "x", "ok");
     assert!(
-        crate::agent::acp::probe(req.program, "peer", req.acp.unwrap().args, None, &req.cwd)
-            .unwrap()
-            .contains("历史加载")
+        crate::agent::acp::probe(
+            req.program,
+            "peer",
+            req.acp.unwrap().args,
+            None,
+            &req.cwd,
+            &Default::default()
+        )
+        .unwrap()
+        .contains("历史加载")
     );
     assert_eq!(
         fs::read_to_string(dir.path().join("events"))
@@ -1251,4 +1259,60 @@ fn installed_acp_draft_smoke() {
     assert!(pool.has_warm(&request.key));
     assert!(!request.db.exists());
     pool.shutdown_and_wait(std::time::Duration::from_secs(3));
+}
+
+#[test]
+#[ignore = "requires local test peers"]
+fn project_environment_reopens_only_on_actual_process_changes() {
+    use crate::agent::SessionPool;
+    for native in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("mode"), "desk-read").unwrap();
+        let pool = SessionPool::new();
+        for (index, value) in ["one", "one", "two"].iter().enumerate() {
+            fs::write(root.join(".env"), format!("PROJECT_MARKER={value}")).unwrap();
+            let mut req = request(&root, &index.to_string(), "early", "controls");
+            if native {
+                req.acp = None;
+                req.program = fixture();
+            }
+            let grant = crate::project_env::Grant::approved(
+                crate::project_env::Snapshot::read(&root).unwrap().digest,
+            );
+            req.apply_project(Some(&grant)).unwrap();
+            assert_eq!(req.environment["PROJECT_MARKER"], *value);
+            done(Job::start_pooled(req, &pool).unwrap().0).unwrap();
+        }
+        let log = fs::read_to_string(root.join(if native { "log" } else { "events" })).unwrap();
+        assert_eq!(log.matches("initialize\n").count(), 2, "{log}");
+        assert_eq!(pool.stats().hits, 1);
+        pool.shutdown_and_wait(std::time::Duration::from_secs(3));
+    }
+}
+
+#[test]
+#[ignore = "requires local test peers"]
+fn project_background_mcp_survives_worker_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut r = request(
+        &root,
+        &uuid::Uuid::new_v4().to_string(),
+        "hello",
+        "life-mcp",
+    );
+    crate::project_env::create(&root, 3).unwrap();
+    let json = serde_json::json!({"mcp":{"peer":[{"name":"math","command":r.program,"args":[],"env":[]}]}});
+    fs::write(root.join(".forge/mcp.json"), json.to_string()).unwrap();
+    let grant = crate::project_env::Grant::approved(
+        crate::project_env::Snapshot::read(&root).unwrap().digest,
+    );
+    r.apply_project(Some(&grant)).unwrap();
+    assert_eq!(r.servers.len(), 1);
+    let task = crate::worker::launch(r).unwrap();
+    wait_for(|| !task.running());
+    assert!(task.outcome().is_none(), "{:?}", task.outcome());
+    let log = fs::read_to_string(root.join("events")).unwrap();
+    assert_eq!(log.matches("session/prompt").count(), 1);
 }

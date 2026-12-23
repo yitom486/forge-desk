@@ -174,6 +174,7 @@ fn app_server_resume_replay_cancel_and_crash() {
             program: program.clone(),
             acp: None,
             servers: vec![],
+            environment: Default::default(),
             attachment: None,
             plan: false,
             write,
@@ -241,6 +242,7 @@ fn codex_approval_requires_opt_in_and_a_fresh_decision_on_resume() {
             program: fixture(),
             acp: None,
             servers: vec![],
+            environment: Default::default(),
             attachment: None,
             plan: false,
             write: false,
@@ -293,6 +295,7 @@ fn unconfirmed_interrupt_keeps_receipt_pending() {
         program: fixture(),
         acp: None,
         servers: vec![],
+        environment: Default::default(),
         attachment: None,
         plan: false,
         write: false,
@@ -326,6 +329,7 @@ fn stream_request(workspace: &Workspace) -> Request {
         program: fixture(),
         acp: None,
         servers: vec![],
+        environment: Default::default(),
         attachment: None,
         plan: false,
         write: false,
@@ -717,7 +721,7 @@ fn codex_setup_reads_models_without_starting_a_conversation() {
     let mut entries = crate::profiles::parse("{}").unwrap();
     let codex = entries.iter_mut().find(|p| p.native()).unwrap();
     codex.program = Some(fixture());
-    let info = codex.probe(tmp.path()).unwrap();
+    let info = codex.probe(tmp.path(), &Default::default()).unwrap();
     assert!(info.contains("1 个模型") && info.contains("尚未验证登录"));
     let log = fs::read_to_string(tmp.path().join("log")).unwrap();
     assert!(!log.contains("thread/") && !log.contains("turn/"));
@@ -731,7 +735,8 @@ fn catalog_and_dispatch_respect_selection_and_usage() {
     let path = tmp.path();
     fs::write(path.join("mode"), "desk-read").unwrap();
     let workspace = Workspace::open(path).unwrap();
-    let models = crate::agent::discover(fixture(), workspace.root.clone()).unwrap();
+    let models =
+        crate::agent::discover(fixture(), workspace.root.clone(), &Default::default()).unwrap();
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].model, "big");
     assert_eq!(models[0].efforts, ["high"]);
@@ -748,6 +753,7 @@ fn catalog_and_dispatch_respect_selection_and_usage() {
         program: fixture(),
         acp: None,
         servers: vec![],
+        environment: Default::default(),
         attachment: None,
         plan: false,
         write: false,
@@ -972,6 +978,7 @@ fn desk_reuses_global_agent_pool_across_turns_and_updates_status(
         program: fixture(),
         acp: None,
         servers: vec![],
+        environment: Default::default(),
         attachment: None,
         plan: false,
         write: false,
@@ -1661,7 +1668,11 @@ fn background_task_list_discovers_and_approves_after_reopening(cx: &mut gpui_kit
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_global(Library::load(&db));
-        cx.set_global(Preferences::load(&db));
+        // WinRT can retain an activation sender beyond the lifetime of the GPUI
+        // test dispatcher. Test native notifications separately from worker IPC.
+        let mut prefs = Preferences::load(&db);
+        prefs.mute_notifications = true;
+        cx.set_global(prefs);
         cx.set_global(Tasks::default());
         Tasks::watch_detached(db.clone(), cx);
     });
