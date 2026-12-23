@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
 jobs:
   desktop:
     name: ForgeDesk / ${{ matrix.os }}
@@ -22,9 +26,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+        id: rust
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
+      - run: cargo fmt --package forge-desk --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -32,9 +42,17 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libfontconfig1-dev libvulkan-dev libwayland-dev libasound2-dev libssl-dev
       - name: Record published runtime versions
         run: cargo tree --locked --invert acp-client
-      - run: cargo fmt --package forge-desk --check
       - run: cargo clippy --all-targets --features ui-tests,dev-reload --locked -- -D warnings
+      - name: Restore pinned test peers
+        id: peers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/test-peer/bin
+          key: peers-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('scripts/build-test-peer.sh') }}
       - name: Build local ACP and Codex App Server test peers
+        if: steps.peers.outputs.cache-hit != 'true'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: bash scripts/build-test-peer.sh
       - name: Test the desktop adapter without model credentials
         env:
@@ -49,4 +67,5 @@ jobs:
           name: forge-desk-${{ runner.os }}-${{ runner.arch }}
           path: ${{ runner.os == 'Windows' && 'target/release/forge-desk.exe' || 'forge-desk.tar.gz' }}
           if-no-files-found: error
+          compression-level: ${{ runner.os == 'Windows' && '6' || '0' }}
           retention-days: 7
