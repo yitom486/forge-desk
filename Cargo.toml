@@ -1,6 +1,6 @@
 [package]
 name = "forge-desk"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 publish = false
 repository = "https://github.com/yitom486/forge-desk"
@@ -33,7 +33,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 flate2 = "1.1"
-turnforge = { version = "=0.1.7", features = ["native", "chord"] }
+turnforge = { version = "=0.1.8", features = ["native", "chord"] }
 gpui-kit = { version = "=1.0.0", features = ["syntect"] }
 tokio = { version = "1", features = ["macros", "io-util", "rt-multi-thread", "sync", "time", "process", "net"] }
 directories = "6"

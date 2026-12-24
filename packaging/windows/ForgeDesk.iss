@@ -3,7 +3,7 @@
 ; can atomically replace forge-desk.exe without requiring UAC elevation.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.2"
+  #define AppVersion "0.1.3"
 #endif
 
 #ifndef AppExe
