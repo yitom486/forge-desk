@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=ForgeDesk
+Comment=Native GPUI desktop client for local AI coding agents
+Exec=/usr/bin/forge-desk %f
+Icon=forge-desk
+Terminal=false
+Type=Application
+Categories=Development;IDE;
+StartupNotify=true
+StartupWMClass=forge-desk

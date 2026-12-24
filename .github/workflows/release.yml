@@ -1,0 +1,255 @@
+name: Release ForgeDesk
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and publish (defaults to current ref)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build Windows Installer & Signed Update Feed
+    runs-on: windows-latest
+    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      channel: ${{ steps.meta.outputs.channel }}
+      feed_ready: ${{ steps.feed.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: "false"
+      - name: Read package version and channel
+        id: meta
+        shell: pwsh
+        run: |
+          $manifest = Get-Content Cargo.toml -Raw
+          if ($manifest -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "version not found in Cargo.toml" }
+          $version = $Matches[1]
+          $channel = if ($version -match '-') { 'preview' } else { 'stable' }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building ForgeDesk $version ($channel)"
+      - name: Build compact Windows x64 binary
+        env:
+          FORGEDESK_UPDATE_URL: ${{ vars.FORGEDESK_UPDATE_URL }}
+          FORGEDESK_UPDATE_PUBLIC_KEY: ${{ vars.FORGEDESK_UPDATE_PUBLIC_KEY }}
+        run: cargo build --profile compact --locked
+      - name: Package Windows Setup installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          $ver = "${{ steps.meta.outputs.version }}"
+          & $iscc "/DAppVersion=$ver" "/DAppExe=$PWD\target\compact\forge-desk.exe" "/DOutputDir=$PWD\target\installer" packaging\windows\ForgeDesk.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Get-ChildItem target\installer | Format-Table Name, Length
+      - name: Build signed Ed25519 Zstd update feed (when secret configured)
+        id: feed
+        shell: pwsh
+        env:
+          PRIVATE_KEY_PEM: ${{ secrets.FORGEDESK_UPDATE_PRIVATE_KEY }}
+          UPDATE_URL: ${{ vars.FORGEDESK_UPDATE_URL }}
+          PUBLIC_KEY_HEX: ${{ vars.FORGEDESK_UPDATE_PUBLIC_KEY }}
+        run: |
+          if (-not $env:PRIVATE_KEY_PEM -or -not $env:UPDATE_URL -or -not $env:PUBLIC_KEY_HEX) {
+            Write-Host "Update feed secrets/vars not configured; skipping signed update feed."
+            "ready=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          if (-not (Get-Command openssl -ErrorAction SilentlyContinue)) {
+            $env:PATH = "$env:PATH;C:\Program Files\Git\usr\bin"
+          }
+          if (-not (Get-Command zstd -ErrorAction SilentlyContinue)) {
+            choco install zstandard --no-progress -y
+            $env:PATH = "$env:PATH;C:\ProgramData\chocolatey\bin"
+          }
+          $work = Join-Path $env:RUNNER_TEMP "forgedesk-feed-work"
+          $feedOut = Join-Path $PWD "target\update-feed"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $work, $feedOut
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $keyFile = Join-Path $work "ed25519.pem"
+          [System.IO.File]::WriteAllText($keyFile, $env:PRIVATE_KEY_PEM.Trim() + "`n", [System.Text.UTF8Encoding]::new($false))
+          try {
+            $baseArgs = @()
+            # Best-effort: fetch previous Windows exe from existing live feed or release for delta patch.
+            try {
+              $prevJson = Invoke-RestMethod -Uri "$($env:UPDATE_URL.TrimEnd('/'))/${{ steps.meta.outputs.channel }}/windows-x64.json" -TimeoutSec 15
+              if ($prevJson.full.sha256) {
+                $prevZst = Join-Path $work "prev.zst"
+                $prevExe = Join-Path $work "prev.exe"
+                Invoke-WebRequest -Uri "$($env:UPDATE_URL.TrimEnd('/'))/${{ steps.meta.outputs.channel }}/$($prevJson.full.sha256).zst" -OutFile $prevZst -TimeoutSec 60
+                & zstd -d -q $prevZst -o $prevExe
+                if ($LASTEXITCODE -eq 0 -and (Test-Path $prevExe)) {
+                  $baseArgs = @('--base', $prevExe)
+                  Write-Host "Using previous live feed binary ($($prevJson.version)) as delta base."
+                }
+              }
+            } catch {
+              Write-Host "No previous live update feed found for delta base; publishing full Zstd update."
+            }
+            python scripts/build-update.py --exe target/compact/forge-desk.exe --key $keyFile --out $feedOut @baseArgs
+            if ($LASTEXITCODE -ne 0) { throw "build-update.py failed" }
+            "ready=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $work
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows-installer
+          path: target/installer/ForgeDesk-*-windows-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        if: steps.feed.outputs.ready == 'true'
+        with:
+          name: release-update-feed
+          path: target/update-feed
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux:
+    name: Build Linux .deb Package
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: "false"
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libfontconfig1-dev libvulkan-dev libwayland-dev libasound2-dev libssl-dev
+      - name: Build Linux x64 release binary
+        run: cargo build --locked --release
+      - name: Install cargo-deb
+        run: cargo install cargo-deb --locked
+      - name: Package Debian .deb
+        run: |
+          VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          mkdir -p target/debian
+          cargo deb --no-build --output "target/debian/forge-desk_${VERSION}_amd64.deb"
+          dpkg-deb --info "target/debian/forge-desk_${VERSION}_amd64.deb"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-deb
+          path: target/debian/forge-desk_*_amd64.deb
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-linux]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-windows-installer
+          path: dist
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-linux-deb
+          path: dist
+      - name: Generate SHA256SUMS.txt and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build-windows.outputs.version }}
+          CHANNEL: ${{ needs.build-windows.outputs.channel }}
+          FEED_READY: ${{ needs.build-windows.outputs.feed_ready }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cd dist
+          sha256sum ForgeDesk-*-windows-x64-setup.exe forge-desk_*_amd64.deb > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          PRERELEASE_FLAG=""
+          if [ "$CHANNEL" = "preview" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          UPDATE_NOTE="此版本尚未启用在线自动更新。"
+          if [ "$FEED_READY" = "true" ]; then
+            UPDATE_NOTE="Windows 安装版已内置 Ed25519 签名校验与 Zstandard 增量无感自动更新，启动及后台将自动检测并静默下载新版本。"
+          fi
+          cat > ../release-notes.md <<EOF
+          ## ForgeDesk ${VERSION}
+
+          ${UPDATE_NOTE}
+
+          ### 直接安装
+
+          | 平台 | 安装包 | 说明 |
+          | --- | --- | --- |
+          | Windows x64 | \`ForgeDesk-${VERSION}-windows-x64-setup.exe\` | 双击直接安装到用户目录（无需管理员权限），支持开始菜单快捷方式与后续自动更新 |
+          | Linux x64 (Debian / Ubuntu) | \`forge-desk_${VERSION}_amd64.deb\` | 双击或执行 \`sudo apt install ./forge-desk_${VERSION}_amd64.deb\` 安装至应用菜单 |
+
+          可使用 \`SHA256SUMS.txt\` 校验下载文件完整性。升级前建议等待当前智能体任务完成并备份数据目录。
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ForgeDesk-*-windows-x64-setup.exe forge-desk_*_amd64.deb SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              ForgeDesk-*-windows-x64-setup.exe \
+              forge-desk_*_amd64.deb \
+              SHA256SUMS.txt \
+              --title "ForgeDesk ${TAG}" \
+              --notes-file ../release-notes.md \
+              $PRERELEASE_FLAG
+          fi
+
+  deploy-update-feed:
+    name: Deploy Signed Update Feed to GitHub Pages
+    runs-on: ubuntu-latest
+    needs: [build-windows, publish-release]
+    if: needs.build-windows.outputs.feed_ready == 'true'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: release-update-feed
+          path: site/updates
+      - name: Add .nojekyll for static update files
+        run: touch site/.nojekyll
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4

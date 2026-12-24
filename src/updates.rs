@@ -1,10 +1,13 @@
-//! Explicit check -> download -> user-confirmed restart. Only the last short
-//! rename/launch transaction runs on the UI thread after a fresh idle check.
+//! Automatic silent check & download -> user-confirmed restart. Only the last
+//! short rename/launch transaction runs on the UI thread after a fresh idle check.
 mod feed;
 mod install;
 use crate::{Preferences, restart};
 use gpui_kit::*;
-use std::process::Command;
+use std::{process::Command, time::Duration};
+
+const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(3);
+const RECHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Default)]
 pub(crate) enum State {
@@ -32,6 +35,13 @@ pub(crate) enum Action {
 }
 
 impl State {
+    pub(crate) fn ready_version(&self) -> Option<(&str, bool)> {
+        match self {
+            Self::Ready { staged, blocked } => Some((&staged.version, *blocked)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn label(&self) -> (String, Option<(Action, &'static str)>) {
         let check = Some((Action::Check, "检查更新"));
         match self {
@@ -74,15 +84,92 @@ impl State {
     }
 }
 
+fn cleanup_previous_backups() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        if text.starts_with("forge-desk.previous-") && text.ends_with(".exe") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub(crate) fn init(cx: &mut App, watching: bool) {
     if watching || !feed::CONFIGURED {
         cx.set_global(State::Disabled);
         return;
     }
     cx.set_global(State::Idle);
-    if cx.global::<Preferences>().check_updates {
-        run(Action::Check, cx);
-    }
+    cx.background_spawn(async { cleanup_previous_backups() })
+        .detach();
+    cx.spawn(async |cx| {
+        cx.background_executor().timer(STARTUP_CHECK_DELAY).await;
+        loop {
+            cx.update(|cx| {
+                if !cx.global::<Preferences>().disable_auto_updates
+                    && matches!(
+                        cx.global::<State>(),
+                        State::Idle | State::Current | State::Failed(_)
+                    )
+                {
+                    check_and_stage(cx, true);
+                }
+            });
+            cx.background_executor().timer(RECHECK_INTERVAL).await;
+        }
+    })
+    .detach();
+}
+
+fn check_and_stage(cx: &mut App, silent: bool) {
+    cx.set_global(State::Checking);
+    cx.spawn(async move |cx| {
+        let found = cx.background_spawn(async { feed::check() }).await;
+        match found {
+            Ok(Some(release)) => {
+                let auto_download =
+                    cx.update(|cx| !cx.global::<Preferences>().disable_auto_updates);
+                if auto_download {
+                    cx.update(|cx| cx.set_global(State::Downloading));
+                    let staged = cx
+                        .background_spawn(async move { feed::download(release) })
+                        .await;
+                    let next = match staged {
+                        Ok(staged) => State::Ready {
+                            staged,
+                            blocked: false,
+                        },
+                        Err(_) if silent => State::Idle,
+                        Err(e) => State::Failed(e.to_string()),
+                    };
+                    cx.update(|cx| cx.set_global(next));
+                } else {
+                    cx.update(|cx| cx.set_global(State::Available(Box::new(release))));
+                }
+            }
+            Ok(None) => {
+                cx.update(|cx| cx.set_global(State::Current));
+            }
+            Err(_) if silent => {
+                cx.update(|cx| cx.set_global(State::Idle));
+            }
+            Err(e) => {
+                cx.update(|cx| cx.set_global(State::Failed(e.to_string())));
+            }
+        }
+    })
+    .detach();
 }
 
 pub(crate) fn run(action: Action, cx: &mut App) {
@@ -96,18 +183,7 @@ pub(crate) fn run(action: Action, cx: &mut App) {
         return;
     }
     match action {
-        Action::Check => {
-            cx.set_global(State::Checking);
-            cx.spawn(async |cx| {
-                let next = match cx.background_spawn(async { feed::check() }).await {
-                    Ok(Some(release)) => State::Available(Box::new(release)),
-                    Ok(None) => State::Current,
-                    Err(e) => State::Failed(e.to_string()),
-                };
-                cx.update(|cx| cx.set_global(next));
-            })
-            .detach();
-        }
+        Action::Check => check_and_stage(cx, false),
         Action::Download => {
             let State::Available(release) = state else {
                 return;

@@ -273,6 +273,68 @@ impl Desk {
                             })
                     })),
             )
+            .when_some(
+                {
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    {
+                        cx.try_global::<crate::updates::State>()
+                            .and_then(|state| state.ready_version())
+                            .map(|(version, blocked)| (version.to_owned(), blocked))
+                    }
+                    #[cfg(not(all(windows, target_arch = "x86_64")))]
+                    {
+                        Option::<(String, bool)>::None
+                    }
+                },
+                |sidebar, (version, blocked)| {
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    {
+                        let label = if blocked {
+                            format!("待更新 {version} · 请先完成当前任务")
+                        } else {
+                            format!("重启更新至 {version}")
+                        };
+                        let tooltip = if blocked {
+                            "请保存编辑、结束运行中任务并关闭其他窗口后点击重试"
+                        } else {
+                            "新版本已在后台下载并校验完成，点击立即重启更新"
+                        };
+                        sidebar.child(
+                            div()
+                                .flex_shrink_0()
+                                .border_t_1()
+                                .border_color(rgb(palette().border))
+                                .px_3()
+                                .py_1()
+                                .child(
+                                    Button::new("sidebar-update-ready")
+                                        .small()
+                                        .outline()
+                                        .w_full()
+                                        .icon(icon(I::ArrowUp, palette().accent, 14.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(palette().accent))
+                                                .child(label),
+                                        )
+                                        .tooltip(tooltip)
+                                        .on_click(|_, _, cx| {
+                                            crate::updates::run(crate::updates::Action::Restart, cx)
+                                        }),
+                                ),
+                        )
+                    }
+                    #[cfg(not(all(windows, target_arch = "x86_64")))]
+                    {
+                        let _ = (version, blocked);
+                        sidebar
+                    }
+                },
+            )
             .child(
                 h_flex()
                     .flex_shrink_0()

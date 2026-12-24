@@ -341,21 +341,24 @@ impl Desk {
                             .child(status.clone()),
                     )
                     .when(!matches!(state, updates::State::Disabled), |row| {
+                        let auto_enabled = !prefs.disable_auto_updates;
                         row.child(
                             Button::new("startup-update-check")
                                 .small()
                                 .ghost()
-                                .label("启动检查")
-                                .tooltip(if prefs.check_updates {
-                                    "已开启，点击关闭启动检查"
+                                .label("自动更新")
+                                .tooltip(if auto_enabled {
+                                    "已开启后台自动检测并静默下载更新，点击关闭"
                                 } else {
-                                    "点击开启启动检查"
+                                    "已关闭自动更新，点击开启后台静默更新"
                                 })
-                                .when(prefs.check_updates, |b| {
+                                .when(auto_enabled, |b| {
                                     b.icon(icon(I::Check, palette().success, 14.))
                                 })
                                 .on_click(cx.listener(|s, _, _, cx| {
-                                    s.update_preferences(cx, |p| p.check_updates = !p.check_updates)
+                                    s.update_preferences(cx, |p| {
+                                        p.disable_auto_updates = !p.disable_auto_updates;
+                                    })
                                 })),
                         )
                     })

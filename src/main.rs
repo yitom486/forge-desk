@@ -180,8 +180,11 @@ impl Desk {
         })
         .detach();
         #[cfg(all(windows, target_arch = "x86_64"))]
-        cx.observe_global::<updates::State>(|_, cx| cx.notify())
-            .detach();
+        cx.observe_global::<updates::State>(|s, cx| {
+            s.notify_sidebar(cx);
+            cx.notify();
+        })
+        .detach();
         cx.observe_global::<Preferences>(|_, cx| cx.notify())
             .detach();
         cx.observe_global::<view::Tasks>(|s, cx| s.watch_tasks(cx))

@@ -1,6 +1,6 @@
 [package]
 name = "forge-desk"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 publish = false
 repository = "https://github.com/yitom486/forge-desk"
@@ -72,3 +72,16 @@ strip = "symbols"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[package.metadata.deb]
+maintainer = "ForgeDesk Contributors <noreply@github.com>"
+copyright = "2026, ForgeDesk Contributors"
+extended-description = "Native Rust GPUI desktop client for local AI coding agents."
+section = "devel"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["target/release/forge-desk", "usr/bin/forge-desk", "755"],
+    ["packaging/linux/forge-desk.desktop", "usr/share/applications/forge-desk.desktop", "644"],
+    ["assets/forge.svg", "usr/share/icons/hicolor/scalable/apps/forge-desk.svg", "644"],
+]

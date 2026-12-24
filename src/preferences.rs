@@ -33,6 +33,8 @@ pub struct Preferences {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub check_updates: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disable_auto_updates: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub direct_wheel: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mute_notifications: bool,
@@ -136,7 +138,9 @@ mod tests {
         let mut prefs = Preferences::load(&db);
         assert_eq!(prefs.appearance, Appearance::Dark);
         assert!(!prefs.check_updates);
+        assert!(!prefs.disable_auto_updates);
         prefs.check_updates = true;
+        prefs.disable_auto_updates = true;
         prefs.direct_wheel = true;
         prefs.mute_notifications = true;
         prefs.appearance = Appearance::System;
@@ -145,12 +149,18 @@ mod tests {
         assert_eq!(restored.appearance, Appearance::System);
         assert!(restored.split_diff);
         assert!(restored.check_updates);
+        assert!(restored.disable_auto_updates);
         assert!(restored.direct_wheel && restored.mute_notifications);
+        prefs.disable_auto_updates = false;
         prefs.direct_wheel = false;
         prefs.mute_notifications = false;
         prefs.save(&db);
         let restored = Preferences::load(&db);
-        assert!(!restored.direct_wheel && !restored.mute_notifications);
+        assert!(
+            !restored.disable_auto_updates
+                && !restored.direct_wheel
+                && !restored.mute_notifications
+        );
     }
 
     #[test]
