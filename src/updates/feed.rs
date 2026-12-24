@@ -117,29 +117,75 @@ struct Feed {
 pub(super) const CONFIGURED: bool = matches!(option_env!("FORGEDESK_UPDATE_URL"), Some(s) if !s.is_empty())
     && matches!(option_env!("FORGEDESK_UPDATE_PUBLIC_KEY"), Some(s) if !s.is_empty());
 
+fn is_github_releases_root(url: &Url) -> bool {
+    url.host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+        && url
+            .path()
+            .trim_end_matches('/')
+            .ends_with("/releases/latest/download")
+}
+
+fn allowed_github_redirect(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|host| {
+            matches!(
+                host.to_ascii_lowercase().as_str(),
+                "github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+                    | "github-releases.githubusercontent.com"
+            )
+        })
+}
+
+fn normalize_feed_root(raw: &str) -> Result<(Url, bool)> {
+    let mut root = Url::parse(raw)?;
+    ensure!(
+        root.scheme() == "https"
+            && root.host().is_some()
+            && root.username().is_empty()
+            && root.password().is_none()
+            && root.query().is_none()
+            && root.fragment().is_none(),
+        "更新地址无效"
+    );
+    let github = is_github_releases_root(&root);
+    let mut segs = root
+        .path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("更新地址无效"))?;
+    segs.pop_if_empty();
+    if !github {
+        segs.push(channel());
+    }
+    segs.push("");
+    drop(segs);
+    Ok((root, github))
+}
+
 impl Feed {
     fn open() -> Result<Self> {
-        let mut root = Url::parse(option_env!("FORGEDESK_UPDATE_URL").context("未配置更新源")?)?;
-        ensure!(
-            root.scheme() == "https"
-                && root.host().is_some()
-                && root.username().is_empty()
-                && root.password().is_none()
-                && root.query().is_none()
-                && root.fragment().is_none(),
-            "更新地址无效"
-        );
-        root.path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("更新地址无效"))?
-            .pop_if_empty()
-            .push(channel())
-            .push("");
+        let (root, github) =
+            normalize_feed_root(option_env!("FORGEDESK_UPDATE_URL").context("未配置更新源")?)?;
         let key =
             hex::decode(option_env!("FORGEDESK_UPDATE_PUBLIC_KEY").context("未配置验签公钥")?)?;
         ensure!(key.len() == 32, "验签公钥长度无效");
+        let redirect = if github {
+            reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 3 || !allowed_github_redirect(attempt.url()) {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            })
+        } else {
+            reqwest::redirect::Policy::none()
+        };
         let client = Client::builder()
             .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(redirect)
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(120))
             .build()?;

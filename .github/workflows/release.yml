@@ -12,8 +12,6 @@ on:
 
 permissions:
   contents: write
-  pages: write
-  id-token: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -52,7 +50,7 @@ jobs:
           Write-Host "Building ForgeDesk $version ($channel)"
       - name: Build compact Windows x64 binary
         env:
-          FORGEDESK_UPDATE_URL: ${{ vars.FORGEDESK_UPDATE_URL }}
+          FORGEDESK_UPDATE_URL: ${{ vars.FORGEDESK_UPDATE_URL || format('https://github.com/{0}/releases/latest/download', github.repository) }}
           FORGEDESK_UPDATE_PUBLIC_KEY: ${{ vars.FORGEDESK_UPDATE_PUBLIC_KEY }}
         run: cargo build --profile compact --locked
       - name: Package Windows Setup installer (Inno Setup)
@@ -75,10 +73,10 @@ jobs:
         shell: pwsh
         env:
           PRIVATE_KEY_PEM: ${{ secrets.FORGEDESK_UPDATE_PRIVATE_KEY }}
-          UPDATE_URL: ${{ vars.FORGEDESK_UPDATE_URL }}
+          UPDATE_URL: ${{ vars.FORGEDESK_UPDATE_URL || format('https://github.com/{0}/releases/latest/download', github.repository) }}
           PUBLIC_KEY_HEX: ${{ vars.FORGEDESK_UPDATE_PUBLIC_KEY }}
         run: |
-          if (-not $env:PRIVATE_KEY_PEM -or -not $env:UPDATE_URL -or -not $env:PUBLIC_KEY_HEX) {
+          if (-not $env:PRIVATE_KEY_PEM -or -not $env:PUBLIC_KEY_HEX) {
             Write-Host "Update feed secrets/vars not configured; skipping signed update feed."
             "ready=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
             exit 0
@@ -98,21 +96,22 @@ jobs:
           [System.IO.File]::WriteAllText($keyFile, $env:PRIVATE_KEY_PEM.Trim() + "`n", [System.Text.UTF8Encoding]::new($false))
           try {
             $baseArgs = @()
-            # Best-effort: fetch previous Windows exe from existing live feed or release for delta patch.
+            # Best-effort: fetch previous Windows exe from latest GitHub Release for delta patch.
             try {
-              $prevJson = Invoke-RestMethod -Uri "$($env:UPDATE_URL.TrimEnd('/'))/${{ steps.meta.outputs.channel }}/windows-x64.json" -TimeoutSec 15
+              $base = $env:UPDATE_URL.TrimEnd('/')
+              $prevJson = Invoke-RestMethod -Uri "$base/windows-x64.json" -TimeoutSec 15
               if ($prevJson.full.sha256) {
                 $prevZst = Join-Path $work "prev.zst"
                 $prevExe = Join-Path $work "prev.exe"
-                Invoke-WebRequest -Uri "$($env:UPDATE_URL.TrimEnd('/'))/${{ steps.meta.outputs.channel }}/$($prevJson.full.sha256).zst" -OutFile $prevZst -TimeoutSec 60
+                Invoke-WebRequest -Uri "$base/$($prevJson.full.sha256).zst" -OutFile $prevZst -TimeoutSec 60
                 & zstd -d -q $prevZst -o $prevExe
                 if ($LASTEXITCODE -eq 0 -and (Test-Path $prevExe)) {
                   $baseArgs = @('--base', $prevExe)
-                  Write-Host "Using previous live feed binary ($($prevJson.version)) as delta base."
+                  Write-Host "Using previous release binary ($($prevJson.version)) as delta base."
                 }
               }
             } catch {
-              Write-Host "No previous live update feed found for delta base; publishing full Zstd update."
+              Write-Host "No previous signed release asset found for delta base; publishing full Zstd update."
             }
             python scripts/build-update.py --exe target/compact/forge-desk.exe --key $keyFile --out $feedOut @baseArgs
             if ($LASTEXITCODE -ne 0) { throw "build-update.py failed" }
@@ -130,7 +129,7 @@ jobs:
         if: steps.feed.outputs.ready == 'true'
         with:
           name: release-update-feed
-          path: target/update-feed
+          path: target/update-feed/${{ steps.meta.outputs.channel }}
           if-no-files-found: error
           retention-days: 7
 
@@ -187,6 +186,11 @@ jobs:
         with:
           name: release-linux-deb
           path: dist
+      - uses: actions/download-artifact@v7
+        if: needs.build-windows.outputs.feed_ready == 'true'
+        with:
+          name: release-update-feed
+          path: dist/feed
       - name: Generate SHA256SUMS.txt and publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -198,13 +202,19 @@ jobs:
           cd dist
           sha256sum ForgeDesk-*-windows-x64-setup.exe forge-desk_*_amd64.deb > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          ASSETS=(ForgeDesk-*-windows-x64-setup.exe forge-desk_*_amd64.deb SHA256SUMS.txt)
+          if [ "$FEED_READY" = "true" ] && [ -d feed ]; then
+            for f in feed/windows-x64.json feed/windows-x64.sig feed/*.zst; do
+              [ -f "$f" ] && ASSETS+=("$f")
+            done
+          fi
           PRERELEASE_FLAG=""
           if [ "$CHANNEL" = "preview" ]; then
             PRERELEASE_FLAG="--prerelease"
           fi
           UPDATE_NOTE="此版本尚未启用在线自动更新。"
           if [ "$FEED_READY" = "true" ]; then
-            UPDATE_NOTE="Windows 安装版已内置 Ed25519 签名校验与 Zstandard 增量无感自动更新，启动及后台将自动检测并静默下载新版本。"
+            UPDATE_NOTE="Windows 安装版已内置 Ed25519 签名校验与 Zstandard 增量无感自动更新，直接从 GitHub Releases 后台自动检测并静默下载新版本。"
           fi
           cat > ../release-notes.md <<EOF
           ## ForgeDesk ${VERSION}
@@ -221,35 +231,11 @@ jobs:
           可使用 \`SHA256SUMS.txt\` 校验下载文件完整性。升级前建议等待当前智能体任务完成并备份数据目录。
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" ForgeDesk-*-windows-x64-setup.exe forge-desk_*_amd64.deb SHA256SUMS.txt --clobber
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
           else
             gh release create "$TAG" \
-              ForgeDesk-*-windows-x64-setup.exe \
-              forge-desk_*_amd64.deb \
-              SHA256SUMS.txt \
+              "${ASSETS[@]}" \
               --title "ForgeDesk ${TAG}" \
               --notes-file ../release-notes.md \
               $PRERELEASE_FLAG
           fi
-
-  deploy-update-feed:
-    name: Deploy Signed Update Feed to GitHub Pages
-    runs-on: ubuntu-latest
-    needs: [build-windows, publish-release]
-    if: needs.build-windows.outputs.feed_ready == 'true'
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - uses: actions/download-artifact@v7
-        with:
-          name: release-update-feed
-          path: site/updates
-      - name: Add .nojekyll for static update files
-        run: touch site/.nojekyll
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v4
-        with:
-          path: site
-      - id: deployment
-        uses: actions/deploy-pages@v4

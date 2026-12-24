@@ -22,6 +22,45 @@ fn signed(meta: &Value) -> Result<Option<Release>> {
 }
 
 #[test]
+fn github_releases_root_and_redirect_allowlist_are_strict() {
+    let (gh, is_gh) =
+        normalize_feed_root("https://github.com/yitom486/forge-desk/releases/latest/download")
+            .unwrap();
+    assert!(is_gh);
+    assert_eq!(
+        gh.join("windows-x64.json").unwrap().as_str(),
+        "https://github.com/yitom486/forge-desk/releases/latest/download/windows-x64.json"
+    );
+
+    let (custom, is_gh) = normalize_feed_root("https://updates.example.org/feed").unwrap();
+    assert!(!is_gh);
+    assert_eq!(
+        custom.join("windows-x64.json").unwrap().as_str(),
+        format!(
+            "https://updates.example.org/feed/{}/windows-x64.json",
+            channel()
+        )
+    );
+
+    assert!(allowed_github_redirect(
+        &Url::parse("https://objects.githubusercontent.com/github-production-release-asset/x")
+            .unwrap()
+    ));
+    assert!(allowed_github_redirect(
+        &Url::parse("https://release-assets.githubusercontent.com/file.zst").unwrap()
+    ));
+    assert!(!allowed_github_redirect(
+        &Url::parse("http://objects.githubusercontent.com/file.zst").unwrap()
+    ));
+    assert!(!allowed_github_redirect(
+        &Url::parse("https://evil.example.org/file.zst").unwrap()
+    ));
+    assert!(!allowed_github_redirect(
+        &Url::parse("https://user@github.com/file.zst").unwrap()
+    ));
+}
+
+#[test]
 fn rejects_tampered_wrong_platform_expired_and_schema_changes() {
     let mut meta = manifest();
     assert!(signed(&meta).unwrap().is_some());
