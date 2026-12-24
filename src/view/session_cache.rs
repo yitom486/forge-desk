@@ -368,7 +368,7 @@ impl SessionCache {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ui-tests"))]
     pub(crate) fn with_capacity(max_idle: usize) -> Self {
         Self::with_tiers(max_idle, max_idle)
     }
@@ -549,12 +549,12 @@ impl SessionCache {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ui-tests"))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ui-tests"))]
     pub(crate) fn contains(&self, key: &SessionKey) -> bool {
         self.entries.contains_key(key)
     }
@@ -579,7 +579,7 @@ impl SessionCache {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ui-tests"))]
 mod tests {
     use super::{
         App, ListOffset, ParkedSession, PathBuf, Positions, Queue, Reading, SessionAgentState,

@@ -175,11 +175,17 @@ impl AnswerParts {
         end: Option<usize>,
     ) -> Cow<'a, str> {
         let slice = &source[start..end.unwrap_or(source.len())];
-        if let Some(fence) = self.fence(start).filter(|f| f.start != start) {
-            Cow::Owned(format!("{}{slice}", &source[fence.start..fence.body]))
+        if let Some(prefix) = self.fence_prefix(start) {
+            Cow::Owned(format!("{}{slice}", &source[prefix]))
         } else {
-            Cow::Borrowed(slice)
+            super::rich::wrap_details_blocks(slice)
         }
+    }
+
+    pub(super) fn fence_prefix(&self, start: usize) -> Option<std::ops::Range<usize>> {
+        self.fence(start)
+            .filter(|f| f.start != start)
+            .map(|f| f.start..f.body)
     }
 }
 // TextView starts its grammar at the beginning of each piece. Only cut

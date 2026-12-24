@@ -224,7 +224,7 @@ impl Desk {
                             })
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 s.update_preferences(cx, |p| p.appearance = mode);
-                                theme::apply(mode, w.appearance(), cx);
+                                theme::transition(mode, w, cx);
                             })),
                     );
                 }

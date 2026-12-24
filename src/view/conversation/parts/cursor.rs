@@ -518,6 +518,9 @@ fn html_block_start(trimmed: &str) -> Option<HtmlEnd> {
     if tag.eq_ignore_ascii_case("style") {
         return Some(HtmlEnd::Tag("</style>"));
     }
+    if !trimmed.starts_with("</") && tag.eq_ignore_ascii_case("details") {
+        return Some(HtmlEnd::Tag("</details>"));
+    }
     const BLOCK_TAGS: &[&str] = &[
         "address",
         "article",

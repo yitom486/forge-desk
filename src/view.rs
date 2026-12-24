@@ -192,6 +192,7 @@ impl Render for Desk {
         let right =
             PanelSize::Tools.extent(window, cx, Self::side_panel_width(window).into(), left);
         h_flex()
+            .relative()
             .size_full()
             .child(wheel::listener(window, cx))
             .on_drop::<transfer::SessionDrag>(

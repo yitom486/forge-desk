@@ -32,8 +32,11 @@ enum JumpAction {
 
 const REPLY_FADE: Duration = Duration::from_millis(150);
 const REPLY_STAGGER: Duration = Duration::from_millis(4);
-const DRIP_FRAME_THRESHOLD: Duration = Duration::from_millis(16);
+// Keep short inter-word pauses locked to VSync frames rather than Windows' coarse
+// 15.6 ms default timer, while still sleeping off-frame during long Markdown holds.
+const DRIP_FRAME_THRESHOLD: Duration = Duration::from_millis(36);
 const DRAIN_FALLBACK_TIMEOUT: Duration = Duration::from_millis(140);
+const SHIMMER_PAUSE_THRESHOLD: Duration = Duration::from_millis(800);
 
 // The list can lay out its tail more than once per frame. A pending reveal
 // also repaints the fade and scroll, so it takes priority over a paint request.
@@ -73,6 +76,8 @@ pub(crate) struct Reading {
     pub(super) drip_wake_at: Option<std::time::Instant>,
     pub(super) drip_next_wake: Option<Duration>,
     reply_frame: std::rc::Rc<std::cell::Cell<ReplyFrame>>,
+    pub(super) reply_observer: Option<Subscription>,
+    pub(super) reply_rendered_len: usize,
     pub(crate) disclosures: disclosure::Disclosures,
     pub(super) disclosure_frame_scheduled: std::rc::Rc<std::cell::Cell<bool>>,
     pub(super) committed: usize,
@@ -99,6 +104,8 @@ impl Reading {
         self.drip_wake_at = None;
         self.drip_next_wake = None;
         self.reply_frame = Default::default();
+        self.reply_observer = None;
+        self.reply_rendered_len = 0;
         self.disclosures.clear();
         self.disclosure_frame_scheduled = Default::default();
         self.navigation.clear_transient();
@@ -1068,8 +1075,17 @@ impl Desk {
                 live && following && self.agents.approval.is_none() && self.form.is_none(),
                 |el| {
                     let label = self.progress_label();
+                    // Pulse while waiting for the first token or paused mid-turn (e.g. tool calls),
+                    // but avoid competing footer animation frames during continuous text streaming.
+                    let pulse = animate
+                        && !self.cancelling
+                        && (self.displayed_partial().is_empty()
+                            || self
+                                .turn_bar
+                                .last_delta
+                                .is_none_or(|t| t.elapsed() >= SHIMMER_PAUSE_THRESHOLD));
                     el.child(div().flex_1().min_w_0().truncate().map(|slot| {
-                        if animate && !self.cancelling {
+                        if pulse {
                             slot.child(
                                 ShimmerText::new(label)
                                     .id(("reply-pulse", ix))
@@ -1168,10 +1184,17 @@ impl Desk {
                 .child(reply_markdown(
                     rich::attach(
                         text,
-                        self.workspace
-                            .as_ref()
-                            .filter(|_| parts.has_media)
-                            .map(|ws| ws.root.clone()),
+                        rich::RichContext {
+                            root: self
+                                .workspace
+                                .as_ref()
+                                .filter(|_| parts.has_media)
+                                .map(|ws| ws.root.clone()),
+                            media: parts.has_media,
+                            rich: parts.has_rich,
+                            desk: Some(desk.downgrade()),
+                            row: self.reading.rows.answer_row(ix, start),
+                        },
                     ),
                     live && tail,
                     continuation,
@@ -1522,6 +1545,7 @@ impl CodeCopy {
 }
 
 fn markdown_style(code_style: StyleRefinement) -> TextViewStyle {
+    let p = theme::markdown_palette();
     let mut table = StyleRefinement::default();
     table.overflow.x = Some(Overflow::Scroll);
     TextViewStyle::default()
@@ -1535,21 +1559,17 @@ fn markdown_style(code_style: StyleRefinement) -> TextViewStyle {
             })
         })
         .inline_code(HighlightStyle {
-            color: Some(rgb(palette().accent).into()),
-            background_color: Some(rgb(palette().surface).into()),
+            color: Some(rgb(p.accent).into()),
+            background_color: Some(rgb(p.surface).into()),
             ..Default::default()
         })
         .table(table)
         .table_head(
             StyleRefinement::default()
-                .bg(rgb(palette().surface))
-                .text_color(rgb(palette().text)),
+                .bg(rgb(p.surface))
+                .text_color(rgb(p.text)),
         )
-        .code_block(
-            code_style
-                .bg(rgb(palette().sidebar))
-                .border_color(rgb(palette().border)),
-        )
+        .code_block(code_style.bg(rgb(p.sidebar)).border_color(rgb(p.border)))
 }
 
 fn reply_markdown(

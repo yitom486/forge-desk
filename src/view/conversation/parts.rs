@@ -11,6 +11,7 @@ pub(crate) struct AnswerParts {
     source_cuts: Vec<usize>,
     raw: bool,
     pub(super) has_media: bool,
+    pub(super) has_rich: bool,
     // Saved turns are immutable. A mode change invalidates just this turn's height.
     height: std::cell::Cell<Option<(bool, bool, f32)>>,
     cursor: cursor::Cursor,
@@ -59,7 +60,7 @@ impl AnswerParts {
         // Reference and footnote definitions can affect *earlier* blocks.
         // Include the previous byte in case the marker straddled two deltas.
         let bytes = source.as_bytes();
-        // Overlap only enough bytes to catch a media marker split across updates.
+        // Overlap only enough bytes to catch a media or rich-block marker split across updates.
         if !self.has_media {
             self.has_media = bytes[old_len.saturating_sub(1)..]
                 .windows(2)
@@ -67,6 +68,21 @@ impl AnswerParts {
                 || bytes[old_len.saturating_sub(6)..]
                     .windows(7)
                     .any(|s| s.eq_ignore_ascii_case(b"mermaid"));
+        }
+        if !self.has_rich {
+            self.has_rich = bytes[old_len..].iter().any(|&b| matches!(b, b'$' | b'`'))
+                || bytes[old_len.saturating_sub(1)..]
+                    .windows(2)
+                    .any(|s| s == b"[!" || s == b"](")
+                || bytes[old_len.saturating_sub(3)..]
+                    .windows(4)
+                    .any(|s| s.eq_ignore_ascii_case(b"diff"))
+                || bytes[old_len.saturating_sub(4)..]
+                    .windows(5)
+                    .any(|s| s.eq_ignore_ascii_case(b"patch"))
+                || bytes[old_len.saturating_sub(7)..]
+                    .windows(8)
+                    .any(|s| s.eq_ignore_ascii_case(b"<details"));
         }
         if bytes[old_len.saturating_sub(1)..]
             .windows(2)
@@ -343,38 +359,124 @@ impl Desk {
                 || self.reading.finish_after_drain.is_some())
     }
 
-    fn commit_revealed(&mut self, target_shown: usize, cx: &mut Context<Self>) {
+    pub(crate) fn watch_reply(&mut self, cx: &mut Context<Self>) {
+        let target = self.reply.clone();
+        self.reading.reply_rendered_len = target.read(cx).rendered_text().source().len();
+        self.reading.reply_observer = Some(cx.observe(&target, |desk, reply, cx| {
+            if desk.reply != reply {
+                return;
+            }
+            let rendered_len = reply.read(cx).rendered_text().source().len();
+            if rendered_len == desk.reading.reply_rendered_len {
+                return;
+            }
+            desk.reading.reply_rendered_len = rendered_len;
+            if !desk.question.is_empty() {
+                let last = desk.reading.rows.live.first_row + desk.reading.rows.live.cuts.len();
+                if last < desk.transcript_list.item_count() {
+                    desk.transcript_list.remeasure_items(last..last + 1);
+                }
+                desk.notify_timeline(cx);
+            }
+        }));
+    }
+
+    pub(crate) fn set_reply(&mut self, reply: Entity<TextViewState>, cx: &mut Context<Self>) {
+        self.reply = reply;
+        self.watch_reply(cx);
+    }
+
+    /// Commits the next revealed prefix into the live reply.
+    /// Returns `true` when the timeline must re-render immediately (first mount,
+    /// segment split, or newly detected media); steady-state in-place appends wait
+    /// for [`Desk::watch_reply`] so `remeasure_items` and timeline repainting run
+    /// once after `TextViewState`'s background parse actually lands.
+    fn commit_revealed(&mut self, target_shown: usize, cx: &mut Context<Self>) -> bool {
         let target_shown = target_shown.min(self.partial.len());
         let old_len = self.reading.committed;
         if target_shown <= old_len {
-            return;
+            return false;
         }
         let shown_text = &self.partial[..target_shown];
         let delta = &shown_text[old_len..];
         let row_hint = self.current_row_hint();
-        let parts = &mut self.reading.rows.live;
-        let old_count = parts.cuts.len();
-        parts.extend(shown_text, old_len);
-        if old_count == parts.cuts.len() {
-            self.reply.update(cx, |state, cx| state.push_str(delta, cx));
-        } else {
-            let start = parts.first_row + 1;
-            let common = old_count.min(parts.cuts.len());
-            self.reading.navigation.splice(
-                &self.transcript_list,
-                start + common..start + old_count,
-                parts.cuts.len() - common,
-                row_hint,
-            );
-            let tail = parts.display(shown_text, parts.tail(), None);
-            self.reply = cx.new(|cx| TextViewState::markdown(&tail, cx));
-            let changed = parts.first_row + common;
-            self.transcript_list.remeasure_items(changed..changed + 1);
+        let (needs_timeline, handoff) = {
+            let parts = &mut self.reading.rows.live;
+            let old_count = parts.cuts.len();
+            let old_tail = parts.tail();
+            let old_fence_prefix = parts.fence_prefix(old_tail);
+            let had_media = parts.has_media;
+            let had_rich = parts.has_rich;
+            parts.extend(shown_text, old_len);
+            let media_flipped = (!had_media && parts.has_media) || (!had_rich && parts.has_rich);
+            if old_count == parts.cuts.len() {
+                let details_closed = shown_text.as_bytes()[old_len.saturating_sub(9)..]
+                    .windows(10)
+                    .any(|w| w.eq_ignore_ascii_case(b"</details>"));
+                let wrapped_tail = details_closed
+                    .then(|| parts.display(shown_text, parts.tail(), None))
+                    .filter(|displayed| displayed.as_ref() != &shown_text[parts.tail()..]);
+                if let Some(wrapped) = wrapped_tail {
+                    let last = parts.first_row + parts.cuts.len();
+                    self.transcript_list.remeasure_items(last..last + 1);
+                    (true, Some((wrapped.into_owned(), None)))
+                } else {
+                    self.reply.update(cx, |state, cx| state.push_str(delta, cx));
+                    let needs_timeline = old_len == 0 || media_flipped;
+                    if needs_timeline {
+                        let last = parts.first_row + parts.cuts.len();
+                        self.transcript_list.remeasure_items(last..last + 1);
+                    }
+                    (needs_timeline, None)
+                }
+            } else {
+                let start = parts.first_row + 1;
+                let common = old_count.min(parts.cuts.len());
+                self.reading.navigation.splice(
+                    &self.transcript_list,
+                    start + common..start + old_count,
+                    parts.cuts.len() - common,
+                    row_hint,
+                );
+                let reuse_frozen = (parts.cuts.len() > old_count && old_len > old_tail)
+                    .then(|| {
+                        let cut = parts.cuts[old_count];
+                        (cut >= old_len && parts.fence_prefix(old_tail) == old_fence_prefix).then(
+                            || {
+                                let frozen =
+                                    parts.display(shown_text, old_tail, Some(cut)).into_owned();
+                                (old_tail, cut, frozen)
+                            },
+                        )
+                    })
+                    .flatten();
+                let tail = parts.display(shown_text, parts.tail(), None).into_owned();
+                let changed = parts.first_row + common;
+                self.transcript_list.remeasure_items(changed..changed + 1);
+                let last = parts.first_row + parts.cuts.len();
+                self.transcript_list.remeasure_items(last..last + 1);
+                (true, Some((tail, reuse_frozen)))
+            }
+        };
+        if let Some((tail, reuse_frozen)) = handoff {
+            let next_reply = cx.new(|cx| TextViewState::markdown(&tail, cx));
+            let previous = std::mem::replace(&mut self.reply, next_reply);
+            if let Some((old_tail, cut, frozen)) = reuse_frozen {
+                previous.update(cx, |state, cx| {
+                    state.set_motion(TextViewMotion::default());
+                    if cut > old_len {
+                        state.push_str(&shown_text[old_len..cut], cx);
+                    }
+                });
+                self.reading
+                    .segments
+                    .insert(&self.report_id, old_tail, &frozen, previous);
+            }
+            self.watch_reply(cx);
         }
-        let last = parts.first_row + parts.cuts.len();
-        self.transcript_list.remeasure_items(last..last + 1);
         self.reading.committed = target_shown;
         self.turn_bar.last_delta = Some(std::time::Instant::now());
+        needs_timeline
     }
 
     fn schedule_drip_timer(
@@ -423,9 +525,11 @@ impl Desk {
         let instant = !self.should_pace_stream(cx);
         let now = self.drip_now();
         let step = self.reading.drip.step(&self.partial, live, instant, now);
-        if step.changed {
-            self.commit_revealed(step.shown, cx);
-        }
+        let needs_timeline = if step.changed {
+            self.commit_revealed(step.shown, cx)
+        } else {
+            true
+        };
         self.reading.drip_next_wake = step.next_wake;
         if !live && self.reading.committed >= self.partial.len() {
             self.complete_drained_turn(cx);
@@ -437,7 +541,9 @@ impl Desk {
         {
             self.schedule_drip_timer(wait, false, cx);
         }
-        self.notify_timeline(cx);
+        if needs_timeline {
+            self.notify_timeline(cx);
+        }
     }
 
     pub(super) fn schedule_reply_frame(
@@ -458,13 +564,14 @@ impl Desk {
                     return;
                 }
                 let moved = desk.tick_tail(window, cx);
-                let committed = desk.reading.committed;
-                if request == ReplyFrame::Reveal {
-                    desk.tick_drip(window, cx);
-                }
-                // A reveal already invalidated the timeline. Otherwise move
-                // the measured viewport or just sample the last word's fade.
-                if desk.reading.committed != committed {
+                let notified_timeline = if request == ReplyFrame::Reveal {
+                    desk.tick_drip(window, cx)
+                } else {
+                    false
+                };
+                // A structural reveal already invalidated the timeline. Otherwise
+                // move the measured viewport or sample the last word's fade.
+                if notified_timeline {
                     return;
                 }
                 if moved {
@@ -483,28 +590,31 @@ impl Desk {
         });
     }
 
-    fn tick_drip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn tick_drip(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.reading.window_active = window.is_visible() && window.is_window_active();
         if self.partial.is_empty() || self.reading.committed >= self.partial.len() {
             self.reading.drip_next_wake = None;
             if self.reading.finish_after_drain.is_some() {
                 self.complete_drained_turn(cx);
                 cx.notify();
+                return true;
             }
-            return;
+            return false;
         }
         let live = self.job.is_some() || self.data.background.is_some();
         let instant = !self.should_pace_stream(cx);
         let now = self.drip_now();
         let step = self.reading.drip.step(&self.partial, live, instant, now);
-        if step.changed {
-            self.commit_revealed(step.shown, cx);
-        }
+        let needs_timeline = if step.changed {
+            self.commit_revealed(step.shown, cx)
+        } else {
+            false
+        };
         self.reading.drip_next_wake = step.next_wake;
         if !live && self.reading.committed >= self.partial.len() {
             self.complete_drained_turn(cx);
             cx.notify();
-            return;
+            return true;
         }
         if let Some(wait) = step.next_wake {
             if wait <= DRIP_FRAME_THRESHOLD {
@@ -517,9 +627,11 @@ impl Desk {
                 self.schedule_drip_timer(wait, false, cx);
             }
         }
-        if step.changed {
+        if needs_timeline {
             self.notify_timeline(cx);
+            return true;
         }
+        false
     }
 
     /// Synchronizes window visibility and schedules the next Adaptive Drip frame or timer
@@ -613,8 +725,9 @@ impl Desk {
         self.schedule_drip_timer(DRAIN_FALLBACK_TIMEOUT, true, cx);
     }
 
-    pub(crate) fn append_reply(&mut self, delta: &str, cx: &mut Context<Self>) {
-        if !self.follows_reply() {
+    pub(crate) fn append_reply(&mut self, delta: &str, cx: &mut Context<Self>) -> bool {
+        let detached = !self.follows_reply();
+        if detached {
             self.reading.navigation.new_content = true;
         }
         self.partial.push_str(delta);
@@ -626,9 +739,12 @@ impl Desk {
             instant,
             now,
         );
-        if step.changed {
-            self.commit_revealed(step.shown, cx);
-        }
+        let needs_timeline = if step.changed {
+            self.commit_revealed(step.shown, cx)
+        } else {
+            self.reading.committed < self.partial.len()
+                && self.reading.reply_frame.get() == ReplyFrame::Idle
+        };
         self.reading.drip_next_wake = step.next_wake;
         if let Some(wait) = step.next_wake {
             if wait > DRIP_FRAME_THRESHOLD {
@@ -641,6 +757,7 @@ impl Desk {
             self.reading.drip_wake = None;
             self.reading.drip_wake_at = None;
         }
+        needs_timeline || detached
     }
 
     fn index_answers(&mut self) {

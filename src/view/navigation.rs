@@ -274,16 +274,17 @@ impl Desk {
                     })),
             )
             .child(
-                div()
+                h_flex()
                     .flex_shrink_0()
                     .border_t_1()
                     .border_color(rgb(palette().border))
                     .px_3()
                     .py_1()
+                    .gap_1()
                     .child(
                         Button::new("preferences")
                             .ghost()
-                            .w_full()
+                            .flex_1()
                             .icon(
                                 Icon::new(gpui_kit::assets::IconName::Settings)
                                     .with_size(px(16.))
@@ -295,7 +296,33 @@ impl Desk {
                             .disabled(locked)
                             .when(self.workspace_panel, |b| b.bg(rgb(palette().surface)))
                             .on_click(cx.listener(|s, _, w, cx| s.toggle_settings(w, cx))),
-                    ),
+                    )
+                    .child({
+                        let is_dark = theme::dark();
+                        let next = if is_dark {
+                            crate::preferences::Appearance::Light
+                        } else {
+                            crate::preferences::Appearance::Dark
+                        };
+                        let label = if is_dark {
+                            "切换浅色外观"
+                        } else {
+                            "切换深色外观"
+                        };
+                        Button::new("quick-theme")
+                            .ghost()
+                            .icon(icon(
+                                if is_dark { I::Sun } else { I::Moon },
+                                palette().muted,
+                                16.,
+                            ))
+                            .accessibility_label(label)
+                            .tooltip(label)
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.update_preferences(cx, |p| p.appearance = next);
+                                theme::transition(next, w, cx);
+                            }))
+                    }),
             )
     }
 

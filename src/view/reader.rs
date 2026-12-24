@@ -203,11 +203,20 @@ impl Render for Reader {
             Content::Text(state) => {
                 let html = self.format == Format::Html;
                 bar = bar.child(if html { "静态 HTML" } else { "Markdown" });
-                conversation::rich::attach(TextView::new(state), Some(self.root.clone()))
-                    .selectable(true)
-                    .scrollable(true)
-                    .size_full()
-                    .into_any_element()
+                conversation::rich::attach(
+                    TextView::new(state),
+                    conversation::rich::RichContext {
+                        root: Some(self.root.clone()),
+                        media: true,
+                        rich: true,
+                        desk: None,
+                        row: 0,
+                    },
+                )
+                .selectable(true)
+                .scrollable(true)
+                .size_full()
+                .into_any_element()
             }
             Content::Page {
                 pdf,

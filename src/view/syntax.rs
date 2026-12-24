@@ -166,12 +166,13 @@ pub(super) fn patch(file: DiffFile) -> DiffFile {
 }
 
 pub(crate) fn install_palette(cx: &mut App) {
+    let p = theme::markdown_palette();
     let style = &mut std::sync::Arc::make_mut(&mut Theme::global_mut(cx).highlight_theme).style;
-    style.editor_background = Some(rgb(palette().background).into());
-    style.editor_foreground = Some(rgb(palette().text).into());
-    style.editor_line_number = Some(rgb(palette().line_number).into());
-    style.editor_active_line_number = Some(rgb(palette().accent).into());
-    style.editor_active_line = Some(rgb(palette().active_line).into());
+    style.editor_background = Some(rgb(p.background).into());
+    style.editor_foreground = Some(rgb(p.text).into());
+    style.editor_line_number = Some(rgb(p.line_number).into());
+    style.editor_active_line_number = Some(rgb(p.accent).into());
+    style.editor_active_line = Some(rgb(p.active_line).into());
     let colors = &mut style.syntax;
     let Some(base) = colors.keyword else { return };
     let tint = |color| {
@@ -179,21 +180,21 @@ pub(crate) fn install_palette(cx: &mut App) {
         token.color = Some(rgb(color).into());
         Some(token)
     };
-    colors.keyword = tint(palette().keyword);
+    colors.keyword = tint(p.keyword);
     colors.preproc = colors.keyword;
-    colors.function = tint(palette().function);
-    colors.type_ = tint(palette().type_name);
+    colors.function = tint(p.function);
+    colors.type_ = tint(p.type_name);
     colors.constructor = colors.type_;
-    colors.string = tint(palette().string);
-    colors.string_escape = tint(palette().escape);
-    colors.comment = tint(palette().comment);
+    colors.string = tint(p.string);
+    colors.string_escape = tint(p.escape);
+    colors.comment = tint(p.comment);
     colors.comment_doc = colors.comment;
-    colors.number = tint(palette().accent);
+    colors.number = tint(p.accent);
     colors.boolean = colors.number;
     colors.constant = colors.number;
-    colors.operator = tint(palette().operator);
-    colors.property = tint(palette().property);
-    colors.tag = tint(palette().tag);
+    colors.operator = tint(p.operator);
+    colors.property = tint(p.property);
+    colors.tag = tint(p.tag);
     Theme::sync_base(cx);
 }
 

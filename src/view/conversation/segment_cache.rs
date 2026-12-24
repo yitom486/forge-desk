@@ -28,7 +28,46 @@ impl Segments {
         self.entries.borrow_mut().truncate(keep);
     }
 
-    pub(super) fn get(
+    /// Adopts an already-parsed [`TextViewState`] (for example a live streaming
+    /// tail that just froze at a cut boundary) so the next frame reuses its
+    /// AST and syntax-highlight caches without reparsing.
+    pub(super) fn insert(
+        &self,
+        request: &str,
+        start: usize,
+        source: &str,
+        state: Entity<TextViewState>,
+    ) {
+        #[cfg(feature = "frame-profiler")]
+        if self.disabled {
+            return;
+        }
+        if request.is_empty() || source.len() > MAX_SOURCE_BYTES {
+            return;
+        }
+        let mut entries = self.entries.borrow_mut();
+        if let Some(index) = entries
+            .iter()
+            .position(|e| e.start == start && e.request == request)
+        {
+            entries.remove(index);
+        }
+        let mut bytes = source.len() + entries.iter().map(|e| e.source.len()).sum::<usize>();
+        while entries.len() >= MAX_ROWS || bytes > MAX_SOURCE_BYTES {
+            let Some(dropped) = entries.pop_back() else {
+                break;
+            };
+            bytes -= dropped.source.len();
+        }
+        entries.push_front(Entry {
+            request: request.into(),
+            start,
+            source: source.into(),
+            state,
+        });
+    }
+
+    pub(in crate::view) fn get(
         &self,
         request: &str,
         start: usize,
@@ -76,7 +115,7 @@ impl Segments {
 
 #[cfg(all(test, feature = "ui-tests"))]
 mod tests {
-    use super::{MAX_ROWS, MAX_SOURCE_BYTES, Segments};
+    use super::{AppContext, MAX_ROWS, MAX_SOURCE_BYTES, Segments, TextViewState};
 
     #[gpui_kit::test]
     fn history_cache_validates_text_and_evicts_least_recent_rows(
@@ -101,6 +140,14 @@ mod tests {
             );
             cache.trim(0);
             assert!(cache.entries.borrow().is_empty());
+
+            let adopted = cx.new(|cx| TextViewState::markdown("adopted", cx));
+            cache.insert("live", 0, "adopted", adopted.clone());
+            assert_eq!(cache.get("live", 0, "adopted", cx).unwrap(), adopted);
+            let replacement = cx.new(|cx| TextViewState::markdown("updated", cx));
+            cache.insert("live", 0, "updated", replacement.clone());
+            assert_eq!(cache.get("live", 0, "updated", cx).unwrap(), replacement);
+            assert_ne!(cache.get("live", 0, "different", cx).unwrap(), replacement);
         });
     }
 }

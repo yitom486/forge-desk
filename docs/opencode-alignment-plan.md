@@ -398,3 +398,18 @@ Release 启用 `frame-profiler`，运行 `forge-desk --measure-scroll <新文件
 - Windows 标题栏保留原生命中区域，客户端收到点击时也能执行最小化、最大化、还原和关闭。关闭仍检查运行中的任务。两轮隔离窗口测试中，客户端点击到状态切换为 2–7 ms，最后一个窗口到隐藏约 2 ms。计时从测试注入消息开始，不含硬件输入和显示器扫描延迟。回归脚本为 `python -B scripts/test-window-lifecycle.py`。
 - 跟随底部时根据内容增高的节奏调节弹簧，连续换行保留速度，停更时收敛。固定每秒 15 行、每行 24 px 的模拟回放中，120 Hz 稳定段的速度均方根偏差由约 85 降至 13 px/s。这里测的是速度波动，实际帧率需要在目标显示器上另测。
 - 会话偏好由 GPUI 全局状态管理。跨重启自动单次审批仅对主动选择记住的会话和启动配置生效。Windows 全套测试 252 项通过。
+
+### 2026-12-24 · `0.1.1` Patch 收尾（流式热路径、富 Markdown、Mermaid 与主题过渡）
+
+- **流式热路径优化**：
+  - 新增 `Desk::watch_reply` / `Desk::set_reply` 监听 `TextViewState` 的 `rendered_text().source().len()` 变更；稳态原地追加跳过 `push_str` 瞬间的抢跑 `remeasure_items` 与整列 `notify_timeline`，待后台解析提交后触发单次测高与绘制，并忽略纯淡入通知。
+  - `segment_cache::Segments` 新增 `insert`，跨分页切出旧段时直接移交已解析的 `TextViewState` 复用 AST 与 Syntect 高亮结果。
+  - `DRIP_FRAME_THRESHOLD` 放宽至 36 ms；底栏 `ShimmerText` 仅在等待首字或停顿 ≥ 800 ms 时脉冲。
+- **富 Markdown 与工作区引用**：
+  - 新增 `src/view/conversation/rich/blocks.rs` 与 `src/view/conversation/rich/math.rs`，支持 GitHub Alerts（单行/多行）、`diff`/`patch` 红绿高亮与统计块、可交互多块 `<details>` 折叠、安全内联 HTML、纯 Rust 原生 LaTeX 行内/块级公式排版（含 `$5/$10` 货币防误判），以及零磁盘 I/O 的工作区文件引用点击跳转。
+  - `AnswerParts` 增量维护 `has_rich` / `has_media` 门控，纯文本回复零自定义插件开销。
+- **原生 Mermaid 扩展**：
+  - 解禁 `mermaid-rs-renderer 0.3.1` 全系列安全图种（含 `stateDiagram(-v2)`、`classDiagram`、`erDiagram`、`pie`、`gantt`、`mindmap`、`timeline`、`journey`、`gitGraph`、`quadrantChart`、`xychart`、`block`、`kanban`、`architecture`、`sankey`、`radar`、`treemap`、`C4*` 等），支持剥离 `%%{...}%%` 指令头与前置注释/Frontmatter，补齐暗色与浅色主题色板，并解除对打开工作区目录的硬依赖。
+- **零中点跳变、低开销深浅主题过渡**：
+  - 侧栏底部新增快捷深浅主题切换按钮；180 ms 线性光插值全部 `ThemeColor` 与 `ThemePalette`；过渡中间帧直接原地更新 `Theme.colors` 与 `gpui_base::Theme.tokens`，将 `Theme::change` / `syntax::install_palette` 与 `TextViewStyle` 切换收敛至亮度中点单次提交，消除逐帧 Markdown 重解析；遵循 `cx.reduce_motion()`。
+- **验证**：`cargo fmt --package forge-desk --check`、`cargo tree --locked --invert acp-client`、`cargo clippy --all-targets --features ui-tests,dev-reload,frame-profiler --locked -- -D warnings`、`pwsh .\scripts\test-windows.ps1`（270 项通过，0 失败，0 忽略）与 `cargo build --locked --release` 全部通过；保留零 `unsafe` 编译器门禁（`unsafe_code = "forbid"`）。实机流式回放中 `draw` P50 / P95 / P99 为 `3.17 / 4.70 / 6.59 ms`（99.2% 准时帧），Windows DWM 60/120 Hz 节拍受系统环境影响仍需在目标 120 Hz 物理屏持续跟踪。

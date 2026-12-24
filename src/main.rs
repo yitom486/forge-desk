@@ -337,6 +337,7 @@ impl Desk {
             loading_changes: false,
         };
         desk.watch_tasks(cx);
+        desk.watch_reply(cx);
         if let Some(path) = initial {
             desk.set_workspace(&path, window, cx);
         }
@@ -644,6 +645,7 @@ impl Desk {
             last_used: 0,
         };
         let needs_bg_reload = pending_completed_reload && parked.job.is_none();
+        self.watch_reply(cx);
         self.sessions.park(key.clone(), parked);
         self.sessions.compact_cold_tier(cx);
         if needs_bg_reload {
@@ -744,7 +746,7 @@ impl Desk {
             }
             self.data = parked.data;
             self.reading = parked.reading;
-            self.reply = parked.reply;
+            self.set_reply(parked.reply, cx);
             self.job = parked.job;
             self.task_serial = parked.task_serial;
             self.cancelling = parked.cancelling;
@@ -808,7 +810,7 @@ impl Desk {
             self.reading = Default::default();
             self.loading_older = false;
             self.transcript_list.reset(0);
-            self.reply = cx.new(|cx| TextViewState::markdown("", cx));
+            self.set_reply(cx.new(|cx| TextViewState::markdown("", cx)), cx);
             self.reset_models(window, cx);
             self.reload(false, cx);
         }
@@ -1008,7 +1010,7 @@ impl Desk {
                             s.question = String::new();
                             s.partial = String::new();
                             s.reading.reset_drip_after_reload();
-                            s.reply = cx.new(|cx| TextViewState::markdown("", cx));
+                            s.set_reply(cx.new(|cx| TextViewState::markdown("", cx)), cx);
                         }
                         let attach = data
                             .background

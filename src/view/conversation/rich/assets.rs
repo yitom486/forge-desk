@@ -111,29 +111,109 @@ fn picture(root: &Path, src: &str) -> anyhow::Result<RgbaImage> {
     Ok(preview.into_rgba8())
 }
 
+const MAX_DIAGRAM_BYTES: usize = 16_384;
+const MAX_DIAGRAM_LINES: usize = 160;
+
+fn strip_mermaid_directives(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    for line in code.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("%%{") && trimmed.ends_with("}%%") {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn is_supported_mermaid_header(code: &str) -> bool {
+    let mut in_frontmatter = false;
+    for raw_line in code.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "---" {
+            in_frontmatter = !in_frontmatter;
+            continue;
+        }
+        if in_frontmatter || trimmed.starts_with("%%") {
+            continue;
+        }
+        let without_comment = trimmed.split("%%").next().unwrap_or("").trim();
+        if without_comment.is_empty() {
+            continue;
+        }
+        let lower = without_comment.to_ascii_lowercase();
+        const HEADERS: &[&str] = &[
+            "flowchart",
+            "graph",
+            "sequencediagram",
+            "classdiagram",
+            "statediagram",
+            "erdiagram",
+            "pie",
+            "mindmap",
+            "journey",
+            "timeline",
+            "gantt",
+            "gitgraph",
+            "quadrantchart",
+            "xychart",
+            "block",
+            "kanban",
+            "architecture",
+            "sankey",
+            "radar",
+            "treemap",
+            "packet",
+            "requirementdiagram",
+            "c4context",
+            "c4container",
+            "c4component",
+            "c4dynamic",
+            "c4deployment",
+        ];
+        return HEADERS.iter().any(|header| {
+            lower.strip_prefix(header).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '-' | ':'))
+            })
+        });
+    }
+    false
+}
+
 fn diagram(code: &str, dark: bool) -> anyhow::Result<RgbaImage> {
     use anyhow::ensure;
     use mermaid_rs_renderer as mermaid;
-    ensure!(code.len() <= 8192 && code.lines().count() <= 100 && !code.contains("%%{"));
-    ensure!(matches!(
-        code.split_whitespace().next(),
-        Some("flowchart" | "graph" | "sequenceDiagram")
-    ));
-    let graph = mermaid::parse_mermaid_strict(code)?.graph;
+    ensure!(code.len() <= MAX_DIAGRAM_BYTES && code.lines().count() <= MAX_DIAGRAM_LINES);
+    let sanitized = strip_mermaid_directives(code);
+    ensure!(!sanitized.contains("%%{") && is_supported_mermaid_header(&sanitized));
+    let graph = mermaid::parse_mermaid(&sanitized)?.graph;
     ensure!(
-        graph.nodes.len() <= 64
-            && graph.edges.len() <= 96
-            && graph.subgraphs.len() <= 12
-            && graph.sequence_participants.len() <= 24
+        graph.nodes.len() <= 96
+            && graph.edges.len() <= 160
+            && graph.subgraphs.len() <= 20
+            && graph.sequence_participants.len() <= 32
+            && graph.gantt_tasks.len() <= 80
+            && graph.pie_slices.len() <= 32
+            && graph.mindmap.nodes.len() <= 96
     );
     let colors = theme::for_mode(dark);
     let hex = |color: u32| format!("#{color:06x}");
     let mut options = mermaid::RenderOptions::modern();
+    if dark {
+        options.theme = mermaid::Theme::dark();
+    }
     let style = &mut options.theme;
     style.text_color = hex(colors.text);
     style.primary_text_color = hex(colors.text);
     style.primary_color = hex(colors.surface);
     style.primary_border_color = hex(colors.accent);
+    style.secondary_color = hex(colors.sidebar);
+    style.tertiary_color = hex(colors.surface);
     style.line_color = hex(colors.muted);
     style.background = hex(colors.background);
     style.edge_label_background = hex(colors.background);
@@ -144,6 +224,18 @@ fn diagram(code: &str, dark: bool) -> anyhow::Result<RgbaImage> {
     style.sequence_actor_line = hex(colors.muted);
     style.sequence_note_fill = hex(colors.surface);
     style.sequence_note_border = hex(colors.border);
+    style.sequence_activation_fill = hex(colors.sidebar);
+    style.sequence_activation_border = hex(colors.accent);
+    style.pie_title_text_color = hex(colors.text);
+    style.pie_section_text_color = hex(colors.text);
+    style.pie_legend_text_color = hex(colors.text);
+    style.pie_stroke_color = hex(colors.border);
+    style.pie_outer_stroke_color = hex(colors.border);
+    style.git_commit_label_color = hex(colors.text);
+    style.git_commit_label_background = hex(colors.surface);
+    style.git_tag_label_color = hex(colors.text);
+    style.git_tag_label_background = hex(colors.sidebar);
+    style.git_tag_label_border = hex(colors.border);
     let layout = mermaid::compute_layout(&graph, style, &options.layout);
     let svg = mermaid::render_svg(&layout, style, &options.layout);
     static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
@@ -221,13 +313,22 @@ mod tests {
     fn renders_bounded_native_diagrams() {
         for src in [
             "flowchart LR\n A[开始] --> B[结束]",
+            "%%{init: {'theme': 'dark'}}%%\n%% leading comment\nflowchart TD\n A --> B",
             "sequenceDiagram\n A->>B: Hello\n B-->>A: Done",
+            "stateDiagram-v2\n [*] --> Idle\n Idle --> Streaming: token\n Streaming --> [*]",
+            "classDiagram\n class Desk {\n +render()\n }\n Desk --> Theme",
+            "erDiagram\n SESSION ||--o{ TURN : contains",
+            "pie title 渲染开销\n \"排版\" : 35\n \"绘制\" : 65",
+            "gantt\n title 发布计划\n section 核心\n 流式优化 :a1, 2026-01-01, 3d",
+            "mindmap\n root((ForgeDesk))\n  GPUI\n  TurnForge",
         ] {
-            let image = diagram(src, true).unwrap();
-            assert!(image.width() <= 1601 && image.height() <= 1201);
-            assert!(image.pixels().any(|p| p != image.get_pixel(0, 0)));
+            for dark in [true, false] {
+                let image = diagram(src, dark).unwrap_or_else(|e| panic!("{src}: {e}"));
+                assert!(image.width() <= 1601 && image.height() <= 1201);
+                assert!(image.pixels().any(|p| p != image.get_pixel(0, 0)));
+            }
         }
         assert!(diagram("unknown\nx", false).is_err());
-        assert!(diagram(&"graph LR\n".repeat(102), false).is_err());
+        assert!(diagram(&"graph LR\n".repeat(162), false).is_err());
     }
 }

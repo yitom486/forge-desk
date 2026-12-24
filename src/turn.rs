@@ -269,7 +269,7 @@ impl Desk {
                             s.question = question;
                             s.partial.clear();
                             s.report_id = active.request_id();
-                            s.reply = cx.new(|cx| TextViewState::markdown("", cx));
+                            s.set_reply(cx.new(|cx| TextViewState::markdown("", cx)), cx);
                             s.turn_bar = view::TurnBar::start(false);
                             s.status = "后台执行中".into();
                             s.start_reply(true);
@@ -277,8 +277,9 @@ impl Desk {
                         }
                         if !update.text.is_empty() {
                             s.turn_bar.last_delta = Some(Instant::now());
-                            s.append_reply(&update.text, cx);
-                            s.notify_stream_progress(false, cx);
+                            if s.append_reply(&update.text, cx) {
+                                s.notify_stream_progress(false, cx);
+                            }
                         }
                         // Never resurrect a prompt dispatched while this read was in flight.
                         if shown == s.remote_card() && shown != update.current {
@@ -544,7 +545,7 @@ impl Desk {
         self.reading.live_summary.clear();
         self.report_id = id;
 
-        self.reply = cx.new(|cx| TextViewState::markdown("", cx));
+        self.set_reply(cx.new(|cx| TextViewState::markdown("", cx)), cx);
         self.notice = None;
         if queued.is_none() {
             self.attachment = None;
@@ -709,6 +710,14 @@ impl Desk {
         self.reading.live_summary.push_str(&update.summary);
         let claimed_changed = update.claimed.is_some();
         let controls_changed = update.controls.is_some();
+        let non_text_changed = !update.summary.is_empty()
+            || update.title.is_some()
+            || update.form.is_some()
+            || update.approval.is_some()
+            || controls_changed
+            || update.stop_note.is_some()
+            || update.report.is_some()
+            || !update.status.is_empty();
         if let Some(input) = update.claimed {
             self.question = input;
         }
@@ -739,13 +748,14 @@ impl Desk {
         if !update.status.is_empty() {
             self.status = update.status;
         }
+        let mut reveal_needs_timeline = false;
         if !update.text.is_empty() {
             self.turn_bar.last_delta = Some(Instant::now());
-            self.append_reply(&update.text, cx);
+            reveal_needs_timeline = self.append_reply(&update.text, cx);
         }
         if claimed_changed {
             cx.notify();
-        } else {
+        } else if non_text_changed || reveal_needs_timeline || update.text.is_empty() {
             self.notify_stream_progress(controls_changed, cx);
         }
         more

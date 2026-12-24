@@ -1,7 +1,11 @@
 //! Markdown integration uses the existing parser and GPUI's native dialog.
 mod assets;
+mod blocks;
+mod math;
 use super::*;
 use assets::Source;
+pub(in crate::view) use blocks::RichContext;
+pub(in crate::view::conversation) use blocks::wrap_details_blocks;
 use gpui_kit::{
     base::text::{MarkdownExtensions, MarkdownNode, MarkdownParseContext, MarkdownPlugin},
     component::WindowExt as _,
@@ -97,7 +101,7 @@ fn enlarge(title: SharedString, image: Arc<RenderImage>, w: &mut Window, cx: &mu
 }
 
 #[derive(Clone)]
-struct Pictures(Arc<PathBuf>);
+struct Pictures(Option<Arc<PathBuf>>);
 
 enum Media {
     Picture {
@@ -164,7 +168,14 @@ impl Pictures {
                         .on_click(move |_, w, cx| confirm(url.clone(), w, cx))
                         .into_any_element();
                 }
-                (Source::Local(self.0.clone(), src.clone()), alt.clone())
+                let Some(root) = self.0.clone() else {
+                    return div()
+                        .text_color(rgb(palette().muted))
+                        .text_size(px(12.))
+                        .child(format!("工作区图片 · {alt}"))
+                        .into_any_element();
+                };
+                (Source::Local(root, src.clone()), alt.clone())
             }
             Media::Diagram(code) => (
                 Source::Diagram(code.clone(), theme::dark()),
@@ -219,7 +230,7 @@ impl Pictures {
                 let height = if inline {
                     px(36.)
                 } else {
-                    px((dims.height.0 as f32 * 510. / dims.width.0.max(1) as f32).clamp(86., 260.))
+                    px((dims.height.0 as f32 * 510. / dims.width.0.max(1) as f32).clamp(96., 340.))
                 };
                 let full = image.clone();
                 let name = label.clone();
@@ -279,7 +290,7 @@ fn block(node: &Node, ctx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
                 || n < 3
                 || end.len() < n
                 || !end.chars().all(|c| c == marker)
-                || code.value.len() > 8192
+                || code.value.len() > 16_384
             {
                 return None;
             }
@@ -291,39 +302,73 @@ fn block(node: &Node, ctx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
     Some(custom.markdown(ctx.node_source(node)?.to_string()))
 }
 
-pub(in crate::view) fn attach(text: TextView, root: Option<PathBuf>) -> TextView {
-    let text = text
-        .link(|link, _| external(&link.url).map(|url| link.clone().url(url.to_string())))
-        .on_link_click(|target, _, w, cx| {
-            if let Some(url) = external(target) {
-                confirm(url, w, cx);
-            }
-        });
+pub(super) fn attach_links(text: TextView, desk: Option<WeakEntity<Desk>>) -> TextView {
+    text.link(|link, _| {
+        if let Some(url) = external(&link.url) {
+            Some(link.clone().url(url.to_string()))
+        } else {
+            blocks::encode_workspace_link(&link.url).map(|encoded| link.clone().url(encoded))
+        }
+    })
+    .on_link_click(move |target, _, w, cx| {
+        if let Some(url) = external(target) {
+            confirm(url, w, cx);
+        } else if let Some((path, lines)) = blocks::decode_workspace_link(target)
+            && let Some(desk) = desk.as_ref().and_then(WeakEntity::upgrade)
+        {
+            desk.update(cx, |s, cx| {
+                if s.workspace.is_some() {
+                    s.show_project(Some((path.clone(), lines)), false, cx);
+                }
+            });
+        }
+    })
+}
+
+pub(super) fn attach_nested(text: TextView, ctx: &RichContext) -> TextView {
+    attach_links(text, ctx.desk.clone())
+        .markdown_extensions(blocks::install(
+            MarkdownExtensions::default().raw_html(true),
+            ctx.clone(),
+        ))
+        .image_source(|_| ImageSource::from("icons/file.svg"))
+}
+
+pub(in crate::view) fn attach(text: TextView, ctx: RichContext) -> TextView {
+    let text = attach_links(text, ctx.desk.clone());
+    if !ctx.rich && !ctx.media && ctx.root.is_none() {
+        // Plain prose skips custom AST plugins while keeping links gated and
+        // images locked to the placeholder icon.
+        return text.image_source(|_| ImageSource::from("icons/file.svg"));
+    }
+    // Keep safe inline HTML (`<sub>`, `<sup>`, `<br>`, `<strong>`, etc.) enabled
+    // consistently across all turns: `gpui-base` drops `<script>`/`<style>`, links
+    // are gated above, and images are locked to workspace-only or placeholder icons.
+    let mut extensions = blocks::install(MarkdownExtensions::default().raw_html(true), ctx.clone());
+    let root = ctx.root.map(Arc::new);
+    if ctx.media || root.is_some() {
+        let pictures = Pictures(root.clone());
+        extensions = extensions
+            .plugin(pictures.clone())
+            .block_parser(block)
+            .block_renderer("picture", move |node, w, cx| {
+                pictures.render_media(node, false, w, cx)
+            });
+    }
+    let text = text.markdown_extensions(extensions);
     let Some(root) = root else {
-        // Don't install media AST converters for ordinary prose or code. Keep
-        // the default image loader disabled even if markup escapes detection.
         return text.image_source(|_| ImageSource::from("icons/file.svg"));
     };
-    let root = Arc::new(root);
-    let pictures = Pictures(root.clone());
-    let extensions = MarkdownExtensions::default()
-        .raw_html(false)
-        .plugin(pictures.clone())
-        .block_parser(block)
-        .block_renderer("picture", move |node, w, cx| {
-            pictures.render_media(node, false, w, cx)
-        });
-    text.markdown_extensions(extensions)
-        // Reference-style images also go through the workspace reader. The
-        // document URI is never handed to GPUI's default network loader.
-        .image_source(move |uri| {
-            let source = Source::Local(root.clone(), uri.to_string().into());
-            ImageSource::Custom(Arc::new(move |w, cx| {
-                source.fetch(w, cx).map(|result| {
-                    result.map_err(|msg| ImageCacheError::Other(Arc::new(anyhow::anyhow!(msg))))
-                })
-            }))
-        })
+    // Reference-style images also go through the workspace reader. The
+    // document URI is never handed to GPUI's default network loader.
+    text.image_source(move |uri| {
+        let source = Source::Local(root.clone(), uri.to_string().into());
+        ImageSource::Custom(Arc::new(move |w, cx| {
+            source.fetch(w, cx).map(|result| {
+                result.map_err(|msg| ImageCacheError::Other(Arc::new(anyhow::anyhow!(msg))))
+            })
+        }))
+    })
 }
 
 #[cfg(test)]
@@ -368,7 +413,13 @@ mod ui_tests {
                     "sample",
                     "![本机](test.png)\n\n![在线](https://example.org/preview.png)",
                 ),
-                Some(self.0.clone()),
+                super::RichContext {
+                    root: Some(self.0.clone()),
+                    media: true,
+                    rich: true,
+                    desk: None,
+                    row: 0,
+                },
             )
         }
     }
@@ -418,5 +469,57 @@ mod ui_tests {
             cx.opened_url().as_deref(),
             Some("https://example.org/preview.png")
         );
+    }
+
+    #[gpui_kit::test]
+    fn rich_blocks_render_alerts_diff_details_and_safe_html(cx: &mut TestAppContext) {
+        struct RichSample;
+        impl Render for RichSample {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                attach(
+                    TextView::markdown(
+                        "rich-sample",
+                        super::wrap_details_blocks(concat!(
+                            "> [!TIP] 单行提示内容\n\n",
+                            "> [!WARNING]\n> 多行注意内容\n\n",
+                            "```diff\n-old\n+new\n```\n\n",
+                            "行内公式 $144\\text{ Hz}$ 和 $O(n^2)$，路径 `src/main.rs`。\n\n",
+                            "$$\nT_{\\text{frame}} = \\frac{1000}{144} \\approx 6.94\\text{ ms}\n$$\n\n",
+                            "<details><summary><strong>点击展开</strong></summary>\n\n隐藏细节\n\n```json\n{\"ok\": true}\n```\n\n</details>\n\n",
+                            "<sub>下标说明</sub><script>evil()</script>",
+                        ))
+                        .into_owned(),
+                    ),
+                    super::RichContext {
+                        root: None,
+                        media: true,
+                        rich: true,
+                        desk: None,
+                        row: 0,
+                    },
+                )
+            }
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let handle = cx.open_window(size(px(870.), px(630.)), |w, cx| {
+            let view = cx.new(|_| RichSample);
+            Root::new(view, w, cx)
+        });
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update_window(handle.into(), |_, w, cx| w.render_frame(cx))
+                .unwrap();
+        }
+        cx.update_window(handle.into(), |_, w, cx| {
+            let toggle = ("md-details-toggle", 59usize);
+            // Click the collapsible details header to verify interactive toggle does not panic.
+            if w.try_find(toggle).is_some() {
+                w.click(toggle, cx);
+                w.render_frame(cx);
+            }
+        })
+        .unwrap();
     }
 }

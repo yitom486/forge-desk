@@ -608,4 +608,112 @@ mod tests {
         cx.run_until_parked();
         assert!(weak_desk.upgrade().is_none());
     }
+
+    #[gpui_kit::test]
+    fn streaming_inplace_append_waits_for_parse_and_hands_off_frozen_segment(
+        cx: &mut TestAppContext,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sessions.sqlite");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            syntax::install_palette(cx);
+            cx.set_global(Library::load(&db));
+            cx.set_global(Preferences::load(&db));
+            cx.set_global(Tasks::default());
+        });
+        let mut desk = None;
+        let handle = cx.open_window(size(px(1080.), px(720.)), |w, cx| {
+            let view = cx.new(|cx| Desk::new(db.clone(), Some(tmp.path().to_owned()), w, cx));
+            desk = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        let desk = desk.unwrap();
+        let weak_desk = desk.downgrade();
+        cx.run_until_parked();
+
+        // Mount an active reply and settle its initial text parse.
+        cx.update_window(handle.into(), |_, _, cx| {
+            desk.update(cx, |s, cx| {
+                s.question = "流式优化验证".into();
+                s.report_id = "req-stream-opt".into();
+                s.start_reply(false);
+                assert!(s.append_reply("第一段正文", cx));
+                s.notify_timeline(cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        draw_frame(handle, cx);
+        draw_frame(handle, cx);
+        let before = cx.update(|cx| counts(&desk, cx));
+        let original_reply = cx.update(|cx| desk.read(cx).reply.clone());
+
+        // 1. Steady-state in-place append does not ask for an immediate premature timeline
+        //    re-render; once TextViewState commits the parse, watch_reply triggers one render.
+        cx.update_window(handle.into(), |_, _, cx| {
+            desk.update(cx, |s, cx| {
+                assert!(!s.append_reply("继续追加内容", cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        draw_frame(handle, cx);
+        let after_append = cx.update(|cx| counts(&desk, cx));
+        assert_eq!(after_append.timeline, before.timeline + 1);
+        assert_eq!(after_append.sidebar, before.sidebar);
+        assert_eq!(after_append.header, before.header);
+        assert_eq!(after_append.side_panel, before.side_panel);
+
+        // 2. A fade-only notification on `reply` (no parsed source length change) does not
+        //    re-trigger `watch_reply`'s remeasure path or disturb sibling panes.
+        let rendered_len = cx.update(|cx| desk.read(cx).reading.reply_rendered_len);
+        cx.update_window(handle.into(), |_, _, cx| {
+            App::notify(cx, original_reply.entity_id());
+        })
+        .unwrap();
+        draw_frame(handle, cx);
+        let after_fade = cx.update(|cx| counts(&desk, cx));
+        assert_eq!(
+            cx.update(|cx| desk.read(cx).reading.reply_rendered_len),
+            rendered_len
+        );
+        assert_eq!(after_fade.sidebar, after_append.sidebar);
+        assert_eq!(after_fade.header, after_append.header);
+        assert_eq!(after_fade.side_panel, after_append.side_panel);
+
+        // 3. Crossing a page boundary hands the parsed live entity directly into
+        //    `reading.segments` instead of dropping it and reparsing the frozen row.
+        let filler = "。".repeat(360);
+        cx.update_window(handle.into(), |_, _, cx| {
+            desk.update(cx, |s, cx| {
+                assert!(!s.append_reply(&filler, cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let expected_frozen = format!("第一段正文继续追加内容{filler}\n\n");
+        cx.update_window(handle.into(), |_, _, cx| {
+            desk.update(cx, |s, cx| {
+                assert!(s.append_reply("\n\n第二段正文\n续", cx));
+                assert_ne!(s.reply, original_reply);
+                let cached = s
+                    .reading
+                    .segments
+                    .get("req-stream-opt", 0, &expected_frozen, cx)
+                    .expect("frozen segment should be adopted into cache");
+                assert_eq!(cached, original_reply);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        draw_frame(handle, cx);
+
+        // 4. Closing the window releases Desk cleanly despite the reply observer subscription.
+        drop(desk);
+        cx.update_window(handle.into(), |_, w, _| w.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(weak_desk.upgrade().is_none());
+    }
 }
