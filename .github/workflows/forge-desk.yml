@@ -121,14 +121,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libfontconfig1-dev libvulkan-dev libwayland-dev libasound2-dev libssl-dev
-      - run: cargo build --locked --release
+      - name: Build release binary (Windows compact)
+        if: runner.os == 'Windows'
+        run: cargo build --profile compact --locked
+      - name: Build release binary (Unix release)
+        if: runner.os != 'Windows'
+        run: cargo build --locked --release
       - name: Preserve executable permissions
         if: runner.os != 'Windows'
         run: tar -czf forge-desk.tar.gz -C target/release forge-desk
       - uses: actions/upload-artifact@v7
         with:
           name: forge-desk-${{ runner.os }}-${{ runner.arch }}
-          path: ${{ runner.os == 'Windows' && 'target/release/forge-desk.exe' || 'forge-desk.tar.gz' }}
+          path: ${{ runner.os == 'Windows' && 'target/compact/forge-desk.exe' || 'forge-desk.tar.gz' }}
           if-no-files-found: error
           compression-level: ${{ runner.os == 'Windows' && '6' || '0' }}
           retention-days: 7

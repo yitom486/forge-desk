@@ -73,10 +73,9 @@ strip = true
 [profile.compact]
 inherits = "release"
 opt-level = "s"
-lto = "fat"
+lto = "thin"
 
 [profile.compact.package.forge-desk]
-codegen-units = 1
 strip = "symbols"
 
 [lints.rust]
