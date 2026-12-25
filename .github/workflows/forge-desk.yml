@@ -56,10 +56,39 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: bash scripts/build-test-peer.sh
       - name: Test the desktop adapter without model credentials
+        if: runner.os != 'macOS'
         timeout-minutes: 10
         env:
           FORGEDESK_TEST_CODEX: ${{ github.workspace }}/target/test-peer/bin/codex-test-server${{ runner.os == 'Windows' && '.exe' || '' }}
         run: cargo test --locked --features ui-tests,dev-reload -- --include-ignored --test-threads=1
+      - name: Test the desktop adapter without model credentials (macOS with hang sampler)
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        env:
+          FORGEDESK_TEST_CODEX: ${{ github.workspace }}/target/test-peer/bin/codex-test-server
+        run: |
+          set -euo pipefail
+          cargo test --locked --features ui-tests,dev-reload -- --include-ignored --test-threads=1 &
+          TEST_CMD_PID=$!
+          DEADLINE=$((SECONDS + 180))
+          while kill -0 "$TEST_CMD_PID" 2>/dev/null; do
+            if [ "$SECONDS" -ge "$DEADLINE" ]; then
+              echo "=== macOS test watchdog triggered after 180s ==="
+              ps -axo pid,ppid,pgid,stat,comm,args | grep -E 'PID|forge_desk|zsh|bash|sh' || true
+              FORGE_PID=$(pgrep -f 'target/debug/deps/forge_desk-' | head -n 1 || true)
+              if [ -n "$FORGE_PID" ]; then
+                echo "=== Sampling forge_desk PID $FORGE_PID ==="
+                /usr/bin/sample "$FORGE_PID" 1 -file /tmp/forge-sample.txt || true
+                cat /tmp/forge-sample.txt || true
+              fi
+              kill -TERM "$TEST_CMD_PID" 2>/dev/null || true
+              sleep 2
+              kill -KILL "$TEST_CMD_PID" 2>/dev/null || true
+              exit 1
+            fi
+            sleep 2
+          done
+          wait "$TEST_CMD_PID"
 
   release-build:
     name: ForgeDesk Release Check / ${{ matrix.os }}
