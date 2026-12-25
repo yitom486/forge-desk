@@ -13,14 +13,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
-  desktop:
-    name: ForgeDesk / ${{ matrix.os }}
+  verify:
+    name: ForgeDesk Verify / ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,6 +33,7 @@ jobs:
       - run: cargo fmt --package forge-desk --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: "verify"
           cache-bin: "false"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Linux build dependencies
@@ -55,9 +56,36 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: bash scripts/build-test-peer.sh
       - name: Test the desktop adapter without model credentials
+        timeout-minutes: 10
         env:
           FORGEDESK_TEST_CODEX: ${{ github.workspace }}/target/test-peer/bin/codex-test-server${{ runner.os == 'Windows' && '.exe' || '' }}
         run: cargo test --locked --features ui-tests,dev-reload -- --include-ignored --test-threads=1
+
+  release-build:
+    name: ForgeDesk Release Check / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "release-build"
+          cache-bin: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libfontconfig1-dev libvulkan-dev libwayland-dev libasound2-dev libssl-dev
       - run: cargo build --locked --release
       - name: Preserve executable permissions
         if: runner.os != 'Windows'

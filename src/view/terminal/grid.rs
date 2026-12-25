@@ -87,7 +87,6 @@ impl Grid {
         PtySize {
             cols: ((self.bounds.size.width / self.cell) as u16).clamp(2, 1024),
             rows: ((self.bounds.size.height / px(LINE_HEIGHT)) as u16).clamp(1, 512),
-            ..Default::default()
         }
     }
     pub fn origin(self, row: u16, col: u16) -> Point<Pixels> {

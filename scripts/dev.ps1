@@ -15,6 +15,7 @@ if (Get-Process -Name 'forge-desk-dev-a','forge-desk-dev-b' -ErrorAction Silentl
     Where-Object { $_.Path -and (Split-Path -Parent $_.Path) -eq (Split-Path -Parent $exe) }) {
     throw 'A developer window is already watching this checkout.'
 }
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $exe) | Out-Null
 $info = [System.Diagnostics.ProcessStartInfo]::new()
 $info.FileName = (Get-Command cargo.exe -CommandType Application | Select-Object -First 1).Source
 $info.WorkingDirectory = $root
@@ -22,7 +23,7 @@ $info.UseShellExecute = $false
 $info.CreateNoWindow = $true
 $info.RedirectStandardError = $true
 $info.RedirectStandardOutput = $true
-foreach ($arg in @('rustc','--locked','--features','dev-reload','--bin','forge-desk','--',"--emit=link=$exe")) {
+foreach ($arg in @('rustc','--locked','--profile','dev-fast','--features','dev-reload','--bin','forge-desk','--',"--emit=link=$exe")) {
     $info.ArgumentList.Add($arg)
 }
 $proc = [System.Diagnostics.Process]::Start($info)

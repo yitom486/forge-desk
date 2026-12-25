@@ -76,6 +76,9 @@ fn log(message: &str) {
 }
 
 fn build(next: &Path) -> io::Result<bool> {
+    if let Some(parent) = next.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let mut cmd = quiet(Path::new(env!("CARGO")));
     cmd.arg("rustc");
     let patch_acp = std::env::var_os("FORGEDESK_DEV_PATCH_ACP").is_some()
@@ -89,7 +92,15 @@ fn build(next: &Path) -> io::Result<bool> {
         cmd.arg("--locked");
     }
     let out = cmd
-        .args(["--features", "dev-reload", "--bin", "forge-desk", "--"])
+        .args([
+            "--profile",
+            "dev-fast",
+            "--features",
+            "dev-reload",
+            "--bin",
+            "forge-desk",
+            "--",
+        ])
         .arg(format!("--emit=link={}", next.display()))
         .output()?;
     if !out.status.success() || !next.is_file() {

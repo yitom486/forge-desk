@@ -1,6 +1,9 @@
 use super::*;
-use crate::shell::{Output, Shell};
-use portable_pty::PtySize;
+use crate::shell::{Output, PtySize, Shell};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 mod grid;
 mod input;
 mod selection;
@@ -33,13 +36,23 @@ pub(super) struct Terminal {
     selection: Selection,
     ime: Composition,
     wheel: f32,
+    output: Option<Task<()>>,
+    cancel_launch: Option<Arc<AtomicBool>>,
     shell: Option<Shell>,
     startup: Startup,
     parser: vt100::Parser<Discarded>,
     pub(super) origin: Option<(WeakEntity<Desk>, Option<String>)>,
     root: PathBuf,
     notice: String,
-    output: Option<Task<()>>,
+}
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.cancel_launch();
+        // Close the output receiver before killing the child so pty-output
+        // cannot block on `blocking_send` while the shell is shutting down.
+        self.output = None;
+        self.shell = None;
+    }
 }
 impl Terminal {
     pub fn open(root: PathBuf, owner: WeakEntity<Desk>, topic: String, cx: &mut App) {
@@ -59,6 +72,8 @@ impl Terminal {
         cx.new(|cx| Self {
             focus: cx.focus_handle(),
             origin: None,
+            output: None,
+            cancel_launch: None,
             shell: None,
             startup: Startup::Idle,
             root,
@@ -73,7 +88,6 @@ impl Terminal {
                 Discarded(0),
             ),
             notice: String::new(),
-            output: None,
         })
     }
     #[cfg(all(test, feature = "ui-tests"))]
@@ -91,11 +105,19 @@ impl Terminal {
     pub(super) fn focus_input(&self, w: &mut Window, cx: &mut App) {
         self.focus.focus(w, cx);
     }
+    fn cancel_launch(&mut self) {
+        if let Some(flag) = self.cancel_launch.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
     pub(super) fn activate(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.focus_input(w, cx);
         if self.running() {
             return;
         }
+        self.cancel_launch();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.cancel_launch = Some(Arc::clone(&cancelled));
         self.startup = Startup::Starting(Vec::new());
         self.notice = "正在启动本机 Shell…".into();
         let root = self.root.clone();
@@ -103,33 +125,41 @@ impl Terminal {
         let size = PtySize {
             rows: rows.get(),
             cols: cols.get(),
-            ..Default::default()
         };
         let grant = crate::project_env::grant(cx, &root);
         let launch = cx.background_spawn(async move {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             let active = crate::project_env::active(&root, grant.as_ref())?;
-            Shell::start(&root, size, &active.env)
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            Shell::start(&root, size, &active.env).map(Some)
         });
         self.output = Some(cx.spawn(async move |this, cx| {
             let (shell, mut rx) = match launch.await {
-                Ok(pair) => pair,
+                Ok(Some(pair)) => pair,
+                Ok(None) => return,
                 Err(e) => {
                     let _ = this.update(cx, |s, cx| s.finish(&format!("无法启动终端 · {e}"), cx));
                     return;
                 }
             };
+            let mut shell = Some(shell);
             if this
                 .update(cx, |s, cx| {
+                    let Some(shell) = shell.take() else { return };
                     let (rows, cols) = s.parser.screen().size();
                     if rows.get() != size.rows || cols.get() != size.cols {
                         shell.resize(PtySize {
                             rows: rows.get(),
                             cols: cols.get(),
-                            ..Default::default()
                         });
                     }
                     s.parser = vt100::Parser::new_with_callbacks(rows, cols, 2000, Discarded(0));
                     s.selection = Selection::Idle;
+                    s.cancel_launch = None;
                     s.shell = Some(shell);
                     s.notice.clear();
                     if let Startup::Starting(input) = std::mem::take(&mut s.startup)
@@ -142,6 +172,8 @@ impl Terminal {
                 })
                 .is_err()
             {
+                drop(rx);
+                drop(shell);
                 return;
             }
             loop {
@@ -201,6 +233,7 @@ impl Terminal {
         cx.notify();
     }
     fn finish(&mut self, notice: &str, cx: &mut Context<Self>) {
+        self.cancel_launch();
         self.shell = None;
         self.startup = Startup::Idle;
         self.ime = Composition::default();
@@ -389,6 +422,7 @@ impl Render for Terminal {
                                         .outline()
                                         .label("结束终端")
                                         .on_click(cx.listener(|s, _, _, cx| {
+                                            s.cancel_launch();
                                             s.output = None;
                                             s.finish("已结束终端", cx);
                                         })),

@@ -49,7 +49,7 @@ fi
 
 (
     cd "$ROOT"
-    cargo "${CARGO_ARGS[@]}" --features dev-reload --bin forge-desk -- "--emit=link=$EXE"
+    cargo "${CARGO_ARGS[@]}" --profile dev-fast --features dev-reload --bin forge-desk -- "--emit=link=$EXE"
 )
 
 if [ ! -x "$EXE" ]; then
