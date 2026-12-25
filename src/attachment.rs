@@ -31,6 +31,10 @@ impl Attachment {
         Self::from_bytes(Path::new("剪贴板图片"), data)
     }
 
+    pub(crate) fn from_cached(name: &str, data: Vec<u8>) -> Result<Self> {
+        Self::from_bytes(Path::new(name), data)
+    }
+
     fn from_bytes(path: &Path, data: Vec<u8>) -> Result<Self> {
         ensure!(data.len() as u64 <= LIMIT, "附件最大为 4 MiB");
         let mime = match infer::get(&data).map(|kind| kind.mime_type()) {
@@ -52,7 +56,7 @@ impl Attachment {
             .collect();
         let preview = if mime.starts_with("image/") {
             decode(snapshot.bytes()).ok().map(|img| {
-                let mut rgba = img.thumbnail(96, 96).into_rgba8();
+                let mut rgba = img.thumbnail(208, 208).into_rgba8();
                 for pixel in rgba.pixels_mut() {
                     pixel.0.swap(0, 2);
                 }

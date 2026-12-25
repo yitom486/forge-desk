@@ -27,7 +27,12 @@ fn scan(path: &Path, stamp: &mut Stamp) -> io::Result<()> {
 fn sources(root: &Path) -> io::Result<Stamp> {
     let mut stamp = Stamp::new();
     let turnforge = root.join("../turnforge");
-    for dir in [root, &turnforge, &root.join("../acp-client-rs")] {
+    for dir in [
+        root,
+        &turnforge,
+        &root.join("../acp-client"),
+        &root.join("../acp-client-rs"),
+    ] {
         let src = dir.join("src");
         if dir != root && !src.try_exists()? {
             continue;
@@ -71,16 +76,20 @@ fn log(message: &str) {
 }
 
 fn build(next: &Path) -> io::Result<bool> {
-    let out = quiet(Path::new(env!("CARGO")))
-        .args([
-            "rustc",
-            "--locked",
-            "--features",
-            "dev-reload",
-            "--bin",
-            "forge-desk",
-            "--",
-        ])
+    let mut cmd = quiet(Path::new(env!("CARGO")));
+    cmd.arg("rustc");
+    let patch_acp = std::env::var_os("FORGEDESK_DEV_PATCH_ACP").is_some()
+        && Path::new(ROOT).join("../acp-client/Cargo.toml").is_file();
+    if patch_acp {
+        cmd.args([
+            "--config",
+            "patch.crates-io.acp-client.path=\"../acp-client\"",
+        ]);
+    } else {
+        cmd.arg("--locked");
+    }
+    let out = cmd
+        .args(["--features", "dev-reload", "--bin", "forge-desk", "--"])
         .arg(format!("--emit=link={}", next.display()))
         .output()?;
     if !out.status.success() || !next.is_file() {

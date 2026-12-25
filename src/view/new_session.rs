@@ -70,21 +70,52 @@ impl Draft {
             self.defaults.insert(path, models.read(cx).catalog.clone());
         }
         self.selection = next;
-        self.plan = false;
-        self.auto = false;
-        self.ask = false;
+        let profile = self.profile(cx).cloned();
+        let saved = profile.as_ref().and_then(|p| {
+            cx.try_global::<crate::session_settings::SessionSettings>()?
+                .agent_defaults(p)
+                .cloned()
+        });
+        if profile.as_ref().is_some_and(Profile::native) {
+            if let Some(policy) = saved.as_ref().and_then(|s| s.native_policy) {
+                self.write = policy.write;
+                self.ask = policy.ask;
+                self.plan = policy.plan;
+            } else {
+                self.write = true;
+                self.ask = false;
+                self.plan = false;
+            }
+            self.auto = false;
+        } else {
+            self.write = true;
+            self.ask = false;
+            self.plan = false;
+            self.auto = saved.as_ref().and_then(|s| s.remember_auto) == Some(true);
+        }
         self.local = false;
         self.error = None;
-        self.models = self
-            .profile(cx)
-            .filter(|p| p.native())
-            .and_then(|p| p.program.clone())
+        self.models = profile
+            .filter(Profile::native)
+            .and_then(|p| p.program)
             .map(|program| {
-                let defaults = self
+                let mut defaults = self
                     .defaults
                     .get(self.root(cx))
                     .cloned()
                     .unwrap_or_default();
+                if defaults.selection.is_none()
+                    && let Some((selected, models)) = saved.as_ref().and_then(|s| s.native.as_ref())
+                    && models.iter().any(|m| {
+                        m.model == selected.model
+                            && selected
+                                .effort
+                                .as_ref()
+                                .is_none_or(|e| m.efforts.contains(e))
+                    })
+                {
+                    defaults = Catalog::from_saved(selected.clone(), models.clone());
+                }
                 Models::build(program, self.root(cx).to_owned(), defaults, w, cx)
             });
         cx.notify();
@@ -443,14 +474,22 @@ impl Desk {
         self.agent_write = c.agent.native() && c.write;
         self.agents.ask = c.agent.native() && c.ask;
         self.agents.plan = c.agent.native() && c.plan;
-        self.agents.auto = !c.agent.native() && c.auto;
-        self.agents.auto_grant = self
-            .workspace
-            .as_ref()
-            .and_then(|ws| crate::project_env::for_session(cx, &ws.root, &self.selected));
         self.write = c.local;
-        if !c.agent.native() && c.agent.builtin.is_some() {
-            self.prepare_acp(cx);
+        if c.agent.native() {
+            self.persist_native_policy(cx);
+        } else {
+            use crate::session_settings::ApprovalMode;
+            self.set_approval_mode(
+                if c.auto {
+                    ApprovalMode::Remember
+                } else {
+                    ApprovalMode::Ask
+                },
+                cx,
+            );
+            if c.agent.builtin.is_some() {
+                self.prepare_acp(cx);
+            }
         }
         if c.agent.native()
             && let Some(key) = self.current_session_key()

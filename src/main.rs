@@ -2,7 +2,9 @@
 extern crate gpui_kit as gpui;
 mod agent;
 mod attachment;
+mod background_host;
 mod changes;
+mod checkpoint;
 #[cfg(feature = "dev-reload")]
 mod dev;
 mod drafts;
@@ -11,6 +13,7 @@ mod instance;
 mod interaction;
 mod ipc;
 mod library;
+mod media_cache;
 #[cfg(feature = "frame-profiler")]
 mod scroll_bench;
 use library::Library;
@@ -42,7 +45,7 @@ use gpui_kit::{
 };
 use std::{
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use store::{Snapshot, Workspace};
 use uuid::Uuid;
@@ -63,6 +66,17 @@ enum Handoff {
         text: String,
         media: Option<String>,
     },
+}
+
+pub(crate) fn unread_kind_for_phase(phase: agent::Phase, failed: bool) -> Option<library::Unread> {
+    use agent::Phase;
+    if failed || matches!(phase, Phase::SetupFailed | Phase::CheckReceipt) {
+        Some(library::Unread::Failed)
+    } else if matches!(phase, Phase::Completed | Phase::Replayed) {
+        Some(library::Unread::Reply)
+    } else {
+        None
+    }
 }
 
 struct Desk {
@@ -118,6 +132,10 @@ struct Desk {
     loading: bool,
     loading_older: bool,
     handoff: Handoff,
+    pending_action: view::PendingAction,
+    recovered_checkpoint: Option<checkpoint::LiveCheckpoint>,
+    last_checkpoint: Option<Instant>,
+    last_checkpoint_len: usize,
     picking: bool,
     editors: Vec<WeakEntity<view::Project>>,
     changes: Option<view::Review>,
@@ -128,6 +146,8 @@ struct Desk {
     git_notice: Option<String>,
     views: view::Panes,
     sessions: view::SessionCache,
+    workspace_summaries: std::collections::HashMap<PathBuf, store::WorkspaceSummary>,
+    workspace_summaries_token: std::sync::Arc<()>,
 }
 
 impl Desk {
@@ -163,7 +183,12 @@ impl Desk {
             .detach();
         view::theme::watch(window);
         instance::track(window, cx);
-        cx.observe_window_bounds(window, |s, _, cx| view::placement::schedule(&s.db, cx))
+        cx.observe_window_bounds(window, |s, _, cx| {
+            view::placement::schedule(&s.db, cx);
+            s.notify_header(cx);
+        })
+        .detach();
+        cx.observe_window_appearance(window, |s, _, cx| s.notify_header(cx))
             .detach();
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |w, cx| {
@@ -185,8 +210,11 @@ impl Desk {
             cx.notify();
         })
         .detach();
-        cx.observe_global::<Preferences>(|_, cx| cx.notify())
-            .detach();
+        cx.observe_global::<Preferences>(|s, cx| {
+            s.refresh_workspace_summaries(cx);
+            cx.notify();
+        })
+        .detach();
         cx.observe_global::<view::Tasks>(|s, cx| s.watch_tasks(cx))
             .detach();
         cx.observe_global::<view::Finished>(|s, cx| {
@@ -194,14 +222,25 @@ impl Desk {
             let finished_root = finished.root.clone();
             let finished_topic = finished.topic.clone();
             let finished_window = finished.window;
+            let finished_phase = finished.phase;
             s.sessions.mark_workspace_dirty(&finished_root);
+            if finished_window.is_none()
+                && !s.is_current_session(&(finished_root.clone(), finished_topic.clone()))
+                && !s.is_viewed_in_other_window(&finished_root, &finished_topic, cx)
+                && let Some(kind) = unread_kind_for_phase(finished_phase, false)
+            {
+                cx.update_global::<Library, _>(|lib, _| {
+                    lib.mark_unread(&finished_root, &finished_topic, kind, &s.db);
+                });
+            }
+            s.refresh_workspace_summaries(cx);
             if s.workspace
                 .as_ref()
                 .is_none_or(|ws| ws.root != finished_root)
             {
                 return;
             }
-            let other_session = s.window != finished_window || s.selected != finished_topic;
+            let other_session = finished_window != Some(s.window) || s.selected != finished_topic;
             if s.job.is_none() && !s.loading && !s.queue.editing && other_session {
                 if s.is_scroll_active() {
                     s.reading.deferred_reload = true;
@@ -233,12 +272,25 @@ impl Desk {
             window,
             |s: &mut Self, src, event: &InputEvent, w, cx| {
                 use gpui_kit::component::WindowExt as _;
-                if matches!(event, InputEvent::PressEnter { shift: false, .. })
+                if let InputEvent::PressEnter {
+                    shift: false,
+                    secondary,
+                } = *event
                     && !src.read(cx).is_composing()
                     && s.transcript_visible()
                     && !w.has_active_dialog(cx)
                 {
-                    s.send(w, cx);
+                    if secondary && s.job.is_some() {
+                        if s.profile().is_some_and(|p| p.steer)
+                            && s.job.as_ref().is_some_and(|j| j.steering.is_some())
+                        {
+                            s.steer(w, cx);
+                        } else {
+                            s.interrupt_send_draft(w, cx);
+                        }
+                    } else {
+                        s.send(w, cx);
+                    }
                 }
             },
         )
@@ -333,16 +385,24 @@ impl Desk {
             loading: false,
             loading_older: false,
             handoff: Handoff::Idle,
+            pending_action: view::PendingAction::Idle,
+            recovered_checkpoint: None,
+            last_checkpoint: None,
+            last_checkpoint_len: 0,
             picking: false,
             editors: Vec::new(),
             changes: None,
             review_base: None,
             loading_changes: false,
+            workspace_summaries: Default::default(),
+            workspace_summaries_token: Default::default(),
         };
         desk.watch_tasks(cx);
         desk.watch_reply(cx);
         if let Some(path) = initial {
             desk.set_workspace(&path, window, cx);
+        } else {
+            desk.refresh_workspace_summaries(cx);
         }
         desk
     }
@@ -360,7 +420,11 @@ impl Desk {
     }
 
     fn nav_blocked(&self) -> bool {
-        self.queue.editing || self.queue.steering || self.picking || self.loading_changes
+        self.queue.editing
+            || self.queue.steering
+            || self.picking
+            || self.loading_changes
+            || self.pending_action.is_resolving()
     }
 
     pub(crate) fn focus_session(
@@ -401,6 +465,213 @@ impl Desk {
         }
     }
 
+    pub(crate) fn refresh_workspace_summaries(&mut self, cx: &mut Context<Self>) {
+        let mut roots = cx.global::<Preferences>().recent.clone();
+        if let Some(ws) = &self.workspace
+            && !roots.contains(&ws.root)
+        {
+            roots.push(ws.root.clone());
+        }
+        if roots.is_empty() {
+            self.workspace_summaries.clear();
+            return;
+        }
+        let db = self.db.clone();
+        self.workspace_summaries_token = std::sync::Arc::new(());
+        let token = std::sync::Arc::downgrade(&self.workspace_summaries_token);
+        let task = cx.background_spawn(async move { store::load_workspace_summaries(&db, &roots) });
+        cx.spawn(async move |this, cx| {
+            let loaded = task.await;
+            let _ = this.update(cx, |s, cx| {
+                if token.strong_count() == 0 {
+                    return;
+                }
+                for (root, mut summary) in loaded {
+                    if let Some(existing) = s.workspace_summaries.get(&root) {
+                        for (topic, &seq) in &existing.session_seqs {
+                            if let Some(cur) = summary.session_seqs.get_mut(topic) {
+                                *cur = (*cur).max(seq);
+                            }
+                        }
+                        summary.max_sequence = summary
+                            .max_sequence
+                            .max(summary.session_seqs.values().copied().max().unwrap_or(0));
+                    }
+                    s.workspace_summaries.insert(root, summary);
+                }
+                s.sync_active_workspace_summary();
+                s.notify_sidebar(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn is_viewed_in_other_window(&self, root: &Path, topic: &str, cx: &App) -> bool {
+        view::windows_except::<Desk>(cx, Some(self.window)).any(|(_, view)| {
+            let s = view.read(cx);
+            s.workspace.as_ref().is_some_and(|ws| ws.root == root) && s.selected == topic
+        })
+    }
+
+    pub(crate) fn mark_current_session_read(&self, cx: &mut Context<Self>) {
+        let Some(ws) = &self.workspace else { return };
+        let root = ws.root.clone();
+        let topic = self.selected.clone();
+        cx.update_global::<Library, _>(|lib, _| {
+            lib.mark_read(&root, &topic, &self.db);
+        });
+    }
+
+    pub(crate) fn sync_active_workspace_summary(&mut self) {
+        let Some(ws) = &self.workspace else {
+            return;
+        };
+        let entry = self.workspace_summaries.entry(ws.root.clone()).or_default();
+        if !self.data.sessions.is_empty() || entry.sessions.is_empty() {
+            entry.sessions = self.data.sessions.clone();
+        }
+        entry.pending_receipts = self.data.pending_receipts.clone();
+        for (topic, &seq) in &self.data.session_seqs {
+            entry
+                .session_seqs
+                .entry(topic.clone())
+                .and_modify(|cur| *cur = (*cur).max(seq))
+                .or_insert(seq);
+        }
+        entry.max_sequence = entry
+            .session_seqs
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(entry.max_sequence);
+    }
+
+    fn next_activity_sequence(&self) -> i64 {
+        let from_summaries = self
+            .workspace_summaries
+            .values()
+            .map(|s| s.max_sequence)
+            .max()
+            .unwrap_or(0);
+        let from_active = self.data.session_seqs.values().copied().max().unwrap_or(0);
+        from_summaries.max(from_active).saturating_add(1)
+    }
+
+    pub(crate) fn record_session_sent(
+        &mut self,
+        root: &Path,
+        topic: &str,
+        question: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let now = store::now_ms();
+        cx.update_global::<Library, _>(|lib, _| {
+            lib.edit(root, topic, |n| {
+                n.last_sent_ms = n.last_sent_ms.max(now);
+                n.created = false;
+                n.unread = None;
+            });
+            lib.save(&self.db);
+        });
+        let seq = self.next_activity_sequence();
+        let title: String = question
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("新会话")
+            .chars()
+            .take(45)
+            .collect();
+        if self.workspace.as_ref().is_some_and(|ws| ws.root == root) {
+            self.data.session_seqs.insert(topic.to_owned(), seq);
+            if !self.data.sessions.iter().any(|(id, _)| id == topic) {
+                self.data
+                    .sessions
+                    .insert(0, (topic.to_owned(), title.clone()));
+            }
+        }
+        let entry = self.workspace_summaries.entry(root.to_owned()).or_default();
+        entry.session_seqs.insert(topic.to_owned(), seq);
+        entry.max_sequence = entry.max_sequence.max(seq);
+        if !entry.sessions.iter().any(|(id, _)| id == topic) {
+            entry.sessions.insert(0, (topic.to_owned(), title));
+        }
+        self.notify_sidebar(cx);
+    }
+
+    fn prune_empty_current_session(
+        &mut self,
+        next: Option<(&Path, &str)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(ws) = self.workspace.as_ref() else {
+            return false;
+        };
+        if next.is_some_and(|(root, topic)| root == ws.root && topic == self.selected) {
+            return false;
+        }
+        if self.loading
+            || self.data.total_turns > 0
+            || !self.data.turns.is_empty()
+            || self
+                .data
+                .sessions
+                .iter()
+                .any(|(id, _)| id == &self.selected)
+            || self.job.is_some()
+            || self.data.background.is_some()
+            || self.data.pending
+            || self.has_queued()
+            || self.agents.approval.is_some()
+            || self.form.is_some()
+            || !self.input.read(cx).value().trim().is_empty()
+            || self.attachment.is_some()
+            || !self.drafts.get(&ws.root, &self.selected).trim().is_empty()
+            || cx
+                .global::<view::Tasks>()
+                .active(&ws.root, &self.selected)
+                .is_some()
+        {
+            return false;
+        }
+        let prunable = cx
+            .global::<Library>()
+            .labels(&ws.root)
+            .and_then(|m| m.get(&self.selected))
+            .is_some_and(|n| {
+                n.created
+                    && n.title.is_empty()
+                    && !n.pinned
+                    && !n.archived
+                    && n.last_sent_ms == 0
+                    && n.unread.is_none()
+            });
+        if !prunable {
+            return false;
+        }
+        let root = ws.root.clone();
+        let topic = self.selected.clone();
+        let key = ws.key(&topic);
+        cx.update_global::<Library, _>(|lib, _| {
+            lib.edit(&root, &topic, |n| n.created = false);
+            lib.save(&self.db);
+        });
+        if !self.native()
+            && let Some(pool) = cx.try_global::<AgentPool>()
+        {
+            pool.0.evict_key(&key);
+        }
+        if self.last_topics.get(&root).is_some_and(|t| t == &topic) {
+            self.last_topics.remove(&root);
+        }
+        self.sessions.take(&(root, topic));
+        self.pending_action = view::PendingAction::Idle;
+        self.loading = false;
+        self.loading_older = false;
+        true
+    }
+
     fn enter_workspace(
         &mut self,
         ws: Workspace,
@@ -414,19 +685,22 @@ impl Desk {
             .workspace
             .as_ref()
             .is_some_and(|old| old.root == ws.root);
-        let carried_sessions = if same_ws {
-            self.data.sessions.clone()
+        let (carried_sessions, carried_seqs) = if same_ws {
+            (self.data.sessions.clone(), self.data.session_seqs.clone())
+        } else if let Some(summary) = self.workspace_summaries.get(&ws.root) {
+            (summary.sessions.clone(), summary.session_seqs.clone())
         } else {
-            Vec::new()
+            (Vec::new(), Default::default())
         };
-        if let Some(old) = &self.workspace {
-            self.last_topics
-                .insert(old.root.clone(), self.selected.clone());
-        }
         let topic = initial.unwrap_or_else(|| {
             self.last_topics
                 .get(&ws.root)
                 .or_else(|| cx.global::<view::Positions>().last_topic(&ws.root))
+                .or_else(|| {
+                    self.workspace_summaries
+                        .get(&ws.root)
+                        .and_then(|s| s.sessions.first().map(|(id, _)| id))
+                })
                 .filter(|id| !cx.global::<Library>().archived(&ws.root, id))
                 .filter(|id| {
                     cx.global::<view::Tasks>()
@@ -443,19 +717,30 @@ impl Desk {
             cx.notify();
             return;
         }
-        self.park_current_session(cx);
+        let pruned = self.prune_empty_current_session(Some((&ws.root, &topic)), cx);
+        if !pruned {
+            if let Some(old) = &self.workspace {
+                self.last_topics
+                    .insert(old.root.clone(), self.selected.clone());
+            }
+            self.park_current_session(cx);
+        }
         if !same_ws {
             self.review_base = None;
             self.dock.change_workspace(cx);
         }
+        let mut collapsed_workspaces = std::mem::take(&mut self.history.collapsed_workspaces);
+        collapsed_workspaces.remove(&ws.root);
         self.workspace = Some(ws);
         self.window_note = None;
         self.history = Default::default();
+        self.history.collapsed_workspaces = collapsed_workspaces;
         self.session_filter.update(cx, |i, cx| {
             i.set_placeholder("筛选标题或智能体", window, cx);
             i.set_value("", window, cx);
         });
-        self.show_topic_with_sessions(topic, carried_sessions, window, cx);
+        self.show_topic_with_sessions(topic, carried_sessions, carried_seqs, window, cx);
+        self.refresh_workspace_summaries(cx);
     }
 
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -614,11 +899,14 @@ impl Desk {
         let follow_tail = self.remember_tail();
         self.save_position(false, cx);
         self.reading.prepare_for_park();
-        // Honor the safety invariant: queued follow-ups always pause on session switch.
-        self.queue.paused = true;
+        // Honor the safety invariant: queued follow-ups always pause on session switch,
+        // and armed interrupt-sends never auto-fire off-screen.
+        self.queue.pause_all();
+        self.queue.interrupt = Default::default();
         let agent = self.agents.take_session(self.agent_write, self.write);
         self.agent_write = false;
         self.write = false;
+        self.pending_action = view::PendingAction::Idle;
         self.loading = false;
         self.loading_older = false;
         let empty_reply = cx.new(|cx| TextViewState::markdown("", cx));
@@ -661,6 +949,7 @@ impl Desk {
             return;
         }
         if self.selected == id {
+            self.mark_current_session_read(cx);
             self.workspace_panel = false;
             self.close_review(cx);
             self.agents.panel = None;
@@ -669,18 +958,26 @@ impl Desk {
         }
         self.stash_draft(cx);
         let carried_sessions = self.data.sessions.clone();
-        self.park_current_session(cx);
-        self.show_topic_with_sessions(id, carried_sessions, window, cx);
+        let carried_seqs = self.data.session_seqs.clone();
+        let next_root = self.workspace.as_ref().map(|ws| ws.root.clone());
+        let pruned = next_root
+            .as_deref()
+            .is_some_and(|root| self.prune_empty_current_session(Some((root, &id)), cx));
+        if !pruned {
+            self.park_current_session(cx);
+        }
+        self.show_topic_with_sessions(id, carried_sessions, carried_seqs, window, cx);
     }
 
     fn show_topic(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_topic_with_sessions(id, Vec::new(), window, cx);
+        self.show_topic_with_sessions(id, Vec::new(), Default::default(), window, cx);
     }
 
     fn show_topic_with_sessions(
         &mut self,
         id: String,
         carried_sessions: Vec<(String, String)>,
+        carried_seqs: std::collections::HashMap<String, i64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -710,6 +1007,10 @@ impl Desk {
         }
         let had_attachment = self.attachment.is_some();
         self.workspace_panel = false;
+        self.pending_action = view::PendingAction::Idle;
+        self.recovered_checkpoint = None;
+        self.last_checkpoint = None;
+        self.last_checkpoint_len = 0;
         self.attachment = None;
         self.mentions = Default::default();
         self.close_review(cx);
@@ -719,6 +1020,7 @@ impl Desk {
             .as_ref()
             .is_some_and(|ws| cx.global::<Library>().archived(&ws.root, &id));
         self.selected = id.clone();
+        self.mark_current_session_read(cx);
         view::placement::schedule(&self.db, cx);
         self.find = None;
 
@@ -728,11 +1030,19 @@ impl Desk {
             had_attachment.then(|| "切换后，请重新选择需要发送的附件。".into())
         };
 
-        let warm = self
-            .workspace
-            .as_ref()
-            .and_then(|ws| self.sessions.take(&(ws.root.clone(), id)));
+        let warm = self.workspace.as_ref().and_then(|ws| {
+            let key = (ws.root.clone(), id.clone());
+            crate::background_host::BackgroundHost::take(&key, cx)
+                .or_else(|| self.sessions.take(&key))
+        });
         if let Some(mut parked) = warm {
+            if let Some(serial) = parked.task_serial {
+                let target_window = self.window;
+                let target_desk = cx.weak_entity();
+                cx.update_global::<view::Tasks, _>(|tasks, _| {
+                    tasks.reassign(serial, target_window, target_desk);
+                });
+            }
             // Merge any newly discovered session titles from the same workspace so the sidebar never flickers.
             if !carried_sessions.is_empty() {
                 let known: std::collections::HashSet<_> = parked
@@ -746,6 +1056,14 @@ impl Desk {
                     .filter(|(id, _)| !known.contains(id.as_str()))
                     .collect();
                 parked.data.sessions.extend(unseen);
+            }
+            for (topic, seq) in carried_seqs {
+                parked
+                    .data
+                    .session_seqs
+                    .entry(topic)
+                    .and_modify(|cur| *cur = (*cur).max(seq))
+                    .or_insert(seq);
             }
             self.data = parked.data;
             self.reading = parked.reading;
@@ -794,6 +1112,7 @@ impl Desk {
             self.agents.reset();
             self.write = false;
             self.agent_write = false;
+            self.restore_native_policy(cx);
             self.report = report::Report::default();
             self.report_id = String::new();
             self.tool_view = Default::default();
@@ -808,8 +1127,12 @@ impl Desk {
             self.notice = switch_notice;
             self.data = Snapshot {
                 sessions: carried_sessions,
+                session_seqs: carried_seqs,
                 ..Snapshot::default()
             };
+            if let Some(ws) = &self.workspace {
+                self.queue.restore_local(&self.db, &ws.root, &self.selected);
+            }
             self.reading = Default::default();
             self.loading_older = false;
             self.transcript_list.reset(0);
@@ -974,7 +1297,11 @@ impl Desk {
                 .iter()
                 .map(|turn| view::AnswerParts::from_source(&turn.output))
                 .collect::<Vec<_>>();
-            Ok::<_, anyhow::Error>((data, keep, references, parts, position))
+            let recovered_cp = data
+                .pending_info
+                .as_ref()
+                .and_then(|info| checkpoint::load(&db, &ws.root, &id, &info.request));
+            Ok::<_, anyhow::Error>((data, keep, references, parts, position, recovered_cp))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -988,10 +1315,19 @@ impl Desk {
                     s.notice = None;
                 }
                 match result {
-                    Ok((data, keep, references, parts, position)) => {
+                    Ok((data, keep, references, parts, position, recovered_cp)) => {
                         // A silent refresh must never clobber a new turn started while it was in flight.
                         if s.job.is_some() || s.report_id != request {
                             s.data.sessions = data.sessions;
+                            s.data.pending_receipts = data.pending_receipts;
+                            for (topic, seq) in data.session_seqs {
+                                s.data
+                                    .session_seqs
+                                    .entry(topic)
+                                    .and_modify(|cur| *cur = (*cur).max(seq))
+                                    .or_insert(seq);
+                            }
+                            s.sync_active_workspace_summary();
                             s.notify_sidebar(cx);
                             return;
                         }
@@ -1020,6 +1356,8 @@ impl Desk {
                             .clone()
                             .filter(|t| Some(t) != s.data.background.as_ref());
                         s.data = data;
+                        s.recovered_checkpoint = recovered_cp;
+                        s.sync_active_workspace_summary();
                         if completed || show_loading {
                             view::placement::schedule(&s.db, cx);
                         }
@@ -1044,7 +1382,9 @@ impl Desk {
                         if show_loading && !completed && !settled {
                             s.restore_session_controls(cx);
                         }
-                        if completed {
+                        if !s.queue.interrupt.is_none() {
+                            s.settle_pending_interrupt(cx);
+                        } else if completed {
                             s.next(cx);
                             if let Handoff::Submit { text, media } = handoff {
                                 let desk = cx.weak_entity();
@@ -1069,8 +1409,8 @@ impl Desk {
                                     });
                                 });
                             }
-                        } else if !s.data.queued.is_empty() {
-                            s.queue.paused = true;
+                        } else if s.has_queued() {
+                            s.queue.pause_all();
                         }
                     }
                     Err(e) => {
@@ -1202,6 +1542,12 @@ fn run_desktop(
             view::theme::install(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
+                    if cx
+                        .try_global::<background_host::BackgroundHost>()
+                        .is_some_and(background_host::BackgroundHost::any_running)
+                    {
+                        return;
+                    }
                     if let Some(pool) = cx.try_global::<AgentPool>() {
                         pool.0.shutdown_and_wait(Duration::from_millis(500));
                     }
@@ -1210,6 +1556,7 @@ fn run_desktop(
             })
             .detach();
             cx.set_global(Library::load(&db));
+            cx.set_global(background_host::BackgroundHost::default());
             cx.set_global(view::Tasks::default());
             view::Tasks::watch_detached(db.clone(), cx);
             cx.set_global(AgentPool::default());
@@ -1225,6 +1572,7 @@ fn run_desktop(
 }
 fn window_options(title: &'static str, cx: &App) -> WindowOptions {
     WindowOptions {
+        app_id: Some("forge-desk".into()),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
             size(px(1152.), px(768.)),

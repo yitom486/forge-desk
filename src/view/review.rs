@@ -788,9 +788,27 @@ impl Desk {
         }
         if !self.write && tab.group.is_some() {
             panel = panel.child(
-                div()
-                    .text_color(rgb(palette().muted))
-                    .child("只读预览 · 在对话权限菜单中开启“允许本地写入”后可暂存和提交"),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_color(rgb(palette().muted))
+                            .child("只读预览 · 开启本地写入后可暂存和提交"),
+                    )
+                    .child(
+                        Button::new("enable-local-write")
+                            .small()
+                            .outline()
+                            .label("开启本地写入")
+                            .disabled(self.composer_blocked() || self.job.is_some())
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                if !s.composer_blocked() && s.job.is_none() {
+                                    s.write = true;
+                                    s.confirm_commit = None;
+                                    cx.notify();
+                                }
+                            })),
+                    ),
             );
         } else if self.write
             && !tab.truncated

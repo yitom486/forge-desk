@@ -195,6 +195,8 @@ struct ComposerDigest {
     has_stop_note: bool,
     cancelling: bool,
     busy: bool,
+    queued_count: usize,
+    interrupt_send: bool,
 }
 
 impl Default for ComposerDigest {
@@ -208,6 +210,8 @@ impl Default for ComposerDigest {
             has_stop_note: false,
             cancelling: false,
             busy: false,
+            queued_count: 0,
+            interrupt_send: false,
         }
     }
 }
@@ -282,6 +286,8 @@ impl Desk {
             has_stop_note: self.agents.stop_note.is_some(),
             cancelling: self.cancelling,
             busy: self.job.is_some(),
+            queued_count: self.total_queued(),
+            interrupt_send: self.queue.interrupt.is_send(),
         }
     }
 

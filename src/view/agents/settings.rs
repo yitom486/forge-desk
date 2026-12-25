@@ -35,7 +35,7 @@ impl Desk {
                         .disabled(self.agents.draft_options.loading())
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.agents.choices.clear();
-                            s.persist_acp_choices(cx);
+                            s.clear_acp_choices(cx);
                             if s.data.total_turns == 0
                                 && s.can_prepare_acp()
                                 && let (Some(ws), Some(pool)) =

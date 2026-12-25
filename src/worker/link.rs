@@ -30,11 +30,22 @@ pub(crate) enum Answer {
     Permission(bool),
     Form(Option<Answers>),
 }
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) struct ToolSnapshot {
+    pub id: String,
+    pub label: String,
+    /// 0 = Running, 1 = Done, 2 = Failed, 3 = Unconfirmed
+    pub state: u8,
+    pub files: Option<usize>,
+}
+
 #[derive(Serialize, Deserialize)]
 enum Query {
     Describe,
     Read {
         offset: usize,
+        #[serde(default)]
+        thought_offset: usize,
         initial: bool,
         shown: Option<Uuid>,
     },
@@ -45,6 +56,12 @@ enum Query {
 pub(crate) struct Update {
     pub question: Option<String>,
     pub text: String,
+    #[serde(default)]
+    pub thought: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<ToolSnapshot>,
     pub current: Option<Uuid>,
     pub card: Option<Card>,
 }
@@ -52,26 +69,57 @@ pub(crate) struct Update {
 struct Slice<'a> {
     question: Option<&'a str>,
     text: &'a str,
+    thought: &'a str,
+    title: Option<&'a str>,
+    tools: &'a [ToolSnapshot],
     current: Option<Uuid>,
     card: Option<&'a Card>,
 }
 
 pub(super) struct State {
     meta: Summary,
-    question: String,
+    pub question: String,
     pub text: String,
+    pub thought: String,
+    pub title: Option<String>,
+    pub tools: Vec<ToolSnapshot>,
     pub pending: Option<Card>,
     pub stopping: bool,
 }
 impl State {
     pub fn new(request: &Request, id: Uuid) -> Self {
+        let question = request
+            .attachment
+            .as_ref()
+            .map(|a| a.receipt(&request.input))
+            .unwrap_or_else(|| request.input.clone());
         Self {
             meta: Summary::new(request, id),
-            question: request.input.clone(),
+            question,
             text: String::new(),
+            thought: String::new(),
+            title: None,
+            tools: Vec::new(),
             pending: None,
             stopping: false,
         }
+    }
+    pub fn update_report(&mut self, report: &crate::report::Report) {
+        self.tools = report
+            .steps
+            .iter()
+            .map(|step| ToolSnapshot {
+                id: format!("step-{}", step.number),
+                label: step.label.clone(),
+                state: match step.state {
+                    crate::report::State::Running => 0,
+                    crate::report::State::Done => 1,
+                    crate::report::State::Failed => 2,
+                    crate::report::State::Unconfirmed => 3,
+                },
+                files: step.files,
+            })
+            .collect();
     }
     pub fn available(&mut self) -> bool {
         if self.pending.as_ref().is_some_and(Card::closed) {
@@ -93,14 +141,19 @@ impl State {
             }
             Query::Read {
                 offset,
+                thought_offset,
                 initial,
                 shown,
             } => {
                 let text = self.text.get(offset..).context("无效偏移")?;
+                let thought = self.thought.get(thought_offset..).unwrap_or("");
                 let current = self.pending.as_ref().map(Card::id);
                 Ok(serde_json::to_vec(&Slice {
                     question: initial.then_some(self.question.as_str()),
                     text: &text[..text.floor_char_boundary(64 * 1024)],
+                    thought: &thought[..thought.floor_char_boundary(16 * 1024)],
+                    title: self.title.as_deref(),
+                    tools: &self.tools,
                     current,
                     card: self.pending.as_ref().filter(|_| current != shown),
                 })?)
@@ -148,11 +201,22 @@ impl Active {
         ensure!(ep.id == self.id, "任务已更换");
         Ok(ep)
     }
+    #[cfg(test)]
     pub(crate) fn read(&self, offset: usize, initial: bool, shown: Option<Uuid>) -> Result<Update> {
+        self.read_with_thought(offset, 0, initial, shown)
+    }
+    pub(crate) fn read_with_thought(
+        &self,
+        offset: usize,
+        thought_offset: usize,
+        initial: bool,
+        shown: Option<Uuid>,
+    ) -> Result<Update> {
         query(
             self.endpoint()?,
             Query::Read {
                 offset,
+                thought_offset,
                 initial,
                 shown,
             },

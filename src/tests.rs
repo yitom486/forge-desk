@@ -1446,24 +1446,30 @@ fn detached_turn_survives_client_exit_and_reopened_desk_can_stop(
 }
 
 #[test]
-fn detached_and_foreground_writers_exclude_overlapping_roots() {
+fn detached_and_foreground_locks_isolate_sessions_without_blocking_parallel_topics() {
     let tmp = tempdir().unwrap();
     let root = Workspace::open(tmp.path()).unwrap();
-    let request = |dir: &str, write: bool| {
+    let request = |dir: &str, topic: &str, write: bool| {
         let path = root.root.join(dir);
         fs::create_dir_all(&path).unwrap();
-        let mut r = stream_request(&Workspace::open(&path).unwrap());
+        let ws = Workspace::open(&path).unwrap();
+        let mut r = stream_request(&ws);
+        r.key = ws.key(topic);
         r.db = root.root.join("state");
         r.write = write;
         r
     };
-    let guard = crate::worker::reserve(&request("project", true)).unwrap();
-    assert!(crate::worker::reserve(&request("project/src", true)).is_err());
-    assert!(crate::worker::reserve(&request("", true)).is_err());
-    assert!(crate::worker::reserve(&request("project/src", false)).is_ok());
-    assert!(crate::worker::reserve(&request("other", true)).is_ok());
+    let guard = crate::worker::reserve(&request("project", "topic-a", true)).unwrap();
+    // Same workspace + same topic remains exclusively locked.
+    assert!(crate::worker::reserve(&request("project", "topic-a", true)).is_err());
+    assert!(crate::worker::reserve(&request("project", "topic-a", false)).is_err());
+    // Distinct sessions in the same, nested, or parent workspace run freely in parallel.
+    assert!(crate::worker::reserve(&request("project", "topic-b", true)).is_ok());
+    assert!(crate::worker::reserve(&request("project/src", "topic-a", true)).is_ok());
+    assert!(crate::worker::reserve(&request("", "topic-a", true)).is_ok());
+    assert!(crate::worker::reserve(&request("other", "topic-a", true)).is_ok());
     drop(guard);
-    assert!(crate::worker::reserve(&request("", true)).is_ok());
+    assert!(crate::worker::reserve(&request("project", "topic-a", true)).is_ok());
 }
 
 #[cfg(feature = "ui-tests")]
@@ -1752,7 +1758,7 @@ fn closing_desk_hands_off_live_turn_without_resubmitting(cx: &mut gpui_kit::Test
     .unwrap();
     cx.run_until_parked();
     let mut req = stream_request(&ws);
-    req.db = db;
+    req.db = db.clone();
     req.key = ws.key("live");
     req.input = "hold".into();
     let (job, mut events) = Job::start(req).unwrap();
@@ -1806,26 +1812,50 @@ fn closing_desk_hands_off_live_turn_without_resubmitting(cx: &mut gpui_kit::Test
             assert!(!s.agent_write && !s.write && s.queue.paused);
             assert!(!s.job.as_ref().unwrap().done());
             assert_eq!(s.partial, "ready");
-            assert!(!s.request_close(w, cx));
-            assert!(!s.request_close(w, cx));
+            // Closing the last window automatically hands off the live turn to BackgroundHost
+            // instead of blocking with a stop dialog.
+            assert!(s.request_close(w, cx));
         });
-        w.render_frame(cx);
-        w.click("close-stay", cx);
-        w.render_frame(cx);
-        destination.update(cx, |s, cx| {
-            assert!(!s.cancelling);
-            assert!(!s.request_close(w, cx));
+        w.remove_window();
+    })
+    .unwrap();
+    drop(destination);
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(cx.windows().is_empty());
+        assert!(
+            cx.global::<crate::background_host::BackgroundHost>()
+                .any_running()
+        );
+    });
+    // Reopening a Desk window re-attaches the live headless session seamlessly.
+    let mut reopened = None;
+    let handle3 = cx.open_window(size(px(1080.), px(720.)), |w, cx| {
+        let view = cx.new(|cx| {
+            let mut desk = Desk::new(db.clone(), None, w, cx);
+            desk.open_workspace(&ws.root, Some("live".into()), w, cx);
+            desk
         });
-        w.render_frame(cx);
-        w.click("close-stop", cx);
-        assert!(destination.read(cx).cancelling);
-        wait_for(|| destination.read(cx).job.as_ref().unwrap().done());
+        reopened = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let reopened = reopened.unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle3.into(), |_, w, cx| {
+        reopened.update(cx, |s, cx| {
+            assert_eq!(s.report_id, "same-request");
+            assert_eq!(s.partial, "ready");
+            assert!(s.job.is_some());
+            s.cancel_turn(cx);
+        });
+        wait_for(|| reopened.read(cx).job.as_ref().unwrap().done());
+        w.remove_window();
     })
     .unwrap();
     drop(tx);
     cx.run_until_parked();
     cx.update(|cx| {
-        assert!(destination.read(cx).job.is_none());
+        assert!(reopened.read(cx).job.is_none());
         assert!(cx.windows().is_empty());
         assert!(cx.global::<Tasks>().active(&ws.root, "live").is_none());
     });

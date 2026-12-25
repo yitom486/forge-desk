@@ -183,8 +183,11 @@ fn explain(e: Error) -> String {
             "智能体未接受配置，请检查模型、会话设置与权限。".into()
         }
         Error::Client(ClientError::Disconnected) => "智能体连接失败或中断，请核对本轮回执。".into(),
-        Error::Client(ClientError::TimedOut | ClientError::IdleTimedOut) => {
-            "等待智能体响应超时，请核对回执和工作区变更。".into()
+        Error::Client(ClientError::IdleTimedOut) => {
+            "智能体长时间无响应（空闲超时），请核对回执和工作区变更。".into()
+        }
+        Error::Client(ClientError::TimedOut) => {
+            "单轮执行超过总时限，请核对回执和工作区变更。".into()
         }
         Error::Client(ClientError::TurnFailed) => "智能体报告本轮失败，请检查已产生的变更。".into(),
         Error::Client(ClientError::SessionClosed) => "原会话连接已关闭，请先核对本轮回执。".into(),

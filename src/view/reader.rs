@@ -1,16 +1,19 @@
 //! Read-only document views for the Files panel and detached reader.
 use super::*;
 use anyhow::{Context as _, Result, ensure};
+use gpui_kit::{base::ScrollBounce, component::scroll::ScrollableElement as _};
 use hayro::{
     PixmapSettings, RenderCache, hayro_syntax::Pdf, vello_cpu::color::palette::css::WHITE,
 };
-use std::{io::Read, sync::Arc};
+use std::{io::Read, rc::Rc, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
     Markdown,
     Html,
     Pdf,
+    Image,
+    Svg,
 }
 
 impl Format {
@@ -19,6 +22,8 @@ impl Format {
             "md" | "markdown" | "mdown" => Some(Self::Markdown),
             "htm" | "html" => Some(Self::Html),
             "pdf" => Some(Self::Pdf),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" => Some(Self::Image),
+            "svg" => Some(Self::Svg),
             _ => None,
         }
     }
@@ -70,18 +75,40 @@ fn raster(pdf: &Pdf, index: usize) -> Result<Arc<RenderImage>> {
 }
 
 enum Loaded {
-    Text(String),
+    Markdown {
+        source: String,
+        parts: Box<conversation::AnswerParts>,
+    },
+    Html(String),
     Page(Arc<Pdf>, Result<Arc<RenderImage>>),
+    Picture {
+        image: Arc<RenderImage>,
+        width: u32,
+        height: u32,
+        kind: &'static str,
+    },
 }
 
 enum Content {
     Loading,
     Error(String),
-    Text(Entity<TextViewState>),
+    Markdown {
+        source: Rc<String>,
+        parts: Rc<conversation::AnswerParts>,
+        list: ListState,
+        segments: Rc<conversation::segment_cache::Segments>,
+    },
+    Html(Entity<TextViewState>),
     Page {
         pdf: Arc<Pdf>,
         index: usize,
         image: Result<Arc<RenderImage>>,
+    },
+    Picture {
+        image: Arc<RenderImage>,
+        width: u32,
+        height: u32,
+        kind: &'static str,
     },
 }
 
@@ -140,11 +167,17 @@ impl Reader {
     }
 
     fn release_page(&mut self, cx: &mut App) {
-        if let Content::Page {
-            image: Ok(image), ..
-        } = &self.content
-        {
-            cx.drop_image(image.clone(), None);
+        match &self.content {
+            Content::Page {
+                image: Ok(image), ..
+            }
+            | Content::Picture { image, .. } => {
+                cx.drop_image(image.clone(), None);
+            }
+            Content::Markdown { segments, .. } => {
+                segments.trim(0);
+            }
+            _ => {}
         }
     }
 
@@ -165,7 +198,25 @@ impl Reader {
                             let image = raster(&pdf, index);
                             return Ok(Loaded::Page(pdf, image));
                         }
-                        Ok(Loaded::Text(files::Document::open(&root, &path)?.original))
+                        if matches!(format, Format::Image | Format::Svg) {
+                            let (image, width, height, kind) =
+                                conversation::rich::load_workspace_image(&root, &path)?;
+                            return Ok(Loaded::Picture {
+                                image,
+                                width,
+                                height,
+                                kind,
+                            });
+                        }
+                        let text = files::Document::open(&root, &path)?.original;
+                        if format == Format::Markdown {
+                            let parts = conversation::AnswerParts::from_source(&text);
+                            return Ok(Loaded::Markdown {
+                                source: text,
+                                parts: Box::new(parts),
+                            });
+                        }
+                        Ok(Loaded::Html(text))
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("文档无法渲染")))
                 })
@@ -173,10 +224,30 @@ impl Reader {
             let _ = this.update(cx, |s, cx| {
                 s.content = match result {
                     Ok(Loaded::Page(pdf, image)) => Content::Page { pdf, index, image },
-                    Ok(Loaded::Text(text)) => Content::Text(cx.new(|cx| match format {
-                        Format::Html => TextViewState::html(&text, cx),
-                        _ => TextViewState::markdown(&text, cx),
-                    })),
+                    Ok(Loaded::Picture {
+                        image,
+                        width,
+                        height,
+                        kind,
+                    }) => Content::Picture {
+                        image,
+                        width,
+                        height,
+                        kind,
+                    },
+                    Ok(Loaded::Markdown { source, parts }) => {
+                        let list = ListState::new(parts.page_count(), ListAlignment::Top, px(600.))
+                            .with_uniform_item_height(px(180.));
+                        Content::Markdown {
+                            source: Rc::new(source),
+                            parts: Rc::from(parts),
+                            list,
+                            segments: Rc::new(conversation::segment_cache::Segments::default()),
+                        }
+                    }
+                    Ok(Loaded::Html(text)) => {
+                        Content::Html(cx.new(|cx| TextViewState::html(&text, cx)))
+                    }
                     Err(e) => Content::Error(e.to_string()),
                 };
                 cx.notify();
@@ -200,15 +271,82 @@ impl Render for Reader {
         let content = match &self.content {
             Content::Loading => div().child("正在渲染文档…").into_any_element(),
             Content::Error(error) => div().child(error.clone()).into_any_element(),
-            Content::Text(state) => {
-                let html = self.format == Format::Html;
-                bar = bar.child(if html { "静态 HTML" } else { "Markdown" });
+            Content::Markdown {
+                source,
+                parts,
+                list,
+                segments,
+            } => {
+                bar = bar.child("Markdown");
+                let root = self.root.clone();
+                let source = source.clone();
+                let parts = parts.clone();
+                let segments = segments.clone();
+                let total = parts.page_count();
+                let rows = gpui_kit::list(list.clone(), move |row, _, cx| {
+                    let (start, end) = parts.page_bounds(row);
+                    let (continuation, more) = parts.code_page(start, end);
+                    let slice = parts.display(&source, start, end);
+                    let slice_media =
+                        parts.has_media && conversation::rich::slice_has_media(&slice);
+                    let slice_rich =
+                        parts.has_rich && conversation::rich::slice_has_rich(&slice, false);
+                    let text = if let Some(state) = segments.get("reader", start, &slice, cx) {
+                        TextView::new(&state)
+                    } else {
+                        TextView::markdown(
+                            SharedString::from(format!("reader-{row}-{start}")),
+                            slice.into_owned(),
+                        )
+                    };
+                    let mut code_style = StyleRefinement::default();
+                    if continuation {
+                        code_style = code_style.pt_0().rounded_t_none().border_t_0();
+                    }
+                    if more {
+                        code_style = code_style.pb_0().rounded_b_none().border_b_0();
+                    }
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pr_3()
+                        .when(row + 1 < total && !more, |el| el.pb_3())
+                        .child(
+                            conversation::rich::attach(
+                                text,
+                                conversation::rich::RichContext {
+                                    root: slice_media.then(|| root.clone()),
+                                    media: slice_media,
+                                    rich: slice_rich,
+                                    desk: None,
+                                    row,
+                                },
+                            )
+                            .selectable(true)
+                            .scrollable(false)
+                            .style(conversation::markdown_style(code_style)),
+                        )
+                        .into_any_element()
+                })
+                .size_full();
+                div()
+                    .relative()
+                    .size_full()
+                    .child(
+                        ScrollBounce::new("reader-markdown-bounce", list, rows)
+                            .enabled(ScrollBounce::enabled_by_default() && !cx.reduce_motion()),
+                    )
+                    .vertical_scrollbar(list)
+                    .into_any_element()
+            }
+            Content::Html(state) => {
+                bar = bar.child("静态 HTML");
                 conversation::rich::attach(
                     TextView::new(state),
                     conversation::rich::RichContext {
                         root: Some(self.root.clone()),
-                        media: true,
-                        rich: true,
+                        media: false,
+                        rich: false,
                         desk: None,
                         row: 0,
                     },
@@ -217,6 +355,35 @@ impl Render for Reader {
                 .scrollable(true)
                 .size_full()
                 .into_any_element()
+            }
+            Content::Picture {
+                image,
+                width,
+                height,
+                kind,
+            } => {
+                bar = bar.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(palette().muted))
+                        .child(format!("{kind} · {width} × {height}")),
+                );
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(palette().surface))
+                    .border_1()
+                    .border_color(rgb(palette().border))
+                    .child(
+                        img(image.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element()
             }
             Content::Page {
                 pdf,
@@ -255,27 +422,41 @@ impl Render for Reader {
                 }
             }
         };
+        let titlebar = self.detached.then(|| {
+            crate::view::client_titlebar(
+                format!("ForgeDesk · 文档预览 · {}", self.path.display()),
+                window,
+                None,
+            )
+        });
         v_flex()
             .size_full()
-            .gap_2()
             .min_h_0()
             .text_size(px(13.))
             .text_color(rgb(palette().text))
             .bg(rgb(palette().background))
-            .when(self.detached, |el| {
-                el.p_4().child(crate::view::wheel::listener(window, cx))
-            })
-            .when(!self.detached, |el| el.p_2().rounded_md())
-            .child(bar)
+            .when_some(titlebar.flatten(), |el, bar| el.child(bar))
             .child(
-                div()
-                    .id("document-body")
-                    .test_support()
-                    .min_h_0()
+                v_flex()
                     .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .overflow_hidden()
-                    .child(content),
+                    .gap_2()
+                    .when(self.detached, |el| {
+                        el.p_4().child(crate::view::wheel::listener(window, cx))
+                    })
+                    .when(!self.detached, |el| el.p_2().rounded_md())
+                    .child(bar)
+                    .child(
+                        div()
+                            .id("document-body")
+                            .test_support()
+                            .min_h_0()
+                            .flex_1()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(content),
+                    ),
             )
     }
 }
@@ -320,9 +501,23 @@ mod tests {
             "<h1>预览</h1><script>hidden()</script><p>正文</p>",
         )
         .unwrap();
-        std::fs::write(root.join("a.md"), "# 预览\n\n|标题|\n|---|\n|正文|").unwrap();
+        let mut sample_md = String::from("# 预览\n\n|标题|\n|---|\n|正文|\n\n");
+        for section in 1..=12 {
+            sample_md.push_str(&format!(
+                "## 第 {section} 节\n\n这是用于验证分段虚拟列表渲染的长文档段落，包含足够字节触发分页边界。\n\n"
+            ));
+        }
+        std::fs::write(root.join("a.md"), &sample_md).unwrap();
+        image::RgbaImage::new(32, 24)
+            .save(root.join("a.png"))
+            .unwrap();
+        std::fs::write(
+            root.join("a.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#ffb783"/></svg>"##,
+        )
+        .unwrap();
         cx.update(gpui_kit::init);
-        for name in ["a.pdf", "a.md", "a.html"] {
+        for name in ["a.pdf", "a.md", "a.html", "a.png", "a.svg"] {
             let path = PathBuf::from(name);
             let format = Format::detect(&path).unwrap();
             let mut entity = None;
@@ -336,18 +531,54 @@ mod tests {
             cx.update_window(window.into(), |_, w, cx| {
                 w.render_frame(cx);
                 assert!(w.find("document-body").visible());
-                match &reader.read(cx).content {
+                let md = match &reader.read(cx).content {
                     Content::Page {
                         index: 0,
                         image: Ok(_),
                         ..
-                    } => w.click("next-page", cx),
-                    Content::Text(state) => {
+                    } => {
+                        w.click("next-page", cx);
+                        None
+                    }
+                    Content::Picture {
+                        width,
+                        height,
+                        kind,
+                        ..
+                    } => {
+                        assert!(*width > 0 && *height > 0, "{name}");
+                        if format == Format::Svg {
+                            assert_eq!(*kind, "SVG");
+                        } else {
+                            assert_eq!(*kind, "PNG");
+                        }
+                        None
+                    }
+                    Content::Markdown {
+                        source,
+                        parts,
+                        segments,
+                        ..
+                    } => Some((source.clone(), parts.clone(), segments.clone())),
+                    Content::Html(state) => {
                         let text = state.read(cx).rendered_text();
                         assert!(text.as_str().contains("正文"), "{text:?}");
                         assert!(!text.as_str().contains("hidden()"));
+                        None
                     }
                     _ => panic!("cannot preview {name}"),
+                };
+                if let Some((source, parts, segments)) = md {
+                    assert!(
+                        parts.page_count() >= 2,
+                        "multi-section markdown should segment"
+                    );
+                    let (start, end) = parts.page_bounds(0);
+                    let slice = parts.display(&source, start, end);
+                    let state = segments.get("reader", start, &slice, cx).unwrap();
+                    let text = state.read(cx).rendered_text();
+                    assert!(text.as_str().contains("预览"), "{text:?}");
+                    assert!(source.contains("正文"));
                 }
             })
             .unwrap();

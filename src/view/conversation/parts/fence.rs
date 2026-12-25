@@ -137,11 +137,7 @@ impl AnswerParts {
             .filter(|f| f.end.is_none_or(|end| start < end))
     }
 
-    pub(in crate::view::conversation) fn code_page(
-        &self,
-        start: usize,
-        end: Option<usize>,
-    ) -> (bool, bool) {
+    pub(in crate::view) fn code_page(&self, start: usize, end: Option<usize>) -> (bool, bool) {
         let Some(fence) = self.fence(start) else {
             return (false, false);
         };
@@ -168,7 +164,7 @@ impl AnswerParts {
         self.fence(start).map(|f| f.code(source))
     }
 
-    pub(in crate::view::conversation) fn display<'a>(
+    pub(in crate::view) fn display<'a>(
         &self,
         source: &'a str,
         start: usize,

@@ -470,104 +470,114 @@ impl Render for Center {
             .filter(|r| self.filter.includes(r.ended.is_none(), r.phase))
             .peekable();
         let empty = visible.peek().is_none();
+        let titlebar = crate::view::client_titlebar("ForgeDesk · 任务中心", window, None);
         v_flex()
             .size_full()
-            .child(wheel)
             .bg(rgb(palette().background))
             .text_color(rgb(palette().text))
             .text_size(px(14.))
-            .p_6()
-            .gap_4()
+            .when_some(titlebar, |el, bar| el.child(bar))
             .child(
-                h_flex()
-                    .gap_3()
-                    .child(logo())
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(22.))
-                            .child("任务中心"),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_color(rgb(palette().muted))
-                            .text_size(px(12.))
-                            .child(format!(
-                                "本次运行 · 最多保留最近 {HISTORY_LIMIT} 条结束记录"
-                            )),
-                    ),
-            )
-            .child(
-                h_flex()
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .gap_2()
-                    .children(tabs.map(|(filter, label, count)| {
-                        Button::new(label)
-                            .ghost()
-                            .label(format!("{label}  {count}"))
-                            .when(self.filter == filter, |b| b.bg(rgb(palette().border)))
-                            .when(filter == Filter::Attention && count > 0, |b| {
-                                b.text_color(rgb(palette().accent))
-                            })
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.filter = filter;
-                                cx.notify();
+                    .child(wheel)
+                    .p_6()
+                    .gap_4()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(logo())
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(22.))
+                                    .child("任务中心"),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .text_color(rgb(palette().muted))
+                                    .text_size(px(12.))
+                                    .child(format!(
+                                        "本次运行 · 最多保留最近 {HISTORY_LIMIT} 条结束记录"
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .children(tabs.map(|(filter, label, count)| {
+                                Button::new(label)
+                                    .ghost()
+                                    .label(format!("{label}  {count}"))
+                                    .when(self.filter == filter, |b| b.bg(rgb(palette().border)))
+                                    .when(filter == Filter::Attention && count > 0, |b| {
+                                        b.text_color(rgb(palette().accent))
+                                    })
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.filter = filter;
+                                        cx.notify();
+                                    }))
                             }))
-                    }))
-                    .child(div().flex_1())
-                    .when_some(self.project.as_ref(), |el, path| {
-                        el.child(
-                            Button::new("project-only")
-                                .outline()
-                                .small()
-                                .max_w(px(250.))
-                                .when(self.local, |b| {
-                                    b.bg(rgb(palette().border))
-                                        .text_color(rgb(palette().accent))
-                                })
-                                .tooltip(path.display().to_string())
-                                .child(div().truncate().child(format!(
+                            .child(div().flex_1())
+                            .when_some(self.project.as_ref(), |el, path| {
+                                el.child(
+                                    Button::new("project-only")
+                                        .outline()
+                                        .small()
+                                        .max_w(px(250.))
+                                        .when(self.local, |b| {
+                                            b.bg(rgb(palette().border))
+                                                .text_color(rgb(palette().accent))
+                                        })
+                                        .tooltip(path.display().to_string())
+                                        .child(div().truncate().child(format!(
                                         "仅本项目 · {}",
                                         path.file_name()
                                             .unwrap_or(path.as_os_str())
                                             .to_string_lossy()
                                     )))
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.local = !s.local;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-            .when_some(self.notice.clone(), |el, msg| {
-                el.child(div().text_color(rgb(palette().accent)).child(msg))
-            })
-            .child(
-                v_flex()
-                    .id("task-records")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .gap_2()
-                    .when(empty, |el| {
-                        el.child(
-                            v_flex()
-                                .flex_1()
-                                .justify_center()
-                                .items_center()
-                                .gap_3()
-                                .text_color(rgb(palette().muted))
-                                .child(icon(I::GalleryVerticalEnd, palette().muted, 28.))
-                                .child(match self.filter {
-                                    Filter::All => "这里会显示各对话窗口发起的任务",
-                                    Filter::Live => "没有正在运行的任务",
-                                    Filter::Attention => "没有等待审批、回答或核对回执的任务",
-                                    Filter::History => "还没有结束的任务",
-                                }),
-                        )
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            s.local = !s.local;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    .when_some(self.notice.clone(), |el, msg| {
+                        el.child(div().text_color(rgb(palette().accent)).child(msg))
                     })
-                    .children(visible.map(|row| self.row(row, cx))),
+                    .child(
+                        v_flex()
+                            .id("task-records")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .gap_2()
+                            .when(empty, |el| {
+                                el.child(
+                                    v_flex()
+                                        .flex_1()
+                                        .justify_center()
+                                        .items_center()
+                                        .gap_3()
+                                        .text_color(rgb(palette().muted))
+                                        .child(icon(I::GalleryVerticalEnd, palette().muted, 28.))
+                                        .child(match self.filter {
+                                            Filter::All => "这里会显示各对话窗口发起的任务",
+                                            Filter::Live => "没有正在运行的任务",
+                                            Filter::Attention => {
+                                                "没有等待审批、回答或核对回执的任务"
+                                            }
+                                            Filter::History => "还没有结束的任务",
+                                        }),
+                                )
+                            })
+                            .children(visible.map(|row| self.row(row, cx))),
+                    ),
             )
     }
 }

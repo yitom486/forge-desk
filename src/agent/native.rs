@@ -15,7 +15,8 @@ pub(super) fn agent(request: &Request) -> Result<Agent, Error> {
     }
     config.mcp_servers = request.servers.clone();
     config.limits.setup = Duration::from_secs(20);
-    config.limits.turn = Duration::from_secs(600);
+    config.limits.turn = Duration::from_secs(3600);
+    config.limits.idle = Some(Duration::from_secs(300));
     config.sandbox = if request.write {
         codex::Sandbox::WorkspaceWrite
     } else {

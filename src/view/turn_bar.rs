@@ -19,6 +19,11 @@ impl TurnBar {
         }
     }
 
+    pub(crate) fn clear_receipt(&mut self) {
+        self.receipt = None;
+        self.lookup = None;
+    }
+
     fn can_restore(&self, data: &Snapshot) -> bool {
         self.direct_text
             && matches!(self.phase, Some(Phase::Cancelled | Phase::SetupFailed))

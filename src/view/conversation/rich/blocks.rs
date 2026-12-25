@@ -136,6 +136,20 @@ struct FileRefPlugin {
     desk: Option<WeakEntity<Desk>>,
 }
 
+fn is_gfm_table_row(source: &str, node: &Node) -> bool {
+    let Some(pos) = node.position() else {
+        return false;
+    };
+    let offset = pos.start.offset.min(source.len());
+    let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = source[offset..]
+        .find('\n')
+        .map_or(source.len(), |i| offset + i);
+    let trimmed = source[line_start..line_end].trim();
+    (trimmed.starts_with('|') || trimmed.ends_with('|'))
+        && trimmed.bytes().filter(|&b| b == b'|').count() >= 2
+}
+
 impl MarkdownPlugin for FileRefPlugin {
     fn name(&self) -> &str {
         "file_ref"
@@ -145,6 +159,11 @@ impl MarkdownPlugin for FileRefPlugin {
         let Node::InlineCode(code) = node else {
             return None;
         };
+        // Keep inline code inside GFM tables as native text runs so gpui-base's
+        // TableColumnWidths cache stays 100% hot during scroll frames.
+        if is_gfm_table_row(ctx.source(), node) {
+            return None;
+        }
         let (path, lines) = parse_workspace_ref(&code.value)?;
         let src = ctx.node_source(node).unwrap_or(&code.value).to_owned();
         Some(
@@ -520,11 +539,13 @@ pub(super) fn install(mut extensions: MarkdownExtensions, ctx: RichContext) -> M
     }
     let alert_ctx = ctx.clone();
     let details_ctx = ctx.clone();
-    extensions
-        .plugin(super::math::MathInline)
-        .plugin(FileRefPlugin {
+    extensions = extensions.plugin(super::math::MathInline);
+    if ctx.desk.is_some() {
+        extensions = extensions.plugin(FileRefPlugin {
             desk: ctx.desk.clone(),
-        })
+        });
+    }
+    extensions
         .block_parser(parse_block)
         .block_renderer("diff", render_diff)
         .block_renderer("math_block", render_math_block)
@@ -1075,5 +1096,31 @@ mod tests {
         ] {
             assert!(parse_workspace_ref(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn gfm_table_row_detection_protects_table_width_cache() {
+        let md = "| File | Notes |\n| --- | --- |\n| `src/main.rs` | entry |\n\nSee `src/main.rs` and `a | b`.\n";
+        let ast = markdown::to_mdast(md, &markdown::ParseOptions::gfm()).unwrap();
+        let mut results = Vec::new();
+        fn walk(md: &str, node: &markdown::mdast::Node, out: &mut Vec<(String, bool)>) {
+            if let markdown::mdast::Node::InlineCode(code) = node {
+                out.push((code.value.clone(), super::is_gfm_table_row(md, node)));
+            }
+            if let Some(children) = node.children() {
+                for child in children {
+                    walk(md, child, out);
+                }
+            }
+        }
+        walk(md, &ast, &mut results);
+        assert_eq!(
+            results,
+            vec![
+                ("src/main.rs".into(), true),
+                ("src/main.rs".into(), false),
+                ("a | b".into(), false),
+            ]
+        );
     }
 }

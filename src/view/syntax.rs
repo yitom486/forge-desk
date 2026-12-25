@@ -4,6 +4,10 @@ use super::*;
 use gpui_kit::component::diff::{DiffFile, DiffSide};
 
 const MAX_LINE_BYTES: usize = 16 * 1024;
+// Syntect's TextMate Markdown grammar runs heavy backtracking regexes synchronously
+// on the UI thread for documents up to 64 KiB. Above 16 KiB, fall back to plain
+// text by default so source preview and typing stay responsive.
+const MAX_MARKDOWN_HIGHLIGHT_BYTES: usize = 16 * 1024;
 
 pub(super) const CHOICES: &[(&str, &str)] = &[
     ("text", "纯文本"),
@@ -127,7 +131,11 @@ pub(super) fn editor(path: &Path, text: &str) -> String {
     if text.len() > MAX_LINE_BYTES && text.lines().any(|s| s.len() > MAX_LINE_BYTES) {
         return "text".into();
     }
-    detect(path, text.lines().next().unwrap_or_default())
+    let language = detect(path, text.lines().next().unwrap_or_default());
+    if language == "md" && text.len() > MAX_MARKDOWN_HIGHLIGHT_BYTES {
+        return "text".into();
+    }
+    language
 }
 
 pub(super) fn patch(file: DiffFile) -> DiffFile {
@@ -222,6 +230,8 @@ mod tests {
             assert_eq!(editor(Path::new(path), first), expected, "{path}");
         }
         assert_eq!(editor(Path::new("min.js"), &"a".repeat(16_385)), "text");
+        assert_eq!(editor(Path::new("notes.md"), "# short\n"), "md");
+        assert_eq!(editor(Path::new("long.md"), &"line\n".repeat(4000)), "text");
     }
     #[test]
     fn diff_skips_long_lines_and_does_not_infer_from_a_partial_hunk() {

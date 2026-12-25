@@ -152,7 +152,17 @@ pub(super) fn serve(
                 if activate(root.as_deref(), cx) {
                     return None;
                 }
-                Some(open_desk(db.clone(), root, None, None, cx))
+                let (path, resume) = match root {
+                    Some(r) => (Some(r), None),
+                    None => match cx
+                        .try_global::<crate::background_host::BackgroundHost>()
+                        .and_then(|h| h.first_key())
+                    {
+                        Some((r, t)) => (Some(r), Some(t)),
+                        None => (None, None),
+                    },
+                };
+                Some(open_desk(db.clone(), path, resume, None, cx))
             });
             if let Some(job) = opening {
                 // Finish registering a new workspace before routing the next launch.

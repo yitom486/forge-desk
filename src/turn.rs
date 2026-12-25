@@ -102,8 +102,7 @@ impl Desk {
             || self.cancelling
             || self.data.pending
             || self.job.is_some()
-            || !self.data.queued.is_empty()
-            || self.attachment.is_some()
+            || self.has_queued()
             || self.agents.approval.is_some()
             || self.rename.is_some()
             || self.reading.finish_after_drain.is_some()
@@ -116,6 +115,7 @@ impl Desk {
         let (Some(ws), Some(profile)) = (&self.workspace, self.profile()) else {
             return;
         };
+        let ws_root = ws.root.clone();
         let Some(program) = profile.program.clone() else {
             self.notice = Some("未找到智能体程序。".into());
             cx.notify();
@@ -131,7 +131,8 @@ impl Desk {
             return;
         }
         let text = self.input.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        let attachment = self.attachment.clone();
+        if text.trim().is_empty() && attachment.is_none() {
             self.input.update(cx, |i, cx| i.focus(w, cx));
             return;
         }
@@ -150,13 +151,24 @@ impl Desk {
             id.to_string(),
             text.clone(),
         );
+        if let Some(media) = &attachment {
+            cx.update_default_global::<crate::media_cache::Thumbnails, _>(|thumbs, _| {
+                for item in &media.0 {
+                    if let Some(preview) = item.preview.clone() {
+                        thumbs.put(item.snapshot.info().sha256.clone(), preview);
+                    }
+                }
+            });
+        }
+        request.attachment = attachment;
         if let Err(e) = request
-            .apply_project(crate::project_env::for_session(cx, &ws.root, &self.selected).as_ref())
+            .apply_project(crate::project_env::for_session(cx, &ws_root, &self.selected).as_ref())
         {
             self.notice = Some(e.to_string());
             cx.notify();
             return;
         }
+        self.freeze_inherited_settings(cx);
         if let Some(launch) = &mut request.acp {
             launch.auto = self.auto_once(cx);
             launch.selection = self.agents.choices.clone();
@@ -176,13 +188,16 @@ impl Desk {
                 s.queue.editing = false;
                 match result {
                     Ok(active) => {
+                        let topic = s.selected.clone();
                         if s.input.read(cx).value().as_ref() == text.as_str() {
                             s.input.update(cx, |i, cx| i.set_value("", w, cx));
                             s.save_text(String::new(), cx);
                         }
+                        s.attachment = None;
                         s.notice = None;
                         s.data.pending = true;
                         s.data.background = Some(active.clone());
+                        s.record_session_sent(&ws_root, &topic, &text, cx);
                         s.start_send_flight(active.request_id(), cx);
                         cx.update_global::<view::Tasks, _>(|tasks, cx| tasks.register(meta, cx));
                         s.save_position(false, cx);
@@ -220,6 +235,7 @@ impl Desk {
         };
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
+            let mut thought_offset = 0usize;
             loop {
                 // Off-screen sessions need only the lease. Resuming the UI pulls
                 // exactly the missing UTF-8 suffix from the original worker.
@@ -228,8 +244,12 @@ impl Desk {
                         .then(|| {
                             let initial =
                                 s.report_id != active.request_id() || s.question.is_empty();
+                            if initial {
+                                thought_offset = 0;
+                            }
                             (
                                 if initial { 0 } else { s.partial.len() },
+                                thought_offset,
                                 initial,
                                 s.remote_card(),
                             )
@@ -243,8 +263,8 @@ impl Desk {
                         if !task.running() {
                             return (false, None, task.outcome());
                         }
-                        let update = cursor.and_then(|(offset, initial, shown)| {
-                            task.read(offset, initial, shown).ok()
+                        let update = cursor.and_then(|(offset, t_off, initial, shown)| {
+                            task.read_with_thought(offset, t_off, initial, shown).ok()
                         });
                         (true, update, None)
                     })
@@ -255,9 +275,11 @@ impl Desk {
                     });
                     return;
                 }
-                let delay = if let (Some(update), Some((offset, initial, shown))) = (update, cursor)
+                let delay = if let (Some(update), Some((offset, _, initial, shown))) =
+                    (update, cursor)
                 {
                     let more = update.text.len() >= 65533;
+                    thought_offset += update.thought.len();
                     let _ = this.update(cx, |s, cx| {
                         if !s.is_current_session(&key)
                             || s.data.background.as_ref() != Some(&active)
@@ -268,6 +290,7 @@ impl Desk {
                         if let Some(question) = update.question {
                             s.question = question;
                             s.partial.clear();
+                            s.report = report::Report::default();
                             s.report_id = active.request_id();
                             s.set_reply(cx.new(|cx| TextViewState::markdown("", cx)), cx);
                             s.turn_bar = view::TurnBar::start(false);
@@ -275,11 +298,35 @@ impl Desk {
                             s.start_reply(true);
                             cx.notify();
                         }
+                        let mut changed = false;
+                        if !update.thought.is_empty() {
+                            s.reading.live_summary.push_str(&update.thought);
+                            changed = true;
+                        }
+                        if let Some(title) = update.title {
+                            s.data.set_title(&key.1, &title, &s.question);
+                            s.sync_active_workspace_summary();
+                            s.notify_header(cx);
+                            s.notify_sidebar(cx);
+                        }
+                        for tool in update.tools {
+                            let state = match tool.state {
+                                1 => report::State::Done,
+                                2 => report::State::Failed,
+                                3 => report::State::Unconfirmed,
+                                _ => report::State::Running,
+                            };
+                            s.report.merge(tool.id, tool.label, state, tool.files);
+                            changed = true;
+                        }
                         if !update.text.is_empty() {
                             s.turn_bar.last_delta = Some(Instant::now());
                             if s.append_reply(&update.text, cx) {
-                                s.notify_stream_progress(false, cx);
+                                changed = true;
                             }
+                        }
+                        if changed {
+                            s.notify_stream_progress(false, cx);
                         }
                         // Never resurrect a prompt dispatched while this read was in flight.
                         if shown == s.remote_card() && shown != update.current {
@@ -442,25 +489,34 @@ impl Desk {
             cx.notify();
             return;
         }
-        if self.job.is_some() || !self.data.queued.is_empty() {
-            if self.attachment.is_some() {
-                self.notice = Some("带附件的任务请在队列清空后发送。".into());
-                cx.notify();
-                return;
-            }
-            self.edit_queue(Some(input), window, cx);
+        if self.job.is_some() || self.has_queued() {
+            let attachment = self.attachment.clone();
+            self.enqueue_draft(input, attachment, window, cx);
             return;
         }
-        self.launch(input, None, cx);
+        let attachment = self.attachment.clone();
+        self.launch_with_attachments(input, None, attachment, cx);
         if self.job.is_some() {
             self.input.update(cx, |i, cx| i.set_value("", window, cx));
             self.save_text(String::new(), cx);
         }
     }
     pub(crate) fn launch(&mut self, input: String, queued: Option<String>, cx: &mut Context<Self>) {
+        let attachment = queued.is_none().then(|| self.attachment.clone()).flatten();
+        self.launch_with_attachments(input, queued, attachment, cx);
+    }
+
+    pub(crate) fn launch_with_attachments(
+        &mut self,
+        input: String,
+        queued: Option<String>,
+        attachment: Option<crate::attachment::Attachments>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ws) = self.workspace.as_ref() else {
             return;
         };
+        let ws_root = ws.root.clone();
         let Some(profile) = self.profile() else {
             self.notice = Some("找不到此会话的智能体，请检查智能体配置。".into());
             cx.notify();
@@ -492,18 +548,35 @@ impl Desk {
             input.clone(),
         );
         if let Err(e) = request
-            .apply_project(crate::project_env::for_session(cx, &ws.root, &self.selected).as_ref())
+            .apply_project(crate::project_env::for_session(cx, &ws_root, &self.selected).as_ref())
         {
             self.notice = Some(e.to_string());
             cx.notify();
             return;
         }
+        self.freeze_inherited_settings(cx);
         if let Some(launch) = &mut request.acp {
             launch.auto = self.auto_once(cx);
             launch.selection = self.agents.choices.clone();
         }
         if queued.is_none() {
-            request.attachment = self.attachment.clone();
+            request.attachment = attachment;
+            if let Some(media) = &request.attachment {
+                cx.update_default_global::<crate::media_cache::Thumbnails, _>(|thumbs, _| {
+                    for item in &media.0 {
+                        if let Some(preview) = item.preview.clone() {
+                            thumbs.put(item.snapshot.info().sha256.clone(), preview);
+                        }
+                    }
+                });
+                let cache_db = self.db.clone();
+                let batch = media.clone();
+                let pinned = self.queue.pinned_hashes();
+                cx.background_spawn(async move {
+                    crate::media_cache::store_batch(&cache_db, &batch, &pinned);
+                })
+                .detach();
+            }
         }
         request.plan = self.agents.plan;
         request.write = self.agent_write;
@@ -519,7 +592,7 @@ impl Desk {
         let pool = cx.try_global::<AgentPool>().map(|p| p.0.clone());
         let warm = pool.as_ref().is_some_and(|p| p.has_warm(&request.key));
         let Ok(locks) = worker::reserve(&request) else {
-            self.notice = Some("无法锁定会话或写入目录，请检查其他窗口和后台任务。".into());
+            self.notice = Some("当前会话已在其他窗口或后台运行，请稍后核对。".into());
             self.reload_silent(false, cx);
             cx.notify();
             return;
@@ -539,7 +612,7 @@ impl Desk {
                 }
                 Ok(pair) => pair,
             };
-        let session_key = (ws.root.clone(), self.selected.clone());
+        let session_key = (ws_root, self.selected.clone());
         self.queue.steering = false;
         self.job = Some(job);
         self.reading.live_summary.clear();
@@ -552,6 +625,7 @@ impl Desk {
         }
         self.turn_bar = view::TurnBar::start(direct_text);
         self.question = question;
+        self.record_session_sent(&session_key.0, &session_key.1, &self.question.clone(), cx);
         let task_serial = self.track(cx);
         self.task_serial = task_serial;
         self.report = report::Report::default();
@@ -607,6 +681,17 @@ impl Desk {
                     })
                     .is_err()
                 {
+                    let handled = cx.update(|cx| {
+                        if crate::background_host::BackgroundHost::pump(&session_key, cx) {
+                            frame.take();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if handled {
+                        continue;
+                    }
                     // Keep the workspace reserved until the cancelled worker has drained.
                     while events.recv().await.is_some() {}
                     break;
@@ -632,10 +717,16 @@ impl Desk {
                 .is_err()
             {
                 cx.update(|cx| {
-                    if let Some(serial) = task_serial {
-                        view::Tasks::stop_tracking_task(serial, cx);
-                    } else {
-                        view::Tasks::stop_tracking(owner, cx);
+                    if !crate::background_host::BackgroundHost::finish(
+                        &session_key,
+                        task_serial,
+                        cx,
+                    ) {
+                        if let Some(serial) = task_serial {
+                            view::Tasks::stop_tracking_task(serial, cx);
+                        } else {
+                            view::Tasks::stop_tracking(owner, cx);
+                        }
                     }
                 });
             }
@@ -657,10 +748,14 @@ impl Desk {
         if self.is_current_session(key) {
             return self.apply_progress_slice(bounded, cx);
         }
+        let auto_approve = self
+            .sessions
+            .get(key)
+            .is_some_and(|parked| self.auto_once_for_parked(key, parked, cx));
         let Some(parked) = self.sessions.get_mut(key) else {
             return false;
         };
-        drain_parked_progress(parked, &key.1, bounded, cx)
+        drain_parked_progress(parked, &key.1, bounded, auto_approve, cx)
     }
 
     pub(crate) fn apply_progress_slice(&mut self, bounded: bool, cx: &mut Context<Self>) -> bool {
@@ -731,8 +826,16 @@ impl Desk {
             self.form = Some(view::FormView::new(form));
         }
         if let Some(a) = update.approval {
-            view::Tasks::alert(self.task_serial, agent::Phase::WaitingForApproval, cx);
-            self.agents.approval = Some(a);
+            if !self.native()
+                && self.auto_once(cx)
+                && let Some(action) = view::client_auto_approve_action(&a)
+            {
+                let _ = a.respond.send(a.allow);
+                self.status = format!("已自动同意本次 · {action}");
+            } else {
+                view::Tasks::alert(self.task_serial, agent::Phase::WaitingForApproval, cx);
+                self.agents.approval = Some(a);
+            }
         }
         if let Some(c) = update.controls {
             self.agents.draft_options = Default::default();
@@ -753,12 +856,54 @@ impl Desk {
             self.turn_bar.last_delta = Some(Instant::now());
             reveal_needs_timeline = self.append_reply(&update.text, cx);
         }
+        self.maybe_save_live_checkpoint(cx);
         if claimed_changed {
             cx.notify();
         } else if non_text_changed || reveal_needs_timeline || update.text.is_empty() {
             self.notify_stream_progress(controls_changed, cx);
         }
         more
+    }
+
+    fn maybe_save_live_checkpoint(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = &self.workspace else { return };
+        if self.report_id.is_empty() {
+            return;
+        }
+        let completed_tools = self
+            .report
+            .steps
+            .iter()
+            .filter(|s| s.state == report::State::Done)
+            .count()
+            + self.report.omitted;
+        let cur_len = self.partial.len() + self.reading.live_summary.len() + completed_tools;
+        if cur_len == 0 || cur_len == self.last_checkpoint_len {
+            return;
+        }
+        if self
+            .last_checkpoint
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+        {
+            return;
+        }
+        self.last_checkpoint = Some(Instant::now());
+        self.last_checkpoint_len = cur_len;
+        let db = self.db.clone();
+        let root = ws.root.clone();
+        let topic = self.selected.clone();
+        let cp = crate::checkpoint::LiveCheckpoint {
+            request_id: self.report_id.clone(),
+            question: self.question.clone(),
+            partial: self.partial.clone(),
+            thought: self.reading.live_summary.clone(),
+            completed_tools,
+            updated_ms: store::now_ms(),
+        };
+        cx.background_spawn(async move {
+            crate::checkpoint::save(&db, &root, &topic, cp);
+        })
+        .detach();
     }
 
     pub(crate) fn finish_turn_for(
@@ -771,13 +916,17 @@ impl Desk {
             self.finish_turn(serial, cx);
             return;
         }
+        let auto_approve = self
+            .sessions
+            .get(key)
+            .is_some_and(|parked| self.auto_once_for_parked(key, parked, cx));
         let Some(parked) = self.sessions.get_mut(key) else {
             if let Some(serial) = serial {
                 view::Tasks::stop_tracking_task(serial, cx);
             }
             return;
         };
-        let _ = drain_parked_progress(parked, &key.1, false, cx);
+        let _ = drain_parked_progress(parked, &key.1, false, auto_approve, cx);
         let Some(job) = parked.job.take() else {
             return;
         };
@@ -785,7 +934,8 @@ impl Desk {
         parked.cancelling = false;
         parked.report.finish();
         parked.status.clear();
-        parked.turn_bar.phase = Some(job.observer().snapshot());
+        let phase = job.observer().snapshot();
+        parked.turn_bar.phase = Some(phase);
         let result = job.finish();
         if let Some(serial) = serial {
             view::Tasks::stop_tracking_task(serial, cx);
@@ -793,13 +943,32 @@ impl Desk {
             view::Tasks::stop_tracking(self.window, cx);
         }
         let completed = result.is_ok();
+        let failed = result.is_err();
         parked.form = None;
         parked.agent.approval = None;
         parked.notice = result.err().or_else(|| parked.agent.stop_note.take());
         parked.queue.paused = true;
         parked.dirty_db = true;
         if completed {
+            let db = self.db.clone();
+            let k = key.clone();
+            let req = parked.report_id.clone();
+            if !req.is_empty() {
+                cx.background_spawn(async move {
+                    crate::checkpoint::clear(&db, &k.0, &k.1, Some(&req));
+                })
+                .detach();
+            }
             parked.pending_completed_reload = true;
+        }
+        if !self.is_viewed_in_other_window(&key.0, &key.1, cx)
+            && let Some(kind) = crate::unread_kind_for_phase(phase, failed)
+        {
+            cx.update_global::<Library, _>(|lib, _| {
+                lib.mark_unread(&key.0, &key.1, kind, &self.db);
+            });
+        }
+        if completed {
             self.reload_parked_after_finish(key.clone(), cx);
         }
         self.sessions.evict_idle_overflow();
@@ -824,21 +993,37 @@ impl Desk {
             view::Tasks::stop_tracking(self.window, cx);
         }
         let completed = result.is_ok();
+        if completed
+            && let Some(ws) = &self.workspace
+            && !self.report_id.is_empty()
+        {
+            let db = self.db.clone();
+            let root = ws.root.clone();
+            let topic = self.selected.clone();
+            let req = self.report_id.clone();
+            cx.background_spawn(async move {
+                crate::checkpoint::clear(&db, &root, &topic, Some(&req));
+            })
+            .detach();
+        }
+        self.last_checkpoint = None;
+        self.last_checkpoint_len = 0;
         self.form = None;
         self.agents.approval = None;
         self.notice = result.err().or_else(|| self.agents.stop_note.take());
         if !completed || self.notice.is_some() {
-            self.queue.paused = true;
+            self.queue.pause_all();
         }
         self.finish_or_drain_reply(completed, cx);
         cx.notify();
     }
 }
 
-fn drain_parked_progress(
+pub(crate) fn drain_parked_progress(
     parked: &mut view::ParkedSession,
     topic: &str,
     bounded: bool,
+    auto_approve: bool,
     cx: &mut App,
 ) -> bool {
     if parked.job.is_none() {
@@ -875,8 +1060,13 @@ fn drain_parked_progress(
         parked.form = Some(view::FormView::new(form));
     }
     if let Some(a) = update.approval {
-        view::Tasks::alert(parked.task_serial, agent::Phase::WaitingForApproval, cx);
-        parked.agent.approval = Some(a);
+        if auto_approve && let Some(action) = view::client_auto_approve_action(&a) {
+            let _ = a.respond.send(a.allow);
+            parked.status = format!("已自动同意本次 · {action}");
+        } else {
+            view::Tasks::alert(parked.task_serial, agent::Phase::WaitingForApproval, cx);
+            parked.agent.approval = Some(a);
+        }
     }
     if let Some(c) = update.controls {
         parked.agent.draft_options = Default::default();

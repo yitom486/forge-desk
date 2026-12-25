@@ -348,6 +348,24 @@ impl Desk {
                 }),
             );
         }
+        let local = self.write;
+        let owner = desk.downgrade();
+        let target = key.clone();
+        menu = menu.separator().item(
+            PopupMenuItem::new("允许本地写入（编辑器与 Git）")
+                .checked(local)
+                .disabled(self.composer_blocked() || self.job.is_some())
+                .on_click(move |_, _, cx| {
+                    let _ = owner.update(cx, |s, cx| {
+                        if s.is_current_session(&target) && !s.composer_blocked() && s.job.is_none()
+                        {
+                            s.write = !local;
+                            s.confirm_commit = None;
+                            cx.notify();
+                        }
+                    });
+                }),
+        );
         menu
     }
 
@@ -396,7 +414,28 @@ impl Desk {
                             .child(label),
                     )
                     .when(matches!(pane, Pane::Files | Pane::Changes), |el| {
+                        let local = self.write;
                         el.child(
+                            Button::new("local-write-toggle")
+                                .small()
+                                .when(local, |b| b.outline())
+                                .when(!local, |b| b.ghost())
+                                .disabled(self.composer_blocked() || self.job.is_some())
+                                .label(if local {
+                                    "本地可写"
+                                } else {
+                                    "本地只读"
+                                })
+                                .tooltip("切换本地编辑器与 Git 写入权限（与 AI 对话审批独立）")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if !s.composer_blocked() && s.job.is_none() {
+                                        s.write = !s.write;
+                                        s.confirm_commit = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
                             Button::new("refresh-panel")
                                 .small()
                                 .ghost()

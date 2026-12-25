@@ -100,10 +100,6 @@ impl Desk {
                     s.notice = Some("草稿状态已变化，请重新添加。".into());
                     return;
                 }
-                if batch.0.len() > old && (s.job.is_some() || !s.data.queued.is_empty()) {
-                    s.notice = Some("媒体附件需等当前任务和队列完成后再添加。".into());
-                    return;
-                }
                 if !refs.is_empty() {
                     let value = s.input.read(cx).value();
                     let space = if value.is_empty() || value.ends_with(char::is_whitespace) {

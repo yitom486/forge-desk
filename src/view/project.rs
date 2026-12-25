@@ -207,6 +207,17 @@ impl Project {
         cx.notify();
     }
 
+    fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(index) = self.buffers.iter().position(|b| b.dirty(cx)) {
+            self.select_tab(index, cx);
+            self.message = "有未保存的编辑，请保存或放弃修改后再关闭。".into();
+            cx.notify();
+            false
+        } else {
+            true
+        }
+    }
+
     fn open(
         root: PathBuf,
         desk: &Desk,
@@ -224,17 +235,8 @@ impl Project {
             cx.new(|cx| {
                 let weak = cx.weak_entity();
                 w.on_window_should_close(cx, move |_, cx| {
-                    weak.update(cx, |this: &mut Self, cx| {
-                        if let Some(index) = this.buffers.iter().position(|b| b.dirty(cx)) {
-                            this.select_tab(index, cx);
-                            this.message = "有未保存的编辑，请保存或放弃修改后再关闭。".into();
-                            cx.notify();
-                            false
-                        } else {
-                            true
-                        }
-                    })
-                    .unwrap_or(true)
+                    weak.update(cx, |this: &mut Self, cx| this.can_close(cx))
+                        .unwrap_or(true)
                 });
                 let filter = cx.new(|cx| InputState::new(w, cx).placeholder("文件名或路径:行号"));
                 cx.subscribe_in(&filter, w, |s: &mut Self, _, event: &InputEvent, w, cx| {
@@ -405,8 +407,10 @@ impl Project {
         }
     }
     fn load(&mut self, path: PathBuf, discard: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if reader::Format::detect(&path) == Some(reader::Format::Pdf) {
-            reader::Reader::window(self.root.clone(), path, reader::Format::Pdf, 0, cx);
+        if let Some(format @ (reader::Format::Pdf | reader::Format::Image)) =
+            reader::Format::detect(&path)
+        {
+            reader::Reader::window(self.root.clone(), path, format, 0, cx);
             return;
         }
         let existing = self.buffers.iter().position(|b| b.file.path == path);
@@ -698,8 +702,23 @@ impl Render for Project {
         let browser = file_tree(&self.tree, move |path, w, cx| {
             let _ = owner.update(cx, |s, cx| s.load_location((path, None), w, cx));
         });
-        h_flex()
-            .size_full()
+        let close_owner = cx.weak_entity();
+        let titlebar = crate::view::client_titlebar(
+            format!("ForgeDesk · 项目文件 · {name}"),
+            w,
+            Some(Box::new(move |_, w, cx| {
+                let allowed = close_owner
+                    .update(cx, |this: &mut Self, cx| this.can_close(cx))
+                    .unwrap_or(true);
+                if allowed {
+                    w.remove_window();
+                }
+            })),
+        );
+        let body = h_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .child(crate::view::wheel::listener(w, cx))
             .bg(rgb(palette().background))
             .text_color(rgb(palette().text))
@@ -986,7 +1005,12 @@ impl Render for Project {
                                 .child(self.message.clone()),
                         )
                     }),
-            )
+            );
+        v_flex()
+            .size_full()
+            .bg(rgb(palette().background))
+            .when_some(titlebar, |el, bar| el.child(bar))
+            .child(body)
     }
 }
 

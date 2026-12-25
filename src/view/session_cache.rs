@@ -68,7 +68,8 @@ impl ParkedSession {
         self.agent.agent_write = false;
         self.agent.write = false;
         self.agent.ask = false;
-        self.queue.paused = true;
+        self.queue.pause_all();
+        self.queue.interrupt = Default::default();
         // Packing callbacks belong to the old window. The hot data is still intact.
         if matches!(self.cold_pack, Storage::Packing) {
             self.cold_pack = Storage::Hot;
@@ -85,6 +86,8 @@ impl ParkedSession {
             || self.agent.approval.is_some()
             || self.queue.editing
             || self.queue.steering
+            || !self.queue.local.is_empty()
+            || !self.queue.interrupt.is_none()
             || self.cancelling
     }
 
@@ -168,8 +171,8 @@ impl ParkedSession {
             &self.question,
             &self.partial,
         );
-        if !self.data.queued.is_empty() {
-            self.queue.paused = true;
+        if !self.data.queued.is_empty() || !self.queue.local.is_empty() {
+            self.queue.pause_all();
         }
         self.dirty_db = false;
         self.pending_completed_reload = false;
@@ -491,6 +494,10 @@ impl SessionCache {
 
     pub(super) fn can_receive(&self, key: &SessionKey) -> bool {
         self.entries.get(key).is_none_or(|s| !s.is_pinned())
+    }
+
+    pub(crate) fn get(&self, key: &SessionKey) -> Option<&ParkedSession> {
+        self.entries.get(key)
     }
 
     pub(crate) fn get_mut(&mut self, key: &SessionKey) -> Option<&mut ParkedSession> {

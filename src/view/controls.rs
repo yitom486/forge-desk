@@ -63,6 +63,13 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
+    pub(super) fn from_saved(selection: Selection, list: Vec<Model>) -> Self {
+        Self {
+            list: Arc::new(list),
+            selection: Some(selection),
+        }
+    }
+
     fn current(&self) -> Option<&Model> {
         let id = &self.selection.as_ref()?.model;
         self.list.iter().find(|m| m.model == *id)
@@ -297,25 +304,32 @@ impl Desk {
             .and_then(|p| p.program.clone())
             .zip(self.workspace.as_ref())
             .map(|(program, ws)| {
+                let saved_native = |(selected, models): &(Selection, Vec<Model>)| {
+                    models
+                        .iter()
+                        .any(|m| {
+                            m.model == selected.model
+                                && selected
+                                    .effort
+                                    .as_ref()
+                                    .is_none_or(|e| m.efforts.contains(e))
+                        })
+                        .then(|| Catalog {
+                            selection: Some(selected.clone()),
+                            list: Arc::new(models.clone()),
+                        })
+                };
                 let saved = self
                     .session_models
                     .get(&(ws.root.clone(), self.selected.clone()))
                     .cloned()
+                    .or_else(|| saved_native(self.saved_settings(cx)?.native.as_ref()?))
                     .or_else(|| {
-                        let (selected, models) = self.saved_settings(cx)?.native.as_ref()?;
-                        models
-                            .iter()
-                            .any(|m| {
-                                m.model == selected.model
-                                    && selected
-                                        .effort
-                                        .as_ref()
-                                        .is_none_or(|e| m.efforts.contains(e))
+                        (self.data.total_turns == 0)
+                            .then(|| {
+                                saved_native(self.agent_default_settings(cx)?.native.as_ref()?)
                             })
-                            .then(|| Catalog {
-                                selection: Some(selected.clone()),
-                                list: Arc::new(models.clone()),
-                            })
+                            .flatten()
                     })
                     .unwrap_or_default();
                 Models::build(program, ws.root.clone(), saved, w, cx)
@@ -343,7 +357,12 @@ impl Desk {
             .selection
             .clone()
             .map(|choice| (choice, catalog.list.as_ref().clone()));
-        self.edit_settings(cx, |saved| saved.native = native);
+        let default_native = native.clone();
+        self.edit_settings_with_defaults(
+            cx,
+            |saved| saved.native = native,
+            Some(|defaults: &mut crate::session_settings::Saved| defaults.native = default_native),
+        );
     }
 
     pub(crate) fn model_selection(&self, cx: &App) -> Option<Selection> {
@@ -503,15 +522,15 @@ impl Desk {
     ) -> impl IntoElement {
         let native = self.native();
         let write = self.agent_write;
-        let local = self.write;
         use crate::session_settings::ApprovalMode;
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Permission {
-            Sandbox(bool),
-            Acp(ApprovalMode),
+            Codex { write: bool, ask: bool },
+            Acp { auto: bool },
         }
-        use Permission::{Acp, Sandbox};
+        use Permission::{Acp, Codex};
         let policy = self.approval_mode(cx);
+        let auto_active = policy != ApprovalMode::Ask;
         let scope = self.settings_key(cx);
         let ask = self.agents.ask;
         let owner = cx.weak_entity();
@@ -523,13 +542,10 @@ impl Desk {
                 (true, false) => "工作区可写",
                 (false, false) => "只读",
             }
+        } else if auto_active {
+            "自动单次"
         } else {
-            match policy {
-                ApprovalMode::Ask => "逐次询问",
-                ApprovalMode::Temporary => "自动单次",
-                ApprovalMode::Remember if compact => "自动单次",
-                ApprovalMode::Remember => "自动单次 · 已记住",
-            }
+            "逐次询问"
         };
         Button::new("permissions")
             .small()
@@ -544,93 +560,92 @@ impl Desk {
             })
             .label(title)
             .child(icon(I::ChevronDown, palette().muted, 12.))
-            .tooltip(if local {
-                "本地编辑器与 Git 可写"
+            .tooltip(if native {
+                "Codex 沙箱与额外权限策略"
             } else {
-                "本地编辑器与 Git 只读"
+                "本会话工具审批策略（提问、表单与安全警告仍会人工确认，永不自动授予永久权限）"
             })
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
                 menu = menu.label(if native {
-                    "Codex 沙箱"
+                    "Codex 权限模式（自动记住）"
                 } else {
-                    "ACP 使用本机权限，仅审批主动请求"
+                    "审批策略（自动记住并沿用至新会话）"
                 });
                 let items: &[(&str, Permission)] = if native {
-                    &[("只读", Sandbox(false)), ("工作区可写", Sandbox(true))]
+                    &[
+                        (
+                            "只读",
+                            Codex {
+                                write: false,
+                                ask: false,
+                            },
+                        ),
+                        (
+                            "工作区可写 · 自动放行",
+                            Codex {
+                                write: true,
+                                ask: false,
+                            },
+                        ),
+                        (
+                            "工作区可写 · 按需询问",
+                            Codex {
+                                write: true,
+                                ask: true,
+                            },
+                        ),
+                    ]
                 } else {
                     &[
-                        ("逐次询问", Acp(ApprovalMode::Ask)),
-                        ("自动单次 · 临时", Acp(ApprovalMode::Temporary)),
-                        ("自动单次并记住此会话", Acp(ApprovalMode::Remember)),
+                        ("逐次询问", Acp { auto: false }),
+                        ("自动单次", Acp { auto: true }),
                     ]
                 };
-                let selected = if native { Sandbox(write) } else { Acp(policy) };
+                let selected = if native {
+                    Codex { write, ask }
+                } else {
+                    Acp { auto: auto_active }
+                };
                 for &(name, mode) in items {
                     let desk = owner.clone();
                     let target = session.clone();
                     let scope = scope.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(name)
-                            .checked(selected == mode)
-                            .disabled(mode == Acp(ApprovalMode::Remember) && scope.is_none())
-                            .on_click(move |_, _, cx| {
-                                let _ = desk.update(cx, |s, cx| {
-                                    if s.selected != target
-                                        || s.settings_key(cx) != scope
-                                        || s.composer_blocked()
-                                        || s.job.is_some()
-                                        || s.native() != native
-                                    {
-                                        return;
-                                    }
-                                    match mode {
-                                        Acp(mode) => s.set_approval_mode(mode, cx),
-                                        Sandbox(enabled) => s.agent_write = enabled,
-                                    }
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                if native {
-                    menu = menu.separator().label("额外权限 · 命令和文件变更");
-                    for (enabled, label) in [(false, "不申请"), (true, "按需询问 · 仅允许本次")]
-                    {
-                        let desk = owner.clone();
-                        let target = session.clone();
-                        menu =
-                            menu.item(PopupMenuItem::new(label).checked(ask == enabled).on_click(
-                                move |_, _, cx| {
-                                    let _ = desk.update(cx, |s, cx| {
-                                        if s.selected == target
-                                            && !s.composer_blocked()
-                                            && s.job.is_none()
-                                            && s.native()
-                                        {
-                                            s.agents.ask = enabled;
-                                            cx.notify();
-                                        }
-                                    });
-                                },
-                            ));
-                    }
-                }
-                let desk = owner.clone();
-                let target = session.clone();
-                menu.separator()
-                    .label("本地工具 · 新打开的编辑器和 Git")
-                    .item(PopupMenuItem::new("允许本地写入").checked(local).on_click(
+                    menu = menu.item(PopupMenuItem::new(name).checked(selected == mode).on_click(
                         move |_, _, cx| {
                             let _ = desk.update(cx, |s, cx| {
-                                if s.selected == target && !s.composer_blocked() && s.job.is_none()
+                                if s.selected != target
+                                    || s.settings_key(cx) != scope
+                                    || s.composer_blocked()
+                                    || s.native() != native
                                 {
-                                    s.write = !local;
-                                    s.confirm_commit = None;
-                                    cx.notify();
+                                    return;
                                 }
+                                match mode {
+                                    Acp { auto } => {
+                                        let next = if !auto {
+                                            ApprovalMode::Ask
+                                        } else if scope.is_some() {
+                                            ApprovalMode::Remember
+                                        } else {
+                                            ApprovalMode::Temporary
+                                        };
+                                        s.set_approval_mode(next, cx);
+                                    }
+                                    Codex { write, ask } => {
+                                        if s.job.is_some() {
+                                            return;
+                                        }
+                                        s.agent_write = write;
+                                        s.agents.ask = ask;
+                                        s.persist_native_policy(cx);
+                                    }
+                                }
+                                cx.notify();
                             });
                         },
-                    ))
+                    ));
+                }
+                menu
             })
     }
 }
@@ -738,6 +753,10 @@ mod tests {
                                 .all(|b| b.size.width == px(46.) && b.size.height >= px(50.)),
                         "caption overlaps at {width}: more={more:?}, min={min:?}, close={close:?}"
                     );
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    assert!(w.try_find("close").is_none());
                 }
                 for id in ["terminal", "tools", "changes", "files"] {
                     assert!(w.try_find(id).is_none());
@@ -1007,6 +1026,68 @@ mod tests {
                 );
                 assert!(!s.auto_once(cx));
             });
+        })
+        .unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", feature = "ui-tests"))]
+    #[gpui_kit::test]
+    fn linux_client_decorations_render_non_overlapping_window_controls(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::{Desk, Library, Preferences, view::Tasks};
+        use gpui_kit::{
+            AppContext, Decorations, Tiling, base::Root, px, size, test::TestWindowExt,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sessions.sqlite");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Library::load(&db));
+            cx.set_global(Preferences::load(&db));
+            cx.set_global(Tasks::default());
+        });
+        let mut desk = None;
+        let handle = cx.open_window(size(px(1080.), px(720.)), |w, cx| {
+            let view = cx.new(|cx| Desk::new(db.clone(), Some(tmp.path().to_owned()), w, cx));
+            desk = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        cx.run_until_parked();
+        let desk = desk.unwrap();
+        cx.simulate_window_decorations_change(
+            handle.into(),
+            Decorations::Client {
+                tiling: Tiling::default(),
+            },
+        );
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                s.data.sessions = vec![(
+                    s.selected.clone(),
+                    "一个非常长的会话标题测试在Wayland客户端装饰下是否会挤掉三大键".repeat(4),
+                )];
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let title = w.find("session-title").bounds();
+            let more = w.find("session-actions").bounds();
+            let min = w.find("minimize").bounds();
+            let max = w.find("maximize").bounds();
+            let close = w.find("close").bounds();
+            assert!(
+                title.size.width >= px(80.)
+                    && title.right() <= more.left()
+                    && more.right() <= min.left()
+                    && min.right() <= max.left()
+                    && max.right() <= close.left()
+                    && close.right() <= px(1080.)
+                    && [min, max, close]
+                        .iter()
+                        .all(|b| b.size.width >= px(32.) && b.size.height >= px(50.)),
+                "linux csd caption layout invalid: title={title:?}, more={more:?}, min={min:?}, max={max:?}, close={close:?}"
+            );
         })
         .unwrap();
     }

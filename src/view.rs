@@ -6,12 +6,13 @@ use layout::PanelSize;
 mod reader;
 pub(crate) use dock::Dock;
 mod approval;
+pub(crate) use approval::client_auto_approve_action;
 mod form;
 pub(crate) mod syntax;
 pub(crate) use agents::{Agents, Panel};
 pub(crate) use form::FormView;
 mod queue;
-pub(crate) use queue::Queue;
+pub(crate) use queue::{CachedMediaItem, Queue};
 mod mentions;
 pub(crate) use mentions::Mentions;
 mod panes;
@@ -41,6 +42,8 @@ mod activity;
 pub(crate) use activity::ToolView;
 mod cold_pack;
 mod composer;
+mod receipt;
+pub(crate) use receipt::PendingAction;
 mod turn_bar;
 pub(crate) use turn_bar::TurnBar;
 mod controls;
@@ -89,6 +92,73 @@ fn logo() -> Div {
 
 #[cfg(windows)]
 const CAPTION_WIDTH: f32 = 46.;
+
+#[cfg(target_os = "linux")]
+fn linux_caption_widths(window: &Window, cx: &App) -> (Pixels, Pixels) {
+    if !matches!(window.window_decorations(), Decorations::Client { .. }) {
+        return (px(0.), px(0.));
+    }
+    let controls = window.window_controls();
+    let layout = cx
+        .button_layout()
+        .unwrap_or_else(WindowButtonLayout::linux_default);
+    let count = |buttons: [Option<WindowButton>; gpui::MAX_BUTTONS_PER_SIDE]| {
+        buttons
+            .into_iter()
+            .flatten()
+            .filter(|b| match b {
+                WindowButton::Minimize => controls.minimize,
+                WindowButton::Maximize => controls.maximize,
+                WindowButton::Close => true,
+            })
+            .count() as f32
+    };
+    let unit = f32::from(gpui_kit::component::TITLE_BAR_HEIGHT);
+    (
+        px(count(layout.left) * unit),
+        px(count(layout.right) * unit),
+    )
+}
+
+pub(crate) type CloseHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn client_titlebar(
+    title: impl Into<SharedString>,
+    window: &Window,
+    on_close: Option<CloseHandler>,
+) -> Option<gpui_kit::component::TitleBar> {
+    if !matches!(window.window_decorations(), Decorations::Client { .. }) {
+        return None;
+    }
+    let mut bar = gpui_kit::component::TitleBar::new()
+        .h(px(36.))
+        .bg(rgb(palette().sidebar))
+        .border_color(rgb(palette().border))
+        .text_color(rgb(palette().text))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(13.))
+                .text_color(rgb(palette().muted))
+                .truncate()
+                .child(title.into()),
+        );
+    if let Some(on_close) = on_close {
+        bar = bar.on_close_window(move |ev, w, cx| on_close(ev, w, cx));
+    }
+    Some(bar)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn client_titlebar(
+    _title: impl Into<SharedString>,
+    _window: &Window,
+    _on_close: Option<CloseHandler>,
+) -> Option<Div> {
+    None
+}
 
 // gpui-component's bundled caption has a fixed 34 px width per control.
 // Preserve native Snap hit zones. GPUI's Windows backend resolves WM_NCHITTEST
@@ -421,21 +491,29 @@ impl Desk {
                     .map(|s| s.chars().take(60).collect())
             })
             .unwrap_or_else(|| "新会话".into());
-        // Balance both sides of the title, including the native caption on Windows.
+        // Balance both sides of the title, including client-side window controls
+        // on Windows and CSD Linux compositors (e.g. GNOME Wayland).
         let side = px(222.);
         #[cfg(windows)]
-        let caption = {
+        let (left_caption, right_caption) = {
             let controls = window.window_controls();
-            px(CAPTION_WIDTH * (1 + controls.minimize as u8 + controls.maximize as u8) as f32)
+            (
+                px(0.),
+                px(CAPTION_WIDTH * (1 + controls.minimize as u8 + controls.maximize as u8) as f32),
+            )
         };
-        #[cfg(not(windows))]
-        let caption = px(0.);
+        #[cfg(target_os = "linux")]
+        let (left_caption, right_caption) = linux_caption_widths(window, cx);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let (left_caption, right_caption) = (px(0.), px(0.));
+        #[cfg(target_os = "linux")]
+        let linux_csd = matches!(window.window_decorations(), Decorations::Client { .. });
         let bar = h_flex()
             .size_full()
             .min_w_0()
             .child(
                 h_flex()
-                    .w(side)
+                    .w((side - left_caption).max(px(120.)))
                     .flex_shrink_0()
                     .pl_2()
                     .gap_1()
@@ -479,7 +557,7 @@ impl Desk {
             )
             .child(
                 h_flex()
-                    .w(side - caption)
+                    .w((side - right_caption).max(px(44.)))
                     .flex_shrink_0()
                     .justify_end()
                     .pr_2()
@@ -517,6 +595,39 @@ impl Desk {
                 )
                 .child(caption_controls(window, cx)),
         );
+        #[cfg(target_os = "linux")]
+        if linux_csd {
+            let close_owner = cx.weak_entity();
+            return frame.child(
+                gpui_kit::component::TitleBar::new()
+                    .h(px(51.))
+                    .pl_0()
+                    .bg(rgb(palette().background))
+                    .border_b_0()
+                    .text_color(rgb(palette().text))
+                    .on_close_window(move |_, w, cx| {
+                        let allowed = close_owner
+                            .update(cx, |desk, cx| desk.request_close(w, cx))
+                            .unwrap_or(true);
+                        if allowed {
+                            w.remove_window();
+                        }
+                    })
+                    // Keep the session title's intrinsic width out of the caption's
+                    // flex measurement so the window controls always reserve their space.
+                    .child(
+                        div()
+                            .relative()
+                            .h_full()
+                            .min_w_0()
+                            .flex_1()
+                            .on_mouse_down(MouseButton::Right, move |ev, w, _| {
+                                w.show_window_menu(ev.position);
+                            })
+                            .child(bar.absolute().inset_0()),
+                    ),
+            );
+        }
         #[cfg(not(windows))]
         frame.child(bar)
     }
@@ -569,7 +680,7 @@ pub(crate) fn windows<T: 'static>(cx: &App) -> impl Iterator<Item = (AnyWindowHa
     windows_except(cx, None)
 }
 
-fn windows_except<T: 'static>(
+pub(crate) fn windows_except<T: 'static>(
     cx: &App,
     exclude: Option<AnyWindowHandle>,
 ) -> impl Iterator<Item = (AnyWindowHandle, Entity<T>)> {

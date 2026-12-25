@@ -104,7 +104,7 @@ impl Explorer {
         .detach();
         cx.notify();
     }
-    fn open(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
         self.display(path, true, w, cx);
     }
     fn display(&mut self, path: PathBuf, preview: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -234,7 +234,10 @@ impl Render for Explorer {
                                 .child(path.display().to_string()),
                         )
                         .when(
-                            matches!(Format::detect(path), Some(Format::Markdown | Format::Html)),
+                            matches!(
+                                Format::detect(path),
+                                Some(Format::Markdown | Format::Html | Format::Svg)
+                            ),
                             |bar| {
                                 let preview = self.reader.is_none();
                                 let target = path.clone();

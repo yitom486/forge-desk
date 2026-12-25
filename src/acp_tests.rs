@@ -543,9 +543,9 @@ fn reopening_acp_history_populates_the_composer_without_sending(cx: &mut gpui_ki
     .unwrap();
     use crate::session_settings::{ApprovalMode, SessionSettings};
     for (down, active, after_reload) in [
-        (3, ApprovalMode::Remember, ApprovalMode::Remember),
-        (2, ApprovalMode::Temporary, ApprovalMode::Ask),
-        (3, ApprovalMode::Remember, ApprovalMode::Remember),
+        (2, ApprovalMode::Remember, ApprovalMode::Remember),
+        (1, ApprovalMode::Ask, ApprovalMode::Ask),
+        (2, ApprovalMode::Remember, ApprovalMode::Remember),
         (1, ApprovalMode::Ask, ApprovalMode::Ask),
     ] {
         cx.run_until_parked();
@@ -568,11 +568,160 @@ fn reopening_acp_history_populates_the_composer_without_sending(cx: &mut gpui_ki
         })
         .unwrap();
     }
+    // Temporary mode stays in-memory only and resets across reloads.
+    cx.update_window(handle.into(), |_, _, cx| {
+        desk.update(cx, |s, cx| {
+            s.set_approval_mode(ApprovalMode::Temporary, cx);
+            assert_eq!(s.approval_mode(cx), ApprovalMode::Temporary);
+        });
+        cx.set_global(SessionSettings::load(&db));
+        desk.update(cx, |s, cx| {
+            s.agents.auto = false;
+            assert_eq!(s.approval_mode(cx), ApprovalMode::Ask);
+        });
+    })
+    .unwrap();
     pool.0.shutdown_and_wait(std::time::Duration::from_secs(2));
     let log = fs::read_to_string(dir.path().join("events")).unwrap();
     assert_eq!(log.matches("session/prompt").count(), 1);
     assert_eq!(log.matches("session/load").count(), 1);
     assert_eq!(log.matches("session/new").count(), 1);
+}
+
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires both local test peers"]
+fn acp_agent_defaults_apply_to_new_sessions_and_preserve_mode(cx: &mut gpui_kit::TestAppContext) {
+    use crate::{
+        AgentPool, Desk, Library, Preferences,
+        agent::SessionPool,
+        interaction::{Choice, Role},
+        session_settings::{ApprovalMode, SessionSettings},
+        view::Tasks,
+    };
+    use gpui_kit::{AppContext, base::Root, px, size};
+
+    cx.executor().allow_parking();
+    for (fixture_mode, expected_role) in [("controls", Role::Model), ("legacy", Role::Mode)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let config = request(&root, "seed", "x", fixture_mode);
+        let db = root.join("sessions.sqlite");
+        let pool1 = AgentPool(SessionPool::new());
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Library::load(&db));
+            cx.set_global(Preferences::load(&db));
+            cx.set_global(Tasks::default());
+            cx.set_global(SessionSettings::load(&db));
+            cx.set_global(pool1.clone());
+        });
+        let program = config.program.clone();
+        let args = config.acp.unwrap().args;
+        let mut desk = None;
+        let handle = cx.open_window(size(px(1080.), px(720.)), |w, cx| {
+            let view = cx.new(|cx| {
+                let mut s = Desk::new(db.clone(), None, w, cx);
+                s.agents.all = crate::profiles::parse("{}").unwrap();
+                let profile = s
+                    .agents
+                    .all
+                    .iter_mut()
+                    .find(|p| p.id == "opencode")
+                    .unwrap();
+                profile.builtin = None;
+                profile.program = Some(program.clone());
+                profile.args = args.clone();
+                let topic1 = profile.topic();
+                s.open_workspace(&root, Some(topic1), w, cx);
+                s
+            });
+            desk = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        let desk = desk.unwrap();
+        cx.run_until_parked();
+
+        // Load initial controls on Session 1, then pick a non-default option and auto-approve.
+        cx.update_window(handle.into(), |_, _, cx| {
+            desk.update(cx, |s, cx| s.prepare_acp(cx));
+        })
+        .unwrap();
+        wait_for(|| {
+            cx.run_until_parked();
+            cx.update(|cx| !desk.read(cx).loading && !desk.read(cx).agents.draft_options.loading())
+        });
+        let mut picked = None;
+        cx.update_window(handle.into(), |_, _, cx| {
+            if let Some(err) = desk.read(cx).agents.draft_options.error() {
+                panic!("Session 1 ({fixture_mode}) prepare_acp failed: {err}");
+            }
+            desk.update(cx, |s, cx| {
+                picked = s
+                    .agents
+                    .controls
+                    .groups
+                    .iter()
+                    .filter(|g| g.role == expected_role)
+                    .find_map(|g| {
+                        g.values
+                            .iter()
+                            .find(|(_, _, active)| !*active)
+                            .map(|(_, v, _)| v.clone())
+                    });
+                let choice = picked.clone().expect("alternate option offered");
+                s.choose_acp(choice, cx);
+                s.set_approval_mode(ApprovalMode::Remember, cx);
+            });
+        })
+        .unwrap();
+        wait_for(|| {
+            cx.run_until_parked();
+            cx.update(|cx| !desk.read(cx).agents.draft_options.loading())
+        });
+
+        // Simulate a cold restart: shut down Session 1's warm pool, reload SessionSettings
+        // from disk, then open a brand-new Session 2 of the same agent.
+        pool1.0.shutdown_and_wait(std::time::Duration::from_secs(2));
+        let pool2 = AgentPool(SessionPool::new());
+        cx.update_window(handle.into(), |_, w, cx| {
+            cx.set_global(pool2.clone());
+            cx.set_global(SessionSettings::load(&db));
+            desk.update(cx, |s, cx| {
+                let topic2 = s.profile().unwrap().topic();
+                s.open_workspace(&root, Some(topic2), w, cx);
+                assert_eq!(s.approval_mode(cx), ApprovalMode::Remember);
+                s.prepare_acp(cx);
+            });
+        })
+        .unwrap();
+        wait_for(|| {
+            cx.run_until_parked();
+            cx.update(|cx| !desk.read(cx).loading && !desk.read(cx).agents.draft_options.loading())
+        });
+        cx.update_window(handle.into(), |_, _, cx| {
+            if let Some(err) = desk.read(cx).agents.draft_options.error() {
+                panic!("Session 2 ({fixture_mode}) prepare_acp failed: {err}");
+            }
+            let s = desk.read(cx);
+            assert_eq!(s.approval_mode(cx), ApprovalMode::Remember);
+            let choice: Choice = picked.clone().unwrap();
+            assert!(
+                s.agents.choices.contains(&choice),
+                "new session ({fixture_mode}) should inherit saved choice: {:?}",
+                s.agents.choices
+            );
+            assert!(
+                s.agents.controls.groups.iter().any(|g| g
+                    .values
+                    .iter()
+                    .any(|(_, v, active)| v == &choice && *active)),
+                "saved choice ({fixture_mode}) should be synced onto the warm session"
+            );
+        })
+        .unwrap();
+        pool2.0.shutdown_and_wait(std::time::Duration::from_secs(2));
+    }
 }
 
 #[cfg(feature = "ui-tests")]

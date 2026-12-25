@@ -18,15 +18,23 @@ impl Desk {
         Ok(())
     }
 
+    /// True when the user cannot edit the draft or attach files at all.
+    /// Drafting stays unlocked during active turns, approvals, queue edits and cancellation.
     pub(super) fn composer_blocked(&self) -> bool {
-        self.agents.approval.is_some()
-            || self.queue.steering
-            || self.queue.editing
-            || self.cancelling
-            || self.workspace.is_none()
+        self.workspace.is_none()
             || self.picking
             || self.data.pending
             || self.loading
+            || self.pending_action.is_resolving()
+    }
+
+    /// True when submitting/queueing/steering/reconfiguring is temporarily disabled.
+    pub(super) fn submit_blocked(&self) -> bool {
+        self.composer_blocked()
+            || self.agents.approval.is_some()
+            || self.queue.steering
+            || self.queue.editing
+            || self.cancelling
     }
 
     pub(super) fn show_turn_status(&self) -> bool {
@@ -47,7 +55,11 @@ impl Desk {
         let compact =
             self.active_pane().is_some() || window.viewport_size().width - left < px(838.);
         let busy = self.job.is_some();
-        let blocked = self.composer_blocked();
+        let draft_blocked = self.composer_blocked();
+        let blocked = self.submit_blocked();
+        let has_queued = self.has_queued();
+        let can_steer = self.profile().is_some_and(|p| p.steer)
+            && self.job.as_ref().is_some_and(|j| j.steering.is_some());
         let owner = cx.weak_entity();
         let setup = if busy || self.workspace.is_none() || self.data.pending {
             None
@@ -60,12 +72,63 @@ impl Desk {
             .gap_2()
             .py_3()
             .when(self.show_turn_status(), |el| el.child(self.turn_status(cx)))
-            .when(!blocked, |el| el.child(self.suggestions(cx)))
+            .when(!draft_blocked, |el| el.child(self.suggestions(cx)))
             .when_some(self.attachment.as_ref(), |el, m| {
                 el.child(self.attachment_row(m, cx))
             })
-            .when(!self.data.queued.is_empty(), |el| {
-                el.child(self.queue_bar(cx))
+            .when(has_queued, |el| el.child(self.queue_bar(cx)))
+            .when(self.queue.interrupt.is_send(), |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(palette().surface))
+                        .text_size(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(palette().accent))
+                                .child("已预约插队发送，等待当前轮次确认停止…"),
+                        )
+                        .child(
+                            Button::new("cancel-interrupt-send")
+                                .small()
+                                .ghost()
+                                .label("取消插队")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if let super::queue::PendingInterrupt::Send {
+                                        text,
+                                        attachments,
+                                    } = std::mem::take(&mut s.queue.interrupt)
+                                    {
+                                        if s.attachment.is_none() {
+                                            s.attachment = attachments;
+                                        }
+                                        let window = s.window;
+                                        let desk = cx.weak_entity();
+                                        cx.defer(move |cx| {
+                                            let _ = window.update(cx, |_, w, cx| {
+                                                let _ = desk.update(cx, |s, cx| {
+                                                    if s.input.read(cx).value().is_empty() {
+                                                        s.input.update(cx, |i, cx| {
+                                                            i.set_value(text.clone(), w, cx);
+                                                            i.focus(w, cx);
+                                                        });
+                                                        s.save_text(text, cx);
+                                                    }
+                                                });
+                                            });
+                                        });
+                                        s.notice = Some("已取消插队发送并恢复草稿。".into());
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
             })
             .when(self.agents.approval.is_some(), |el| {
                 el.child(self.permission_card(cx))
@@ -89,21 +152,7 @@ impl Desk {
                         .on_click(cx.listener(|s,_,_,cx|s.stop_background(cx)))))
             })
             .when(self.data.pending && self.data.background.is_none(), |el| {
-                el.child(
-                    h_flex().w_full().gap_2()
-                        .child(div().flex_1().min_w_0().text_color(rgb(palette().accent))
-                        .child("上次执行结果未确认，已暂停发送。请核对记录和文件变更。"))
-                        .child(Button::new("refresh-receipt").small().outline().icon(I::RefreshCw)
-                            .label("刷新回执").tooltip("重新读取本地会话状态，不向智能体发送请求")
-                            .disabled(self.loading || busy)
-                            .on_click(cx.listener(|s,_,_,cx|{
-                                if s.data.pending && !s.loading && s.job.is_none(){
-                                    s.queue.paused=true;
-                                    s.reload(false,cx);
-                                    cx.notify();
-                                }
-                            }))),
-                )
+                el.child(self.pending_banner(cx))
             })
             .child(
                 v_flex()
@@ -138,27 +187,22 @@ impl Desk {
                             .appearance(false)
                             .bordered(false)
                             .aria_label("编程任务")
-                            .disabled(blocked),
+                            .disabled(draft_blocked),
                     )
                     .child(
                         h_flex()
                             .flex_wrap()
                             .gap_1()
-                            .when(
-                                !busy && self.data.queued.is_empty(),
-                                |el| {
-                                    el.child(
-                                        Button::new("attach")
-                                            .small()
-                                            .ghost()
-                                            .icon(I::Plus)
-                                            .tooltip("粘贴或拖入图片、音频及工作区路径 · 最多 8 个媒体，共 4 MiB")
-                                            .disabled(blocked)
-                                            .on_click(
-                                                cx.listener(|s, _, w, cx| s.import(media::Import::Picker,w,cx)),
-                                            ),
-                                    )
-                                },
+                            .child(
+                                Button::new("attach")
+                                    .small()
+                                    .ghost()
+                                    .icon(I::Plus)
+                                    .tooltip("粘贴或拖入图片、音频及工作区路径 · 最多 8 个媒体，共 4 MiB")
+                                    .disabled(draft_blocked)
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.import(media::Import::Picker, w, cx)
+                                    })),
                             )
                             .when(!self.native() && setup.is_none(), |el| {
                                 el.children(self.acp_menus(busy || blocked, compact, cx)).child(
@@ -193,7 +237,13 @@ impl Desk {
                                     }
                                 })
                             })
-                            .child(self.permission_menu(busy || blocked || self.agents.draft_options.loading(), compact, cx))
+                            .child(self.permission_menu(
+                                (self.native() && busy)
+                                    || draft_blocked
+                                    || self.agents.draft_options.loading(),
+                                compact,
+                                cx,
+                            ))
                             .when(self.native(), |el| {
                                 el.child(
                                     Button::new("plan")
@@ -204,24 +254,33 @@ impl Desk {
                                         .tooltip("计划模式允许智能体提问，不改变权限")
                                         .on_click(cx.listener(|s, _, _, cx| {
                                             s.agents.plan = !s.agents.plan;
+                                            s.persist_native_policy(cx);
                                             cx.notify()
                                         })),
                                 )
                             })
                             .child(div().flex_1())
-                            .when(!busy && self.data.queued.is_empty() && self.attachment.is_none() && setup.is_none() && !self.data.pending,|el|{
-                                el.child(Button::new("send-background").small().ghost()
-                                    .when(compact, |b|b.icon(I::Play)).when(!compact,|b|b.label("后台发送"))
-                                    .tooltip("后台发送 · 关闭后仍继续，可重开会话查看输出、审批或回答问题。")
-                                    .disabled(blocked || self.agents.draft_options.loading() || self.reading.finish_after_drain.is_some())
-                                    .on_click(cx.listener(|s,_,w,cx|s.send_background(w,cx))))
+                            .when(!busy && !has_queued && setup.is_none() && !self.data.pending, |el| {
+                                el.child(
+                                    Button::new("send-background")
+                                        .small()
+                                        .ghost()
+                                        .icon(I::Play)
+                                        .tooltip("独立后台子进程运行 · 即使强杀主程序也继续（普通发送关窗后也会自动后台继续）")
+                                        .disabled(
+                                            blocked
+                                                || self.agents.draft_options.loading()
+                                                || self.reading.finish_after_drain.is_some(),
+                                        )
+                                        .on_click(cx.listener(|s, _, w, cx| s.send_background(w, cx))),
+                                )
                             })
                             .when(!busy, |el| {
                                 el.child(
                                     Button::new("send")
                                         .tooltip(if setup.is_some() {
                                             "选择会话智能体"
-                                        } else if self.data.queued.is_empty() {
+                                        } else if !has_queued {
                                             "Enter 发送 · Shift+Enter 换行"
                                         } else {
                                             "Enter 排队 · Shift+Enter 换行"
@@ -234,7 +293,7 @@ impl Desk {
                                         .icon(if setup.is_some() { I::Cpu } else { I::ArrowUp })
                                         .label(if setup.is_some() {
                                             "选择智能体"
-                                        } else if self.data.queued.is_empty() {
+                                        } else if !has_queued {
                                             "发送"
                                         } else {
                                             "排队"
@@ -242,28 +301,37 @@ impl Desk {
                                         .on_click(cx.listener(|s, _, w, cx| s.send(w, cx))),
                                 )
                             })
-                            .when(
-                                self.profile().is_some_and(|p| p.steer)
-                                    && self.job.as_ref().is_some_and(|j| j.steering.is_some()),
-                                |el| {
-                                    el.child(
-                                        Button::new("steer")
-                                            .outline()
-                                            .small()
-                                            .label("追加本轮")
-                                            .disabled(blocked || self.report.model.is_empty())
-                                            .tooltip("发送到当前 Codex 轮次，等待服务端确认")
-                                            .on_click(cx.listener(|s, _, w, cx| s.steer(w, cx))),
-                                    )
-                                },
-                            )
+                            .when(can_steer, |el| {
+                                el.child(
+                                    Button::new("steer")
+                                        .outline()
+                                        .small()
+                                        .label("追加本轮")
+                                        .disabled(blocked || self.report.model.is_empty())
+                                        .tooltip("Ctrl+Enter 发送到当前 Codex 轮次，等待服务端确认")
+                                        .on_click(cx.listener(|s, _, w, cx| s.steer(w, cx))),
+                                )
+                            })
+                            .when(busy && !can_steer, |el| {
+                                el.child(
+                                    Button::new("interrupt-send")
+                                        .outline()
+                                        .small()
+                                        .label("插队发送")
+                                        .disabled(blocked)
+                                        .tooltip("Ctrl+Enter 停止当前轮次，确认停止后立即发送本条")
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            s.interrupt_send_draft(w, cx)
+                                        })),
+                                )
+                            })
                             .when(busy, |el| {
                                 el.child(
                                     Button::new("enqueue")
                                         .small()
                                         .outline()
                                         .label("排队")
-                                        .disabled(blocked || self.report.model.is_empty())
+                                        .disabled(blocked)
                                         .tooltip("Enter 排队 · Shift+Enter 换行")
                                         .on_click(cx.listener(|s, _, w, cx| s.send(w, cx))),
                                 )

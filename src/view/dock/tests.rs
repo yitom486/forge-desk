@@ -528,3 +528,63 @@ fn terminal_tabs_keep_separate_live_shells(cx: &mut TestAppContext) {
         }
     }
 }
+
+#[gpui_kit::test]
+fn explorer_large_markdown_preview_and_source_open_promptly(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("sessions.sqlite");
+    let big_md = include_str!("../../../docs/opencode-alignment-plan.md");
+    std::fs::write(tmp.path().join("plan.md"), big_md).unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        syntax::install_palette(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(1200.), px(800.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db.clone(), Some(tmp.path().to_owned()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        choose_panel("files", w, cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        let explorer = desk.read(cx).dock.explorer.clone().unwrap();
+        explorer.update(cx, |e, cx| {
+            e.open(std::path::PathBuf::from("plan.md"), w, cx)
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("document-body").visible());
+        w.click("toggle-preview", cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("file-preview").visible());
+        w.click("toggle-preview", cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("document-body").visible());
+    })
+    .unwrap();
+}

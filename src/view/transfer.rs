@@ -173,30 +173,54 @@ impl Desk {
         if keys.is_empty() {
             return CloseAction::Close;
         }
-        if self.nav_blocked() || keys.iter().any(|k| !self.movable(k)) {
+        if self.nav_blocked() {
             return CloseAction::Confirm(keys.len());
         }
         // GPUI is already updating the closing window. Exclude it before reading a root.
-        let recipient = windows_except::<Desk>(cx, Some(self.window))
-            .filter(|(_, desk)| keys.iter().all(|key| desk.read(cx).accepts(key)))
-            .max_by_key(|(_, desk)| {
-                desk.read(cx)
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|ws| keys.iter().any(|k| k.0 == ws.root))
-            })
-            .map(|(_, desk)| desk);
-        let Some(other) = recipient else {
-            return CloseAction::Confirm(keys.len());
+        let recipient = if keys.iter().any(|k| !self.movable(k)) {
+            None
+        } else {
+            windows_except::<Desk>(cx, Some(self.window))
+                .filter(|(_, desk)| keys.iter().all(|key| desk.read(cx).accepts(key)))
+                .max_by_key(|(_, desk)| {
+                    desk.read(cx)
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|ws| keys.iter().any(|k| k.0 == ws.root))
+                })
+                .map(|(_, desk)| desk)
         };
+        if let Some(other) = recipient {
+            if self.job.is_some() {
+                self.stash_draft(cx);
+                self.park_current_session(cx);
+                // This view is closing. Do not save the now-empty reading state over the moved one.
+                self.workspace = None;
+            }
+            for key in keys {
+                self.give_session(key, &other, cx);
+            }
+            return CloseAction::Close;
+        }
+        // Closing the last window automatically hands live turns to BackgroundHost
+        // so work continues invisibly without prompting or cancelling.
         if self.job.is_some() {
             self.stash_draft(cx);
             self.park_current_session(cx);
-            // This view is closing. Do not save the now-empty reading state over the moved one.
             self.workspace = None;
         }
         for key in keys {
-            self.give_session(key, &other, cx);
+            self.frames.relinquish(&key);
+            if let Some(parked) = self.sessions.take(&key) {
+                let auto_approve = self.auto_once_for_parked(&key, &parked, cx);
+                crate::background_host::BackgroundHost::insert(
+                    key,
+                    parked,
+                    auto_approve,
+                    self.db.clone(),
+                    cx,
+                );
+            }
         }
         CloseAction::Close
     }

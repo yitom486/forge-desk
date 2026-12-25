@@ -6,7 +6,7 @@ mod parts;
 mod rail;
 pub(super) mod rich;
 mod scroll;
-mod segment_cache;
+pub(super) mod segment_cache;
 mod snap;
 mod trace;
 use super::*;
@@ -203,6 +203,14 @@ fn task_index(turns: &[turnforge::Turn], unsaved: Option<&str>, request: &str) -
         .iter()
         .position(|t| t.request == request)
         .or_else(|| (unsaved == Some(request)).then_some(turns.len()))
+}
+
+struct QuestionRow<'a> {
+    ix: usize,
+    request: &'a str,
+    question: &'a str,
+    active: bool,
+    motion: bool,
 }
 
 pub(super) fn long_answer(answer: &str) -> bool {
@@ -755,6 +763,7 @@ impl Desk {
                                 && window.is_visible()
                                 && window.is_window_active()
                                 && !cx.reduce_motion(),
+                            window,
                             cx,
                         )
                         .into_any_element()
@@ -884,21 +893,136 @@ impl Desk {
 
     fn question_message(
         &self,
-        ix: usize,
-        request: &str,
-        question: &str,
+        row: QuestionRow<'_>,
         desk: Entity<Self>,
-        motion: bool,
+        window: &mut Window,
+        cx: &mut App,
     ) -> Message {
-        let preview = question_preview(question);
+        let QuestionRow {
+            ix,
+            request,
+            question,
+            active,
+            motion,
+        } = row;
+        let (body, attachments) = crate::media_cache::parse_question_attachments(question);
+        let preview = question_preview(body);
         let expanded = self.reading.full_questions.contains(request);
         let q_key = disclosure::DisclosureKey::Question(request.to_owned());
         let q_frame = self.reading.disclosures.frame(&q_key);
         let show_full = expanded || self.reading.disclosures.is_shutting(&q_key);
         let shown = match preview {
             Some(short) if !show_full => format!("{short}…"),
-            _ => question.to_owned(),
+            _ => body.to_owned(),
         };
+        let media_strip = (!attachments.is_empty()).then(|| {
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .pt_2()
+                .children(attachments.iter().enumerate().map(|(m_ix, item)| {
+                    let chip_id = SharedString::from(format!("q-media-{request}-{m_ix}"));
+                    if item.is_image() {
+                        match rich::cached_thumb(&self.db, &item.sha256, &item.mime, window, cx) {
+                            Some(Ok(thumb)) => {
+                                let title = SharedString::from(item.display_title());
+                                let db = self.db.clone();
+                                let sha = item.sha256.clone();
+                                let mime = item.mime.clone();
+                                let fallback = thumb.clone();
+                                div()
+                                    .id(chip_id)
+                                    .test_support()
+                                    .cursor_pointer()
+                                    .relative()
+                                    .w(px(104.))
+                                    .h(px(104.))
+                                    .overflow_hidden()
+                                    .rounded_lg()
+                                    .bg(rgb(palette().background))
+                                    .border_1()
+                                    .border_color(rgb(palette().border))
+                                    .child(img(thumb).size_full().object_fit(ObjectFit::Cover))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom_1()
+                                            .right_1()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(rgb(palette().background))
+                                            .text_size(px(10.))
+                                            .text_color(rgb(palette().muted))
+                                            .child(format!(
+                                                "{} · {}",
+                                                item.short_kind(),
+                                                item.size_label()
+                                            )),
+                                    )
+                                    .on_click(move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        rich::enlarge_cached(
+                                            title.clone(),
+                                            db.clone(),
+                                            sha.clone(),
+                                            mime.clone(),
+                                            fallback.clone(),
+                                            w,
+                                            cx,
+                                        );
+                                    })
+                                    .into_any_element()
+                            }
+                            None => h_flex()
+                                .id(chip_id)
+                                .test_support()
+                                .w(px(104.))
+                                .h(px(104.))
+                                .justify_center()
+                                .items_center()
+                                .rounded_lg()
+                                .bg(rgb(palette().background))
+                                .border_1()
+                                .border_color(rgb(palette().border))
+                                .text_size(px(11.))
+                                .text_color(rgb(palette().muted))
+                                .child("加载图片…")
+                                .into_any_element(),
+                            Some(Err(_)) => h_flex()
+                                .id(chip_id)
+                                .test_support()
+                                .gap_1()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(palette().background))
+                                .border_1()
+                                .border_color(rgb(palette().border))
+                                .text_size(px(12.))
+                                .text_color(rgb(palette().muted))
+                                .child(icon(I::File, palette().muted, 13.))
+                                .child(item.display_title())
+                                .into_any_element(),
+                        }
+                    } else {
+                        h_flex()
+                            .id(chip_id)
+                            .test_support()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(palette().background))
+                            .border_1()
+                            .border_color(rgb(palette().border))
+                            .text_size(px(12.))
+                            .text_color(rgb(palette().muted))
+                            .child(icon(I::Play, palette().accent, 13.))
+                            .child(item.display_title())
+                            .into_any_element()
+                    }
+                }))
+        });
         let source = desk.clone();
         let bubble = Bubble::new()
             .with_variant(BubbleVariant::Secondary)
@@ -930,11 +1054,14 @@ impl Desk {
                             )
                         },
                     )
-                    .child(disclosure::animated_clip(
-                        div().child(shown),
-                        q_frame,
-                        palette().surface,
-                    )),
+                    .when(!shown.is_empty(), |el| {
+                        el.child(disclosure::animated_clip(
+                            div().child(shown),
+                            q_frame,
+                            palette().surface,
+                        ))
+                    })
+                    .when_some(media_strip, |el, strip| el.child(strip)),
             );
         let bubble = match &self.reading.flight {
             Some(flight) if motion => flight.bubble(request, bubble),
@@ -973,20 +1100,36 @@ impl Desk {
                                 }),
                         )
                     })
+                    .when(active && self.job.is_some(), |bar| {
+                        let handle = desk.clone();
+                        bar.child(
+                            Button::new("stop-and-edit")
+                                .small()
+                                .ghost()
+                                .label("停止并编辑")
+                                .tooltip("停止当前轮次并将原提问与附件回填到输入框")
+                                .disabled(self.cancelling)
+                                .on_click(move |_, _, cx| {
+                                    handle.update(cx, |s, cx| {
+                                        s.stop_and_edit_active(cx);
+                                    });
+                                }),
+                        )
+                    })
                     .child(
                         Clipboard::new(("copy-task", ix))
                             .tooltip("复制完整提问")
                             .accessibility_label("复制提问")
                             .value_fn(move |_, cx| {
                                 let source = source.read(cx);
-                                source
+                                let raw = source
                                     .data
                                     .turns
                                     .get(ix)
-                                    .map(|t| &t.input)
-                                    .unwrap_or(&source.question)
-                                    .clone()
-                                    .into()
+                                    .map(|t| t.input.as_str())
+                                    .unwrap_or(&source.question);
+                                let (body, _) = crate::media_cache::parse_question_attachments(raw);
+                                body.to_owned().into()
                             }),
                     ),
             )
@@ -1151,19 +1294,23 @@ impl Desk {
         } else {
             None
         };
-        let text = match state {
-            Some(view) => TextView::new(view),
+        let (text, slice_media, slice_rich) = match state {
+            Some(view) => (TextView::new(view), parts.has_media, parts.has_rich),
             None => {
                 let request = saved.map_or(&self.report_id, |turn| &turn.request);
                 let source = parts.display(answer, start, end);
-                if let Some(state) = self.reading.segments.get(request, start, &source, cx) {
-                    TextView::new(&state)
-                } else {
-                    TextView::markdown(
-                        SharedString::from(format!("answer-{ix}-{start}")),
-                        source.into_owned(),
-                    )
-                }
+                let slice_media = parts.has_media && rich::slice_has_media(&source);
+                let slice_rich = parts.has_rich && rich::slice_has_rich(&source, true);
+                let view =
+                    if let Some(state) = self.reading.segments.get(request, start, &source, cx) {
+                        TextView::new(&state)
+                    } else {
+                        TextView::markdown(
+                            SharedString::from(format!("answer-{ix}-{start}")),
+                            source.into_owned(),
+                        )
+                    };
+                (view, slice_media, slice_rich)
             }
         };
         let live = saved.is_none()
@@ -1188,10 +1335,10 @@ impl Desk {
                             root: self
                                 .workspace
                                 .as_ref()
-                                .filter(|_| parts.has_media)
+                                .filter(|_| slice_media)
                                 .map(|ws| ws.root.clone()),
-                            media: parts.has_media,
-                            rich: parts.has_rich,
+                            media: slice_media,
+                            rich: slice_rich,
                             desk: Some(desk.downgrade()),
                             row: self.reading.rows.answer_row(ix, start),
                         },
@@ -1268,6 +1415,7 @@ impl Desk {
         end: Option<usize>,
         desk: Entity<Self>,
         motion: bool,
+        window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
         let active = ix == self.data.turns.len();
@@ -1288,7 +1436,18 @@ impl Desk {
             ),
         };
         let trace = self.data.timeline.get(request);
-        let user = self.question_message(ix, request, question, desk.clone(), motion);
+        let user = self.question_message(
+            QuestionRow {
+                ix,
+                request,
+                question,
+                active,
+                motion,
+            },
+            desk.clone(),
+            window,
+            cx,
+        );
         let long = !active && long_answer(answer);
         let folded = long && self.reading.folded.contains(request);
         let raw = !active && self.reading.raw_answers.contains(request);
@@ -1544,7 +1703,7 @@ impl CodeCopy {
     }
 }
 
-fn markdown_style(code_style: StyleRefinement) -> TextViewStyle {
+pub(in crate::view) fn markdown_style(code_style: StyleRefinement) -> TextViewStyle {
     let p = theme::markdown_palette();
     let mut table = StyleRefinement::default();
     table.overflow.x = Some(Overflow::Scroll);

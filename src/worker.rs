@@ -3,9 +3,13 @@
 mod link;
 use crate::{
     agent::{Job, Request, acp},
+    attachment::{Attachment, Attachments},
+    checkpoint,
     library::scope,
+    media_cache,
     report::Selection,
-    store::Workspace,
+    store::{self, Workspace},
+    view::CachedMediaItem,
 };
 use anyhow::{Context, Result, ensure};
 pub(crate) use link::{Answer, Status, Summary, discover};
@@ -39,6 +43,8 @@ struct Input {
     write: bool,
     text: String,
     id: String,
+    #[serde(default)]
+    attachments: Vec<CachedMediaItem>,
 }
 
 fn directory(db: &Path) -> PathBuf {
@@ -64,21 +70,17 @@ fn lock(path: &Path, shared: bool) -> io::Result<File> {
     Ok(file)
 }
 
-// Use OS locks so a dead owner never leaves a permanent reservation. Writers
-// share ancestors but exclusively own their root. Disjoint siblings can run.
-pub(crate) fn reserve(r: &Request) -> io::Result<Vec<File>> {
-    let dir = directory(&r.db);
+pub(crate) fn try_lock_session(db: &Path, root: &Path, topic: &str) -> io::Result<File> {
+    let dir = directory(db);
     fs::create_dir_all(&dir)?;
-    let mut locks = vec![lock(
-        &session(&r.db, &r.cwd, r.key.parts()[3]).with_extension("lock"),
-        false,
-    )?];
-    if r.write || r.ask || r.acp.is_some() {
-        for (n, path) in r.cwd.ancestors().enumerate() {
-            locks.push(lock(&dir.join(scope(path)), n != 0)?);
-        }
-    }
-    Ok(locks)
+    lock(&session(db, root, topic).with_extension("lock"), false)
+}
+
+// Use OS locks so a dead owner never leaves a permanent reservation.
+// Lock strictly per logical session (workspace + topic) so distinct sessions
+// in the same workspace can run concurrently while one session never overlaps itself.
+pub(crate) fn reserve(r: &Request) -> io::Result<Vec<File>> {
+    Ok(vec![try_lock_session(&r.db, &r.cwd, r.key.parts()[3])?])
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -152,10 +154,25 @@ impl Active {
 }
 
 pub(crate) fn launch(r: Request) -> Result<Active> {
-    ensure!(
-        r.attachment.is_none() && !r.acp.as_ref().is_some_and(|a| a.auto),
-        "含附件或自动授权的任务请使用普通发送。"
-    );
+    let attachments = if let Some(media) = &r.attachment {
+        let pinned = std::collections::HashSet::new();
+        media_cache::store_batch(&r.db, media, &pinned);
+        media
+            .0
+            .iter()
+            .map(|item| {
+                let info = item.snapshot.info();
+                CachedMediaItem {
+                    name: item.name.clone(),
+                    mime: info.mime_type.clone(),
+                    bytes: info.bytes as u64,
+                    sha256: info.sha256.clone(),
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let active = Active {
         path: session(&r.db, &r.cwd, r.key.parts()[3]),
         id: r.id.parse()?,
@@ -175,6 +192,7 @@ pub(crate) fn launch(r: Request) -> Result<Active> {
         plan: r.plan,
         text: r.input,
         id: r.id,
+        attachments,
     };
     let mut command = Command::new(std::env::current_exe()?);
     #[cfg(not(test))]
@@ -226,17 +244,31 @@ pub(crate) fn launch(r: Request) -> Result<Active> {
 pub(crate) fn run() -> Result<()> {
     let input: Input = serde_json::from_reader(io::stdin().lock().take(8 * 1024 * 1024))?;
     let ws = Workspace::open(&input.cwd)?;
+    let attachment = if input.attachments.is_empty() {
+        None
+    } else {
+        let mut rebuilt = Vec::with_capacity(input.attachments.len());
+        for item in &input.attachments {
+            let bytes = media_cache::load_verified_bytes(&input.db, &item.sha256, &item.mime)
+                .with_context(|| format!("找不到附件缓存：{}", item.name))?;
+            rebuilt.push(Attachment::from_cached(&item.name, bytes)?);
+        }
+        Some(Attachments(rebuilt))
+    };
     ensure!(
         ws.root == input.cwd
-            && !input.text.trim().is_empty()
-            && input.text.len() <= 1024 * 1024
-            && !input.acp.as_ref().is_some_and(|a| a.auto),
+            && (!input.text.trim().is_empty() || attachment.is_some())
+            && input.text.len() <= 1024 * 1024,
         "无效后台请求"
     );
     let task = Active {
         path: session(&input.db, &ws.root, &input.topic),
         id: input.id.parse()?,
     };
+    let db_for_cp = input.db.clone();
+    let root_for_cp = ws.root.clone();
+    let topic_for_cp = input.topic.clone();
+    let request_id = input.id.clone();
     let request = Request {
         db: input.db,
         cwd: input.cwd,
@@ -248,7 +280,7 @@ pub(crate) fn run() -> Result<()> {
         write: input.write,
         input: input.text,
         id: input.id,
-        attachment: None,
+        attachment,
         servers: input.servers,
         environment: input.environment,
         ask: input.ask,
@@ -256,13 +288,16 @@ pub(crate) fn run() -> Result<()> {
     };
     let _locks = reserve(&request)?;
     let state = ws.load_tail(&request.db, &input.topic, 1)?;
-    ensure!(!state.pending && state.queued.is_empty(), "会话有未结任务");
+    ensure!(!state.pending, "会话有未结任务");
     let live = lock(&task.control("live"), false)?;
     let mut record = Record {
         id: request.id.clone(),
         phase: Phase::Running,
     };
     record.phase = execute(request, &task, &record).unwrap_or(Phase::Failed);
+    if record.phase == Phase::Done {
+        checkpoint::clear(&db_for_cp, &root_for_cp, &topic_for_cp, Some(&request_id));
+    }
     let result = record.publish(&task.path);
     drop(live);
     let _ = fs::remove_file(task.control("stop"));
@@ -274,6 +309,11 @@ fn execute(request: Request, task: &Active, record: &Record) -> Result<Phase> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let auto_approve = request.acp.as_ref().is_some_and(|a| a.auto);
+    let cp_db = request.db.clone();
+    let cp_root = request.cwd.clone();
+    let cp_topic = request.key.parts()[3].to_owned();
+    let cp_req = request.id.clone();
     runtime.block_on(async {
         let state = std::sync::Arc::new(std::sync::Mutex::new(link::State::new(&request, task.id)));
         let _listener = link::listen(task, state.clone())?;
@@ -284,6 +324,8 @@ fn execute(request: Request, task: &Active, record: &Record) -> Result<Phase> {
         let mut phase = Phase::Running;
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         let stop = task.control("stop");
+        let mut last_cp = Instant::now();
+        let mut last_cp_len = 0usize;
         loop {
             tokio::select! {
                 event = events.recv() => if event.is_none() {break},
@@ -295,13 +337,45 @@ fn execute(request: Request, task: &Active, record: &Record) -> Result<Phase> {
                     job.cancel();
                 }
             }
-            let mut shared = state.lock().unwrap();
-            let (update, _) = job.take_progress_bounded(shared.available(), None);
-            shared.text.push_str(&update.text);
-            if let Some(approval) = update.approval {
-                shared.pending = Some(crate::agent::Card::Approval(approval));
-            } else if let Some(form) = update.form {
-                shared.pending = Some(crate::agent::Card::Form(form));
+            let cp_snapshot = {
+                let mut shared = state.lock().unwrap();
+                let (update, _) = job.take_progress_bounded(shared.available(), None);
+                shared.text.push_str(&update.text);
+                shared.thought.push_str(&update.summary);
+                if let Some(title) = update.title {
+                    shared.title = Some(title);
+                }
+                if let Some(report) = update.report {
+                    shared.update_report(&report);
+                }
+                if let Some(approval) = update.approval {
+                    if auto_approve && crate::view::client_auto_approve_action(&approval).is_some()
+                    {
+                        let _ = approval.respond.send(approval.allow);
+                    } else {
+                        shared.pending = Some(crate::agent::Card::Approval(approval));
+                    }
+                } else if let Some(form) = update.form {
+                    shared.pending = Some(crate::agent::Card::Form(form));
+                }
+                let cur_len = shared.text.len() + shared.thought.len() + shared.tools.len();
+                if cur_len != last_cp_len && last_cp.elapsed() >= Duration::from_millis(400) {
+                    last_cp = Instant::now();
+                    last_cp_len = cur_len;
+                    Some(checkpoint::LiveCheckpoint {
+                        request_id: cp_req.clone(),
+                        question: shared.question.clone(),
+                        partial: shared.text.clone(),
+                        thought: shared.thought.clone(),
+                        completed_tools: shared.tools.iter().filter(|t| t.state == 1).count(),
+                        updated_ms: store::now_ms(),
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(cp) = cp_snapshot {
+                checkpoint::save(&cp_db, &cp_root, &cp_topic, cp);
             }
         }
         let confirmed = job.observer().snapshot() == crate::agent::Phase::Cancelled;

@@ -39,6 +39,7 @@ enum SessionAction {
     Find,
     Start,
     PauseFollow,
+    ToggleUnread,
     Pin,
     Rename,
     Archive,
@@ -103,7 +104,7 @@ impl Desk {
             || self.job.is_some()
             || self.data.pending
             || self.data.background.is_some()
-            || !self.data.queued.is_empty()
+            || self.has_queued()
             || self.session_note(cx).is_some_and(|n| !n.title.is_empty())
         {
             return;
@@ -146,6 +147,7 @@ impl Desk {
                 let _ = this.update(cx, |s, cx| {
                     if token.strong_count() != 0 && s.is_current_session(&key) && s.job.is_none() {
                         s.data.set_title(&key.1, &title, &s.question);
+                        s.sync_active_workspace_summary();
                         s.notify_header(cx);
                         s.notify_sidebar(cx);
                     }
@@ -171,7 +173,7 @@ impl Desk {
         self.job.is_some()
             || self.loading
             || self.data.pending
-            || !self.data.queued.is_empty()
+            || self.has_queued()
             || self.workspace.as_ref().is_some_and(|ws| {
                 cx.global::<Tasks>()
                     .active(&ws.root, &self.selected)
@@ -224,6 +226,7 @@ impl Desk {
                         SessionAction::Find => I::Search,
                         SessionAction::Start => I::ArrowUp,
                         SessionAction::PauseFollow => I::Pause,
+                        SessionAction::ToggleUnread => I::Eye,
                         SessionAction::Pin => I::Star,
                         SessionAction::Rename => I::CaseSensitive,
                         SessionAction::Archive => I::Inbox,
@@ -263,9 +266,21 @@ impl Desk {
                 }
                 let note = s.session_note(cx);
                 let pinned = note.is_some_and(|n| n.pinned);
+                let unread = note.and_then(|n| n.unread).is_some();
                 let archived = note.is_some_and(|n| n.archived);
                 let blocked = !archived && s.archive_blocked(cx);
                 menu.separator()
+                    .item(
+                        item(
+                            if unread {
+                                "标为已读"
+                            } else {
+                                "标为未读"
+                            },
+                            SessionAction::ToggleUnread,
+                        )
+                        .checked(unread),
+                    )
                     .item(
                         item(if pinned { "取消置顶" } else { "置顶" }, SessionAction::Pin)
                             .checked(pinned),
@@ -317,6 +332,13 @@ impl Desk {
                     .saturating_sub(usize::from(self.question.is_empty()));
                 self.show_row(self.reading.rows.first(ix));
                 self.notify_timeline(cx);
+            }
+            SessionAction::ToggleUnread => {
+                let unread = self.session_note(cx).and_then(|n| n.unread).is_some();
+                self.update_note(cx, |n| {
+                    n.unread = (!unread).then_some(crate::library::Unread::Reply);
+                });
+                self.notify_sidebar(cx);
             }
             SessionAction::Pin => self.update_note(cx, |n| n.pinned = !n.pinned),
             SessionAction::Rename => self.start_rename(title, w, cx),

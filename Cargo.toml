@@ -33,7 +33,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 flate2 = "1.1"
-turnforge = { version = "=0.1.8", features = ["native", "chord"] }
+turnforge = { version = "=0.1.9", features = ["native", "chord"] }
 gpui-kit = { version = "=1.0.0", features = ["syntect"] }
 tokio = { version = "1", features = ["macros", "io-util", "rt-multi-thread", "sync", "time", "process", "net"] }
 directories = "6"
@@ -56,6 +56,9 @@ zstd = { version = "0.14.5", default-features = false, features = ["vendored"] }
 
 [profile.dev]
 debug = 0
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 strip = true
@@ -83,5 +86,5 @@ depends = "$auto"
 assets = [
     ["target/release/forge-desk", "usr/bin/forge-desk", "755"],
     ["packaging/linux/forge-desk.desktop", "usr/share/applications/forge-desk.desktop", "644"],
-    ["assets/forge.svg", "usr/share/icons/hicolor/scalable/apps/forge-desk.svg", "644"],
+    ["assets/forge-desk.svg", "usr/share/icons/hicolor/scalable/apps/forge-desk.svg", "644"],
 ]

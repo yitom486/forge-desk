@@ -4,6 +4,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::Write, path::Path};
 
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unread {
+    Reply,
+    Failed,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Label {
@@ -14,6 +25,12 @@ pub struct Label {
     pub pinned: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    // Wall-clock millisecond timestamp of the last real message sent from ForgeDesk.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub last_sent_ms: u64,
+    // Unread indicator for background/unviewed completions or explicit manual unread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<Unread>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -102,6 +119,25 @@ impl Library {
             .and_then(|m| m.get(id))
             .is_some_and(|n| n.archived)
     }
+    pub fn unread(&self, root: &Path, id: &str) -> Option<Unread> {
+        self.labels(root)
+            .and_then(|m| m.get(id))
+            .and_then(|n| n.unread)
+    }
+    pub fn mark_unread(&mut self, root: &Path, id: &str, kind: Unread, db: &Path) {
+        if self.unread(root, id) == Some(kind) {
+            return;
+        }
+        self.edit(root, id, |n| n.unread = Some(kind));
+        self.save(db);
+    }
+    pub fn mark_read(&mut self, root: &Path, id: &str, db: &Path) {
+        if self.unread(root, id).is_none() {
+            return;
+        }
+        self.edit(root, id, |n| n.unread = None);
+        self.save(db);
+    }
     pub fn saved_windows(&self, root: &Path) -> &[String] {
         self.windows.get(&scope(root)).map_or(&[], Vec::as_slice)
     }
@@ -118,7 +154,13 @@ impl Library {
         let labels = self.labels.entry(scope(root)).or_default();
         let label = labels.entry(id.into()).or_default();
         edit(label);
-        if !label.created && label.title.is_empty() && !label.pinned && !label.archived {
+        if !label.created
+            && label.title.is_empty()
+            && !label.pinned
+            && !label.archived
+            && label.last_sent_ms == 0
+            && label.unread.is_none()
+        {
             labels.remove(id);
         }
     }

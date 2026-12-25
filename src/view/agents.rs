@@ -23,6 +23,14 @@ impl DraftOptions {
         matches!(self, Self::Loading(_))
     }
 
+    #[cfg(test)]
+    pub(crate) fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed(msg) => Some(msg),
+            _ => None,
+        }
+    }
+
     fn finish(
         &mut self,
         id: Uuid,
@@ -169,7 +177,7 @@ impl Desk {
     pub(super) fn can_prepare_acp(&self) -> bool {
         !self.native()
             && self.job.is_none()
-            && self.data.queued.is_empty()
+            && !self.has_queued()
             && !self.data.pending
             && self.data.background.is_none()
     }
@@ -186,11 +194,16 @@ impl Desk {
         }
     }
 
-    pub(super) fn prepare_acp(&mut self, cx: &mut Context<Self>) {
-        self.prepare_choices(self.agents.choices.clone(), cx);
+    pub(crate) fn prepare_acp(&mut self, cx: &mut Context<Self>) {
+        self.prepare_choices(self.agents.choices.clone(), None, cx);
     }
 
-    fn prepare_choices(&mut self, choices: Vec<Choice>, cx: &mut Context<Self>) {
+    fn prepare_choices(
+        &mut self,
+        choices: Vec<Choice>,
+        explicit: Option<Choice>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_prepare_acp() || self.agents.draft_options.loading() {
             return;
         }
@@ -222,28 +235,73 @@ impl Desk {
         };
         launch.auto = self.auto_once(cx);
         let bound = self.data.total_turns > 0;
-        let saved = choices
-            .is_empty()
-            .then(|| self.saved_settings(cx))
-            .flatten()
-            .map(|v| v.choices.clone())
-            .unwrap_or_default();
+        let saved = if choices.is_empty() {
+            let session_choices = self
+                .saved_settings(cx)
+                .map(|v| v.choices.clone())
+                .unwrap_or_default();
+            if !session_choices.is_empty() {
+                session_choices
+            } else if !bound {
+                self.agent_default_settings(cx)
+                    .map(|v| v.choices.clone())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         if !bound {
             launch.selection = choices.clone();
         }
         self.agents.draft_options = DraftOptions::Loading(id);
+        let initial_empty = choices.is_empty();
+        let saved_for_sync = saved.clone();
         let work = cx.background_spawn(async move {
             request
                 .apply_project(grant.as_ref())
                 .map_err(|e| e.to_string())?;
-            let _locks =
-                worker::reserve(&request).map_err(|_| "工作区正在使用，请稍后重试".to_string())?;
+            // Reading ACP models/modes never sends a prompt or touches workspace files.
+            // Lock only this session so another active session in the same workspace
+            // never blocks model discovery.
+            let _lock = worker::try_lock_session(&request.db, &request.cwd, request.key.parts()[3])
+                .map_err(|_| "当前会话正在使用，请稍后重试".to_string())?;
             if bound {
-                request.restore_acp_controls(&pool).await
+                request
+                    .restore_acp_controls(&pool)
+                    .await
+                    .map_err(|e| e.to_string())
             } else {
-                request.prepare_acp(&pool).await
+                let mut controls = request
+                    .prepare_acp(&pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                // Apply saved session/agent defaults onto the already-warm unbound session
+                // without ever failing the initial load if a remembered option became stale.
+                if initial_empty && !saved_for_sync.is_empty() {
+                    let pass1 = crate::session_settings::validated(&controls, &saved_for_sync);
+                    if crate::session_settings::needs_sync(&controls, &pass1) {
+                        if let Some(launch) = request.acp.as_mut() {
+                            launch.selection = pass1;
+                        }
+                        if let Ok(updated) = request.prepare_acp(&pool).await {
+                            controls = updated;
+                            let pass2 =
+                                crate::session_settings::validated(&controls, &saved_for_sync);
+                            if crate::session_settings::needs_sync(&controls, &pass2) {
+                                if let Some(launch) = request.acp.as_mut() {
+                                    launch.selection = pass2;
+                                }
+                                if let Ok(updated2) = request.prepare_acp(&pool).await {
+                                    controls = updated2;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(controls)
             }
-            .map_err(|e| e.to_string())
         });
         cx.spawn(async move |this, cx| {
             let result = work.await.map(|controls| {
@@ -256,16 +314,20 @@ impl Desk {
             });
             let _ = this.update(cx, |s, cx| {
                 if s.is_current_session(&key) {
-                    let save = matches!(s.agents.draft_options, DraftOptions::Loading(active) if active == id)
-                        && !bound && result.as_ref().is_ok_and(|(_, choices)| !choices.is_empty());
+                    let applied = matches!(s.agents.draft_options, DraftOptions::Loading(active) if active == id)
+                        && result.is_ok();
                     s.agents.draft_options.finish(
                         id,
                         &mut s.agents.controls,
                         &mut s.agents.choices,
                         result,
                     );
-                    if save {
-                        s.persist_acp_choices(cx);
+                    if applied {
+                        if let Some(choice) = explicit {
+                            s.record_acp_choice(choice, cx);
+                        } else if !bound && !s.agents.choices.is_empty() {
+                            s.persist_acp_session_choices(cx);
+                        }
                     }
                     cx.notify();
                 } else if let Some(parked) = s.sessions.get_mut(&key) {
@@ -282,45 +344,86 @@ impl Desk {
         cx.notify();
     }
 
-    pub(super) fn choose_acp(&mut self, value: Choice, cx: &mut Context<Self>) {
-        use crate::interaction::Role;
+    pub(crate) fn choose_acp(&mut self, value: Choice, cx: &mut Context<Self>) {
         if self.agents.draft_options.loading() || self.job.is_some() {
             return;
         }
-        let role = |choice: &Choice| {
-            self.agents
-                .controls
-                .groups
-                .iter()
-                .find(|g| g.values.iter().any(|(_, v, _)| v == choice))
-                .map(|g| g.role)
-        };
-        let model = role(&value) == Some(Role::Model);
         let mut choices = self.agents.choices.clone();
-        choices.retain(|v| v.key() != value.key() && !(model && role(v) == Some(Role::Thinking)));
-        if model {
-            choices.insert(0, value);
-        } else {
-            choices.push(value);
-        }
+        crate::session_settings::merge_choice(&mut choices, value.clone(), &self.agents.controls);
         if self.data.total_turns == 0
             && matches!(
                 self.agents.draft_options,
                 DraftOptions::Ready | DraftOptions::Failed(_)
             )
         {
-            self.prepare_choices(choices, cx);
+            self.prepare_choices(choices, Some(value), cx);
             return;
         }
         self.agents.choices = choices;
-        self.persist_acp_choices(cx);
+        self.record_acp_choice(value, cx);
         cx.notify();
     }
 
-    fn persist_acp_choices(&mut self, cx: &mut Context<Self>) {
+    fn persist_acp_session_choices(&mut self, cx: &mut Context<Self>) {
         let choices =
             crate::session_settings::validated(&self.agents.controls, &self.agents.choices);
         self.edit_settings(cx, |saved| saved.choices = choices);
+    }
+
+    fn record_acp_choice(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        let choices =
+            crate::session_settings::validated(&self.agents.controls, &self.agents.choices);
+        let controls = &self.agents.controls;
+        let valid_choice =
+            crate::session_settings::validated(controls, std::slice::from_ref(&choice))
+                .into_iter()
+                .next();
+        let controls_roles: Vec<_> = controls
+            .groups
+            .iter()
+            .map(|g| {
+                (
+                    g.role,
+                    g.values
+                        .iter()
+                        .map(|(_, v, _)| v.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        self.edit_settings_with_defaults(
+            cx,
+            |saved| saved.choices = choices,
+            valid_choice.map(|picked| {
+                move |defaults: &mut crate::session_settings::Saved| {
+                    let role_of = |c: &Choice| {
+                        controls_roles
+                            .iter()
+                            .find(|(_, vals)| vals.iter().any(|v| v == c))
+                            .map(|(role, _)| *role)
+                    };
+                    let is_model = role_of(&picked) == Some(crate::interaction::Role::Model);
+                    defaults.choices.retain(|existing| {
+                        existing.key() != picked.key()
+                            && !(is_model
+                                && role_of(existing) == Some(crate::interaction::Role::Thinking))
+                    });
+                    if is_model {
+                        defaults.choices.insert(0, picked);
+                    } else {
+                        defaults.choices.push(picked);
+                    }
+                }
+            }),
+        );
+    }
+
+    pub(super) fn clear_acp_choices(&mut self, cx: &mut Context<Self>) {
+        self.edit_settings_with_defaults(
+            cx,
+            |saved| saved.choices.clear(),
+            Some(|defaults: &mut crate::session_settings::Saved| defaults.choices.clear()),
+        );
     }
 
     pub(crate) fn profile(&self) -> Option<&Profile> {

@@ -18,7 +18,8 @@ impl Global for Tasks {}
 pub(crate) struct Finished {
     pub root: PathBuf,
     pub topic: String,
-    pub window: AnyWindowHandle,
+    pub window: Option<AnyWindowHandle>,
+    pub phase: Phase,
 }
 impl Global for Finished {}
 
@@ -176,6 +177,12 @@ impl Tasks {
             if let Some(ix) = self.remote.iter().position(|r| r.info.request == request) {
                 let row = self.remote.remove(ix);
                 Self::alert(Some(row.info.number), phase, cx);
+                cx.set_global(Finished {
+                    root: row.info.root.clone(),
+                    topic: row.info.topic.clone(),
+                    window: None,
+                    phase,
+                });
                 self.remember(Record {
                     info: row.info,
                     phase,
@@ -253,7 +260,7 @@ impl Tasks {
             .map(|r| (r.window, r.desk.clone()))
     }
 
-    pub(super) fn reassign(
+    pub(crate) fn reassign(
         &mut self,
         serial: usize,
         window: AnyWindowHandle,
@@ -269,15 +276,17 @@ impl Tasks {
         cx.update_global::<Self, _>(|tasks, cx| {
             if let Some(i) = tasks.running.iter().position(|r| r.info.number == number) {
                 let task = tasks.running.remove(i);
-                Self::alert(Some(task.info.number), task.observer.snapshot(), cx);
+                let phase = task.observer.snapshot();
+                Self::alert(Some(task.info.number), phase, cx);
                 cx.set_global(Finished {
                     root: task.info.root.clone(),
                     topic: task.info.topic.clone(),
-                    window: task.window,
+                    window: Some(task.window),
+                    phase,
                 });
                 tasks.remember(Record {
                     info: task.info,
-                    phase: task.observer.snapshot(),
+                    phase,
                     ended: Instant::now(),
                 });
             }
@@ -288,15 +297,17 @@ impl Tasks {
         cx.update_global::<Self, _>(|tasks, cx| {
             if let Some(i) = tasks.running.iter().position(|r| r.window == owner) {
                 let task = tasks.running.remove(i);
-                Self::alert(Some(task.info.number), task.observer.snapshot(), cx);
+                let phase = task.observer.snapshot();
+                Self::alert(Some(task.info.number), phase, cx);
                 cx.set_global(Finished {
                     root: task.info.root.clone(),
                     topic: task.info.topic.clone(),
-                    window: owner,
+                    window: Some(owner),
+                    phase,
                 });
                 tasks.remember(Record {
                     info: task.info,
-                    phase: task.observer.snapshot(),
+                    phase,
                     ended: Instant::now(),
                 });
             }
@@ -306,6 +317,24 @@ impl Tasks {
     fn remember(&mut self, record: Record) {
         self.history.push_front(record);
         self.history.truncate(HISTORY_LIMIT);
+    }
+
+    pub(crate) fn active_phase(
+        &self,
+        root: &Path,
+        topic: &str,
+    ) -> Option<(Option<AnyWindowHandle>, Phase)> {
+        if let Some(r) = self
+            .running
+            .iter()
+            .find(|r| r.info.root == root && r.info.topic == topic)
+        {
+            return Some((Some(r.window), r.observer.snapshot()));
+        }
+        self.remote
+            .iter()
+            .find(|r| r.info.root == root && r.info.topic == topic)
+            .map(|r| (None, r.phase))
     }
 
     pub(crate) fn active(
@@ -619,18 +648,14 @@ fn watch_tasks_with<T: 'static>(
 fn compatible(
     active_root: &Path,
     active_topic: &str,
-    active_write: bool,
+    _active_write: bool,
     root: &Path,
     topic: &str,
-    write: bool,
+    _write: bool,
 ) -> Result<(), &'static str> {
     if active_root == root && active_topic == topic {
         return Err("此会话已在另一个窗口执行。");
     }
-    if write && active_write && (root.starts_with(active_root) || active_root.starts_with(root)) {
-        return Err("另一个智能体正在修改此工作区。可以切换到只读，或选择其他目录。");
-    }
-
     Ok(())
 }
 #[cfg(test)]
@@ -679,11 +704,14 @@ mod tests {
         let active = Path::new("repo");
         let nested = active.join("sub");
         let other = Path::new("repo-next");
+        // Same session (workspace + topic) is always mutually exclusive.
         assert!(compatible(active, "a", false, active, "a", false).is_err());
+        assert!(compatible(active, "a", true, active, "a", true).is_err());
+        // Distinct sessions in the same, nested, or other workspaces run freely in parallel.
         assert!(compatible(active, "a", false, active, "b", false).is_ok());
-        assert!(compatible(active, "a", true, active, "b", false).is_ok());
-        assert!(compatible(active, "a", true, &nested, "b", true).is_err());
-        assert!(compatible(&nested, "a", true, active, "b", true).is_err());
+        assert!(compatible(active, "a", true, active, "b", true).is_ok());
+        assert!(compatible(active, "a", true, &nested, "b", true).is_ok());
+        assert!(compatible(&nested, "a", true, active, "b", true).is_ok());
         assert!(compatible(active, "a", true, other, "b", true).is_ok());
     }
 }

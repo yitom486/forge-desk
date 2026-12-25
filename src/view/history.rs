@@ -5,6 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Default)]
 pub(crate) struct History {
     pub collapsed: bool,
+    pub collapsed_workspaces: std::collections::HashSet<PathBuf>,
     pub searching: bool,
     pub archived: bool,
     pub full: bool,
@@ -118,6 +119,9 @@ impl Desk {
 
     pub(super) fn history_mode(&mut self, full: bool, w: &mut Window, cx: &mut Context<Self>) {
         self.history.collapsed = false;
+        if let Some(ws) = &self.workspace {
+            self.history.collapsed_workspaces.remove(&ws.root);
+        }
         self.history.searching = true;
         self.history.full = full;
         self.session_filter.update(cx, |i, cx| {

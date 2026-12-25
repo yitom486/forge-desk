@@ -291,168 +291,187 @@ impl Terminal {
     }
 }
 impl Render for Terminal {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let live = self.running();
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();
         let compact = cols.get() < 80;
         let selected = self.selection.range().is_some();
+        let detached = matches!(self.origin, Some((_, Some(_))));
+        let titlebar = detached
+            .then(|| crate::view::client_titlebar("ForgeDesk · 本机终端", window, None))
+            .flatten();
         v_flex()
             .size_full()
             .bg(rgb(palette().sidebar))
             .text_color(rgb(palette().text))
-            .p_2()
-            .gap_2()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::input))
+            .when_some(titlebar, |el, bar| el.child(bar))
             .child(
-                h_flex()
-                    .gap_1()
-                    .flex_wrap()
-                    .child(icon(I::SquareTerminal, palette().accent, 16.))
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p_2()
+                    .gap_2()
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(Self::input))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(dunce::simplified(&self.root).display().to_string()),
+                        h_flex()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(icon(I::SquareTerminal, palette().accent, 16.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(dunce::simplified(&self.root).display().to_string()),
+                            )
+                            .when(screen.scrollback() > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(palette().muted))
+                                        .child(format!("回滚 {} 行", screen.scrollback())),
+                                )
+                            })
+                            .when(live || !screen.contents().is_empty(), |el| {
+                                el.child(
+                                    Button::new("terminal-quote")
+                                        .small()
+                                        .ghost()
+                                        .icon(I::ArrowLeft)
+                                        .when(!compact, |b| {
+                                            b.label(if selected {
+                                                "引用选区"
+                                            } else {
+                                                "引用当前屏"
+                                            })
+                                        })
+                                        .tooltip(if selected {
+                                            "引用选区到草稿 · Ctrl+Shift+L"
+                                        } else {
+                                            "引用当前屏到草稿 · Ctrl+Shift+L，发送前请核对敏感信息"
+                                        })
+                                        .on_click(cx.listener(|s, _, _, cx| s.quote(cx))),
+                                )
+                                .child(
+                                    Button::new("copy-screen")
+                                        .small()
+                                        .ghost()
+                                        .icon(I::Copy)
+                                        .when(!compact, |b| {
+                                            b.label(if selected {
+                                                "复制选区"
+                                            } else {
+                                                "复制当前屏"
+                                            })
+                                        })
+                                        .tooltip("复制 Ctrl+Shift+C · 粘贴 Ctrl+Shift+V")
+                                        .on_click(cx.listener(|s, _, w, cx| s.copy(w, cx))),
+                                )
+                            })
+                            .when(live, |el| {
+                                el.child(
+                                    Button::new("interrupt")
+                                        .small()
+                                        .outline()
+                                        .label("中断")
+                                        .tooltip("发送 Ctrl+C")
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            s.send(vec![3], cx);
+                                            s.focus.focus(w, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("quit-shell")
+                                        .small()
+                                        .outline()
+                                        .label("结束终端")
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            s.output = None;
+                                            s.finish("已结束终端", cx);
+                                        })),
+                                )
+                            })
+                            .when(!live, |el| {
+                                el.child(
+                                    Button::new("launch")
+                                        .small()
+                                        .outline()
+                                        .icon(I::Play)
+                                        .label("启动本机 Shell")
+                                        .on_click(cx.listener(|s, _, w, cx| s.activate(w, cx))),
+                                )
+                            })
+                            .when(matches!(self.origin, Some((_, None))), |bar| {
+                                bar.child(
+                                    Button::new("new-terminal")
+                                        .small()
+                                        .ghost()
+                                        .icon(I::Plus)
+                                        .tooltip("新建本机终端 · Ctrl+Shift+`")
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            if let Some((owner, None)) = &s.origin {
+                                                let _ = owner.update(cx, |desk, cx| {
+                                                    desk.new_terminal(w, cx)
+                                                });
+                                            }
+                                        })),
+                                )
+                            })
+                            .when(self.origin.is_some(), |bar| {
+                                bar.child(
+                                    Button::new("expand-terminal")
+                                        .small()
+                                        .ghost()
+                                        .icon(I::WindowMaximize)
+                                        .tooltip(format!("打开独立终端 · 当前 {cols} × {rows}"))
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            if let Some((owner, original_topic)) = &s.origin
+                                                && let Some(desk) = owner.upgrade()
+                                            {
+                                                let topic =
+                                                    original_topic.clone().unwrap_or_else(|| {
+                                                        desk.read(cx).selected.clone()
+                                                    });
+                                                Self::open(
+                                                    s.root.clone(),
+                                                    owner.clone(),
+                                                    topic,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                )
+                            })
+                            .when(matches!(self.origin, Some((_, None))), |bar| {
+                                bar.child(
+                                    Button::new("hide-terminal")
+                                        .small()
+                                        .ghost()
+                                        .icon(I::ChevronDown)
+                                        .tooltip("收起终端，保留进程 (Ctrl+`)")
+                                        .on_click(cx.listener(|s, _, w, cx| {
+                                            if let Some((owner, _)) = &s.origin {
+                                                let _ = owner.update(cx, |desk, cx| {
+                                                    desk.toggle_terminal(w, cx)
+                                                });
+                                            }
+                                        })),
+                                )
+                            }),
                     )
-                    .when(screen.scrollback() > 0, |el| {
+                    .child(self.surface(cx))
+                    .when(!self.notice.is_empty(), |el| {
                         el.child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(rgb(palette().muted))
-                                .child(format!("回滚 {} 行", screen.scrollback())),
-                        )
-                    })
-                    .when(live || !screen.contents().is_empty(), |el| {
-                        el.child(
-                            Button::new("terminal-quote")
-                                .small()
-                                .ghost()
-                                .icon(I::ArrowLeft)
-                                .when(!compact, |b| {
-                                    b.label(if selected {
-                                        "引用选区"
-                                    } else {
-                                        "引用当前屏"
-                                    })
-                                })
-                                .tooltip(if selected {
-                                    "引用选区到草稿 · Ctrl+Shift+L"
-                                } else {
-                                    "引用当前屏到草稿 · Ctrl+Shift+L，发送前请核对敏感信息"
-                                })
-                                .on_click(cx.listener(|s, _, _, cx| s.quote(cx))),
-                        )
-                        .child(
-                            Button::new("copy-screen")
-                                .small()
-                                .ghost()
-                                .icon(I::Copy)
-                                .when(!compact, |b| {
-                                    b.label(if selected {
-                                        "复制选区"
-                                    } else {
-                                        "复制当前屏"
-                                    })
-                                })
-                                .tooltip("复制 Ctrl+Shift+C · 粘贴 Ctrl+Shift+V")
-                                .on_click(cx.listener(|s, _, w, cx| s.copy(w, cx))),
-                        )
-                    })
-                    .when(live, |el| {
-                        el.child(
-                            Button::new("interrupt")
-                                .small()
-                                .outline()
-                                .label("中断")
-                                .tooltip("发送 Ctrl+C")
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    s.send(vec![3], cx);
-                                    s.focus.focus(w, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("quit-shell")
-                                .small()
-                                .outline()
-                                .label("结束终端")
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.output = None;
-                                    s.finish("已结束终端", cx);
-                                })),
-                        )
-                    })
-                    .when(!live, |el| {
-                        el.child(
-                            Button::new("launch")
-                                .small()
-                                .outline()
-                                .icon(I::Play)
-                                .label("启动本机 Shell")
-                                .on_click(cx.listener(|s, _, w, cx| s.activate(w, cx))),
-                        )
-                    })
-                    .when(matches!(self.origin, Some((_, None))), |bar| {
-                        bar.child(
-                            Button::new("new-terminal")
-                                .small()
-                                .ghost()
-                                .icon(I::Plus)
-                                .tooltip("新建本机终端 · Ctrl+Shift+`")
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    if let Some((owner, None)) = &s.origin {
-                                        let _ =
-                                            owner.update(cx, |desk, cx| desk.new_terminal(w, cx));
-                                    }
-                                })),
-                        )
-                    })
-                    .when(self.origin.is_some(), |bar| {
-                        bar.child(
-                            Button::new("expand-terminal")
-                                .small()
-                                .ghost()
-                                .icon(I::WindowMaximize)
-                                .tooltip(format!("打开独立终端 · 当前 {cols} × {rows}"))
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    if let Some((owner, original_topic)) = &s.origin
-                                        && let Some(desk) = owner.upgrade()
-                                    {
-                                        let topic = original_topic
-                                            .clone()
-                                            .unwrap_or_else(|| desk.read(cx).selected.clone());
-                                        Self::open(s.root.clone(), owner.clone(), topic, cx);
-                                    }
-                                })),
-                        )
-                    })
-                    .when(matches!(self.origin, Some((_, None))), |bar| {
-                        bar.child(
-                            Button::new("hide-terminal")
-                                .small()
-                                .ghost()
-                                .icon(I::ChevronDown)
-                                .tooltip("收起终端，保留进程 (Ctrl+`)")
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    if let Some((owner, _)) = &s.origin {
-                                        let _ = owner
-                                            .update(cx, |desk, cx| desk.toggle_terminal(w, cx));
-                                    }
-                                })),
+                                .child(self.notice.clone()),
                         )
                     }),
             )
-            .child(self.surface(cx))
-            .when(!self.notice.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette().muted))
-                        .child(self.notice.clone()),
-                )
-            })
     }
 }
 #[cfg(all(test, feature = "ui-tests"))]

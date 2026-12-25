@@ -260,13 +260,33 @@ impl Desk {
                     })),
             )
             .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(palette().muted))
-                    .child(if self.write {
-                        "保存文件后刷新并核对。仅影响新启动的进程。"
-                    } else {
-                        "编辑或创建文件需先允许本地编辑器写入。"
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(palette().muted))
+                            .child(if self.write {
+                                "保存文件后刷新并核对。仅影响新启动的进程。"
+                            } else {
+                                "编辑或创建文件需先允许本地编辑器写入。"
+                            }),
+                    )
+                    .when(!self.write, |row| {
+                        row.child(
+                            Button::new("env-enable-local-write")
+                                .small()
+                                .outline()
+                                .label("允许本地写入")
+                                .disabled(self.composer_blocked() || self.job.is_some())
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if !s.composer_blocked() && s.job.is_none() {
+                                        s.write = true;
+                                        s.confirm_commit = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
                     }),
             );
         match status {

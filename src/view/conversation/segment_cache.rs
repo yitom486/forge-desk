@@ -24,7 +24,7 @@ pub(crate) struct Segments {
 }
 
 impl Segments {
-    pub(super) fn trim(&self, keep: usize) {
+    pub(in crate::view) fn trim(&self, keep: usize) {
         self.entries.borrow_mut().truncate(keep);
     }
 

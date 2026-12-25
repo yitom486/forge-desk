@@ -4,6 +4,7 @@ mod blocks;
 mod math;
 use super::*;
 use assets::Source;
+pub(in crate::view) use assets::load_workspace_image;
 pub(in crate::view) use blocks::RichContext;
 pub(in crate::view::conversation) use blocks::wrap_details_blocks;
 use gpui_kit::{
@@ -75,6 +76,68 @@ fn confirm(url: Url, w: &mut Window, cx: &mut App) {
                     ),
             )
             .on_ok(|_, _, _| false)
+    });
+}
+
+pub(in crate::view::conversation) fn cached_thumb(
+    db: &Path,
+    sha256: &str,
+    mime: &str,
+    w: &mut Window,
+    cx: &mut App,
+) -> Option<Result<Arc<RenderImage>, &'static str>> {
+    if let Some(mem) = cx
+        .try_global::<crate::media_cache::Thumbnails>()
+        .and_then(|t| t.get(sha256))
+    {
+        return Some(Ok(mem));
+    }
+    let source = Source::CachedMedia {
+        db: Arc::new(db.to_path_buf()),
+        sha256: SharedString::from(sha256.to_owned()),
+        mime: SharedString::from(mime.to_owned()),
+        full: false,
+    };
+    source.fetch(w, cx)
+}
+
+pub(in crate::view::conversation) fn enlarge_cached(
+    title: SharedString,
+    db: PathBuf,
+    sha256: String,
+    mime: String,
+    fallback: Arc<RenderImage>,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    let source = Source::CachedMedia {
+        db: Arc::new(db),
+        sha256: SharedString::from(sha256),
+        mime: SharedString::from(mime),
+        full: true,
+    };
+    w.open_dialog(cx, move |d, w, cx| {
+        let viewport = w.viewport_size();
+        let shown = source
+            .fetch(w, cx)
+            .and_then(Result::ok)
+            .unwrap_or_else(|| fallback.clone());
+        d.title(div().truncate().child(title.clone()))
+            .w((viewport.width - px(72.)).min(px(1260.)))
+            .child(
+                img(shown)
+                    .w_full()
+                    .h(viewport.height * 0.65)
+                    .object_fit(ObjectFit::Contain),
+            )
+            .footer(
+                h_flex().justify_end().child(
+                    Button::new("close-preview")
+                        .outline()
+                        .label("关闭")
+                        .on_click(|_, w, cx| w.close_dialog(cx)),
+                ),
+            )
     });
 }
 
@@ -334,19 +397,84 @@ pub(super) fn attach_nested(text: TextView, ctx: &RichContext) -> TextView {
         .image_source(|_| ImageSource::from("icons/file.svg"))
 }
 
+pub(in crate::view) fn slice_has_media(slice: &str) -> bool {
+    let bytes = slice.as_bytes();
+    bytes.windows(2).any(|w| w == b"![")
+        || bytes.windows(7).any(|w| w.eq_ignore_ascii_case(b"mermaid"))
+}
+
+pub(in crate::view) fn slice_has_rich(slice: &str, allow_file_refs: bool) -> bool {
+    let bytes = slice.as_bytes();
+    if bytes.contains(&b'$')
+        || bytes.windows(2).any(|w| w == b"[!")
+        || bytes
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"<details"))
+        || bytes
+            .windows(9)
+            .any(|w| w.eq_ignore_ascii_case(b"</details"))
+        || bytes.windows(21).any(|w| w == b"__forgedesk_details__")
+        || ((bytes.contains(&b'`') || bytes.contains(&b'~'))
+            && (bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"diff"))
+                || bytes.windows(5).any(|w| w.eq_ignore_ascii_case(b"patch"))))
+    {
+        return true;
+    }
+    if !allow_file_refs || !bytes.contains(&b'`') {
+        return false;
+    }
+    for line in slice.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || ((trimmed.starts_with('|') || trimmed.ends_with('|'))
+                && trimmed.bytes().filter(|&b| b == b'|').count() >= 2)
+        {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(open) = rest.find('`') {
+            rest = &rest[open + 1..];
+            if rest.starts_with('`') {
+                rest = rest.trim_start_matches('`');
+                continue;
+            }
+            let Some(close) = rest.find('`') else {
+                break;
+            };
+            if blocks::parse_workspace_ref(&rest[..close]).is_some() {
+                return true;
+            }
+            rest = &rest[close + 1..];
+        }
+    }
+    false
+}
+
 pub(in crate::view) fn attach(text: TextView, ctx: RichContext) -> TextView {
     let text = attach_links(text, ctx.desk.clone());
-    if !ctx.rich && !ctx.media && ctx.root.is_none() {
-        // Plain prose skips custom AST plugins while keeping links gated and
-        // images locked to the placeholder icon.
-        return text.image_source(|_| ImageSource::from("icons/file.svg"));
+    // When a slice needs neither custom rich blocks nor media plugins, leave
+    // MarkdownExtensions at its gpui-base default (which already enables safe
+    // raw_html while keeping parser configuration identical to TextViewState::markdown,
+    // avoiding a redundant second full-document parse on first layout).
+    if !ctx.rich && !ctx.media {
+        let Some(root) = ctx.root.map(Arc::new) else {
+            return text.image_source(|_| ImageSource::from("icons/file.svg"));
+        };
+        return text.image_source(move |uri| {
+            let source = Source::Local(root.clone(), uri.to_string().into());
+            ImageSource::Custom(Arc::new(move |w, cx| {
+                source.fetch(w, cx).map(|result| {
+                    result.map_err(|msg| ImageCacheError::Other(Arc::new(anyhow::anyhow!(msg))))
+                })
+            }))
+        });
     }
-    // Keep safe inline HTML (`<sub>`, `<sup>`, `<br>`, `<strong>`, etc.) enabled
-    // consistently across all turns: `gpui-base` drops `<script>`/`<style>`, links
-    // are gated above, and images are locked to workspace-only or placeholder icons.
-    let mut extensions = blocks::install(MarkdownExtensions::default().raw_html(true), ctx.clone());
+    let mut extensions = MarkdownExtensions::default().raw_html(true);
+    if ctx.rich {
+        extensions = blocks::install(extensions, ctx.clone());
+    }
     let root = ctx.root.map(Arc::new);
-    if ctx.media || root.is_some() {
+    if ctx.media {
         let pictures = Pictures(root.clone());
         extensions = extensions
             .plugin(pictures.clone())
@@ -373,7 +501,27 @@ pub(in crate::view) fn attach(text: TextView, ctx: RichContext) -> TextView {
 
 #[cfg(test)]
 mod tests {
-    use super::external;
+    use super::{external, slice_has_media, slice_has_rich};
+    #[test]
+    fn slice_detectors_gate_plugins_precisely() {
+        assert!(!slice_has_rich(
+            "普通中文段落和 `TextViewState` 代码名。",
+            true
+        ));
+        assert!(!slice_has_rich(
+            "| 文件 | 说明 |\n| --- | --- |\n| `src/main.rs` | 表格内走缓存 |\n",
+            true
+        ));
+        assert!(slice_has_rich("请检查 `src/main.rs` 的入口。", true));
+        assert!(!slice_has_rich("请检查 `src/main.rs` 的入口。", false));
+        assert!(slice_has_rich("公式 $O(n)$ 与说明", false));
+        assert!(slice_has_rich("> [!TIP]\n> 提示", false));
+        assert!(slice_has_rich("```diff\n-a\n+b\n```", false));
+        assert!(!slice_has_media("普通段落与表格"));
+        assert!(slice_has_media("![图](a.png)"));
+        assert!(slice_has_media("```mermaid\nflowchart LR\nA-->B\n```"));
+    }
+
     #[test]
     fn external_links_require_a_web_origin_without_credentials() {
         assert_eq!(

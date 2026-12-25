@@ -34,8 +34,21 @@ pub(in crate::view::conversation) fn question_height(question: &str, expanded: b
     if question.is_empty() {
         return 0.;
     }
-    let visual_lines = wrapped_lines(question, 56, if expanded { 120 } else { 8 });
-    QUESTION_CHROME_PX + (visual_lines as f32) * PROSE_LINE_PX
+    let (body, attachments) = crate::media_cache::parse_question_attachments(question);
+    let text_height = if body.is_empty() {
+        0.
+    } else {
+        let visual_lines = wrapped_lines(body, 56, if expanded { 120 } else { 8 });
+        (visual_lines as f32) * PROSE_LINE_PX
+    };
+    let media_height = if attachments.is_empty() {
+        0.
+    } else if attachments.iter().any(|a| a.is_image()) {
+        118.
+    } else {
+        38.
+    };
+    QUESTION_CHROME_PX + text_height + media_height
 }
 
 /// Estimates the rendered pixel height of one Markdown or raw-source answer slice.

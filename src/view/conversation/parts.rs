@@ -10,8 +10,8 @@ pub(crate) struct AnswerParts {
     cuts: Vec<usize>,
     source_cuts: Vec<usize>,
     raw: bool,
-    pub(super) has_media: bool,
-    pub(super) has_rich: bool,
+    pub(in crate::view) has_media: bool,
+    pub(in crate::view) has_rich: bool,
     // Saved turns are immutable. A mode change invalidates just this turn's height.
     height: std::cell::Cell<Option<(bool, bool, f32)>>,
     cursor: cursor::Cursor,
@@ -46,6 +46,16 @@ impl AnswerParts {
         } else {
             &self.cuts
         }
+    }
+
+    pub(in crate::view) fn page_count(&self) -> usize {
+        1 + self.boundaries().len()
+    }
+
+    pub(in crate::view) fn page_bounds(&self, index: usize) -> (usize, Option<usize>) {
+        let cuts = self.boundaries();
+        let start = if index == 0 { 0 } else { cuts[index - 1] };
+        (start, cuts.get(index).copied())
     }
 
     pub(super) fn first_cut(&self) -> Option<usize> {

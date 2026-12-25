@@ -31,6 +31,6 @@ function Invoke-ForgeDeskCargo {
 }
 
 Write-Output 'Building local Codex and ACP test programs...'
-Invoke-ForgeDeskCargo 'install --quiet --locked acp-client --version =0.1.3 --debug --force --root target/test-peer --features test-agent,codex --bin codex-test-server --bin acp-test-agent --target-dir target/test-peer/build'
+Invoke-ForgeDeskCargo 'install --quiet --locked acp-client --version =0.1.4 --debug --force --root target/test-peer --features test-agent,codex --bin codex-test-server --bin acp-test-agent --target-dir target/test-peer/build'
 Write-Output 'Running ForgeDesk tests...'
 Invoke-ForgeDeskCargo 'test --quiet --locked --features ui-tests,dev-reload -- --include-ignored --test-threads=1' -Peer (Join-Path $root 'target\test-peer\bin\codex-test-server.exe')

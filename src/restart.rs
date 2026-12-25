@@ -6,7 +6,12 @@ use gpui_kit::component::WindowExt;
 pub(crate) struct Resume(pub(crate) Option<(PathBuf, String)>);
 
 pub(crate) fn idle(cx: &mut App, from_preferences: bool) -> Option<Resume> {
-    if cx.windows().len() != 1 || cx.global::<view::Tasks>().any_running() {
+    if cx.windows().len() != 1
+        || cx.global::<view::Tasks>().any_running()
+        || cx
+            .try_global::<crate::background_host::BackgroundHost>()
+            .is_some_and(crate::background_host::BackgroundHost::any_running)
+    {
         return None;
     }
     let (handle, desk) = view::windows::<Desk>(cx).next()?;
@@ -24,7 +29,7 @@ pub(crate) fn idle(cx: &mut App, from_preferences: bool) -> Option<Resume> {
         || s.find.is_some()
         || s.queue.editing
         || s.queue.steering
-        || !s.data.queued.is_empty()
+        || s.has_queued()
         || s.cancelling
         || s.data.pending
         || s.loading

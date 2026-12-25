@@ -26,7 +26,8 @@ impl Launch {
             permissions: stdio::Permissions::new(policy),
             limits: stdio::Limits {
                 setup: Duration::from_secs(20),
-                turn: Duration::from_secs(600),
+                turn: Duration::from_secs(3600),
+                idle: Some(Duration::from_secs(300)),
                 ..Default::default()
             },
             mcp_servers: request.servers.clone(),
