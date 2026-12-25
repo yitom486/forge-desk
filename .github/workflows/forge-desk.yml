@@ -75,7 +75,7 @@ jobs:
             if [ "$SECONDS" -ge "$DEADLINE" ]; then
               echo "=== macOS test watchdog triggered after 180s ==="
               ps -axo pid,ppid,pgid,stat,comm,args | grep -E 'PID|forge_desk|zsh|bash|sh' || true
-              FORGE_PID=$(pgrep -f 'target/debug/deps/forge_desk-' | head -n 1 || true)
+              FORGE_PID=$(pgrep -f 'forge_desk-' | head -n 1 || true)
               if [ -n "$FORGE_PID" ]; then
                 echo "=== Sampling forge_desk PID $FORGE_PID ==="
                 /usr/bin/sample "$FORGE_PID" 1 -file /tmp/forge-sample.txt || true

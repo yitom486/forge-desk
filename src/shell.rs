@@ -1,10 +1,15 @@
 use std::path::Path;
 use std::{
     io::{Read, Write},
-    sync::mpsc::{SyncSender, sync_channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
     thread,
+    time::Duration,
 };
-use tokio::sync::mpsc::{Receiver, channel};
+use tokio::sync::mpsc::{Receiver, Sender, channel, error::TrySendError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PtySize {
@@ -31,24 +36,57 @@ pub(crate) enum Output {
 #[cfg(unix)]
 pub(crate) struct Shell {
     child: std::process::Child,
-    input: SyncSender<Input>,
+    input: Option<SyncSender<Input>>,
+    closing: Arc<AtomicBool>,
 }
 
 #[cfg(windows)]
 pub(crate) struct Shell {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     input: SyncSender<Input>,
+    closing: Arc<AtomicBool>,
+}
+
+fn deliver_output(out: &mut Option<Sender<Output>>, closing: &AtomicBool, mut msg: Output) {
+    loop {
+        if closing.load(Ordering::Acquire) {
+            *out = None;
+            return;
+        }
+        let Some(tx) = out.as_ref() else {
+            return;
+        };
+        match tx.try_send(msg) {
+            Ok(()) => return,
+            Err(TrySendError::Closed(_)) => {
+                *out = None;
+                return;
+            }
+            Err(TrySendError::Full(returned)) => {
+                msg = returned;
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 impl Shell {
     pub(crate) fn send(&self, bytes: Vec<u8>) -> bool {
-        self.input.try_send(Input::Keys(bytes)).is_ok()
+        #[cfg(unix)]
+        let sender = self.input.as_ref();
+        #[cfg(windows)]
+        let sender = Some(&self.input);
+        sender.is_some_and(|tx| tx.try_send(Input::Keys(bytes)).is_ok())
     }
 
     // Serialize resizes with keystrokes off the GPUI thread. ConPTY may block
     // while flushing a full command's output during ResizePseudoConsole.
     pub(crate) fn resize(&self, size: PtySize) -> bool {
-        self.input.try_send(Input::Resize(size)).is_ok()
+        #[cfg(unix)]
+        let sender = self.input.as_ref();
+        #[cfg(windows)]
+        let sender = Some(&self.input);
+        sender.is_some_and(|tx| tx.try_send(Input::Resize(size)).is_ok())
     }
 
     #[cfg(unix)]
@@ -57,7 +95,7 @@ impl Shell {
         size: PtySize,
         env: &crate::project_env::Env,
     ) -> anyhow::Result<(Self, Receiver<Output>)> {
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
 
         // Serialize Unix PTY fork/exec calls so concurrent spawns on macOS do
         // not race on std's exec-status pipe close-on-exec window.
@@ -92,6 +130,8 @@ impl Shell {
 
         let pty = Arc::new(pty);
         let reader_pty = Arc::clone(&pty);
+        let closing = Arc::new(AtomicBool::new(false));
+        let reader_closing = Arc::clone(&closing);
         let (out, rx) = channel(32);
         let errors = out.downgrade();
         let (keys, input) = sync_channel(128);
@@ -100,18 +140,22 @@ impl Shell {
             .name("pty-output".into())
             .spawn(move || {
                 let mut reader = &*reader_pty;
+                let mut out = Some(out);
                 let mut bytes = [0; 8192];
                 loop {
                     match reader.read(&mut bytes) {
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            if out
-                                .blocking_send(Output::Bytes(bytes[..n].to_vec()))
-                                .is_err()
-                            {
-                                break;
-                            }
+                            // Keep draining the PTY master until EOF/EIO even
+                            // after the UI receiver closes: on macOS XNU,
+                            // `ttyclose()`/`ttywait()` blocks child exit until
+                            // the kernel output queue drains or master closes.
+                            deliver_output(
+                                &mut out,
+                                &reader_closing,
+                                Output::Bytes(bytes[..n].to_vec()),
+                            );
                         }
                     }
                 }
@@ -137,14 +181,21 @@ impl Shell {
                                 .is_err()
                                 && let Some(out) = errors.upgrade()
                             {
-                                let _ = out.blocking_send(Output::ResizeFailed);
+                                let _ = out.try_send(Output::ResizeFailed);
                             }
                         }
                     }
                 }
             })?;
 
-        Ok((Self { child, input: keys }, rx))
+        Ok((
+            Self {
+                child,
+                input: Some(keys),
+                closing,
+            },
+            rx,
+        ))
     }
 
     #[cfg(windows)]
@@ -169,6 +220,8 @@ impl Shell {
         cmd.env("COLORTERM", "truecolor");
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
+        let closing = Arc::new(AtomicBool::new(false));
+        let reader_closing = Arc::clone(&closing);
         let (out, rx) = channel(32);
         let errors = out.downgrade();
         let (keys, input) = sync_channel(128);
@@ -182,6 +235,7 @@ impl Shell {
                     matched: 0,
                     startup,
                 });
+                let mut out = Some(out);
                 let mut bytes = [0; 8192];
                 loop {
                     match reader.read(&mut bytes) {
@@ -193,12 +247,11 @@ impl Shell {
                             {
                                 query = None;
                             }
-                            if out
-                                .blocking_send(Output::Bytes(bytes[..n].to_vec()))
-                                .is_err()
-                            {
-                                break;
-                            }
+                            deliver_output(
+                                &mut out,
+                                &reader_closing,
+                                Output::Bytes(bytes[..n].to_vec()),
+                            );
                         }
                     }
                 }
@@ -235,7 +288,7 @@ impl Shell {
                                 .is_err()
                                 && let Some(out) = errors.upgrade()
                             {
-                                let _ = out.blocking_send(Output::ResizeFailed);
+                                let _ = out.try_send(Output::ResizeFailed);
                             }
                         }
                     }
@@ -244,6 +297,7 @@ impl Shell {
         let shell = Self {
             child: pair.slave.spawn_command(cmd)?,
             input: keys,
+            closing,
         };
         drop(pair.slave);
         Ok((shell, rx))
@@ -279,6 +333,11 @@ fn default_unix_shell(env: &crate::project_env::Env) -> String {
 
 impl Drop for Shell {
     fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        #[cfg(unix)]
+        {
+            self.input = None;
+        }
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -442,5 +501,31 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn drop_shell_after_closing_output_receiver_never_hangs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (shell, output) = Shell::start(
+            &tmp.path().canonicalize().unwrap(),
+            PtySize::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        let cmd = if cfg!(windows) {
+            "for /L %i in (1,1,400) do @echo line-%i\r"
+        } else {
+            "i=0; while [ $i -lt 400 ]; do echo line-$i; i=$((i+1)); done\r"
+        };
+        assert!(shell.send(cmd.as_bytes().to_vec()));
+        thread::sleep(Duration::from_millis(150));
+        drop(output);
+        let start = std::time::Instant::now();
+        drop(shell);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "dropping shell after receiver closed took {:?}",
+            start.elapsed()
+        );
     }
 }
