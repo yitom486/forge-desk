@@ -117,32 +117,41 @@ impl Source {
 
 fn resolve_local_image_src(root: &Path, src: &str) -> anyhow::Result<PathBuf> {
     use anyhow::ensure;
-    ensure!(src.len() <= 2048 && !src.contains(['?', '#']));
     let trimmed = src.trim();
-    if let Ok(url) = url::Url::parse(trimmed) {
+    ensure!(trimmed.len() <= 2048 && !trimmed.contains('#'));
+    let root_simple = dunce::simplified(root);
+    let is_windows_drive = trimmed.as_bytes().get(1) == Some(&b':')
+        && trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic);
+    if !is_windows_drive && let Ok(url) = url::Url::parse(trimmed) {
         ensure!(url.scheme() == "file", "只允许工作区内的本地图片");
+        ensure!(url.query().is_none() && url.fragment().is_none());
         let abs = url
             .to_file_path()
             .map_err(|()| anyhow::anyhow!("无效的本地文件链接"))?;
-        let rel = abs
-            .strip_prefix(root)
+        let rel = dunce::simplified(&abs)
+            .strip_prefix(root_simple)
             .map_err(|_| anyhow::anyhow!("图片不在当前工作区内"))?;
         return crate::files::resolve(root, rel);
     }
     let decoded = percent_encoding::percent_decode_str(trimmed).decode_utf8()?;
-    let candidate = Path::new(decoded.as_ref());
-    if candidate.is_absolute() {
+    let normalized = dunce::simplified(Path::new(decoded.as_ref()));
+    let normalized_str = normalized.to_string_lossy();
+    ensure!(!normalized_str.contains('?'));
+    if normalized.is_absolute() {
         ensure!(
-            !decoded.starts_with("//") && !decoded.starts_with("\\\\"),
+            !normalized_str.starts_with("//") && !normalized_str.starts_with("\\\\"),
             "不支持网络共享路径"
         );
-        let rel = candidate
-            .strip_prefix(root)
+        let rel = normalized
+            .strip_prefix(root_simple)
             .map_err(|_| anyhow::anyhow!("图片不在当前工作区内"))?;
         return crate::files::resolve(root, rel);
     }
     let relative = decoded.strip_prefix("./").unwrap_or(&decoded);
-    ensure!(!relative.contains(['\\', ':']) && !relative.starts_with('/'));
+    ensure!(!relative.contains(['\\', ':', '?']) && !relative.starts_with('/'));
     crate::files::resolve(root, Path::new(relative))
 }
 
@@ -447,12 +456,22 @@ mod tests {
             picture(&root, "./图%20片.png").unwrap().dimensions(),
             (15, 12)
         );
-        // In-workspace absolute path & file:// URL are accepted; out-of-workspace paths stay blocked.
+        // In-workspace absolute path (including Windows \\?\ verbatim and simplified drive
+        // forms) & file:// URL are accepted; out-of-workspace paths stay blocked.
         let abs = root.join("图 片.png");
         assert_eq!(
             picture(&root, abs.to_str().unwrap()).unwrap().dimensions(),
             (15, 12)
         );
+        let simple = dunce::simplified(&abs);
+        assert_eq!(
+            picture(&root, simple.to_str().unwrap())
+                .unwrap()
+                .dimensions(),
+            (15, 12)
+        );
+        let slash = simple.to_str().unwrap().replace('\\', "/");
+        assert_eq!(picture(&root, &slash).unwrap().dimensions(), (15, 12));
         let file_url = url::Url::from_file_path(&abs).unwrap();
         assert_eq!(
             picture(&root, file_url.as_str()).unwrap().dimensions(),
@@ -476,7 +495,11 @@ mod tests {
             ".git/hidden.png",
             "data:image/png,x",
             "file:///x",
+            "图 片.png?v=1",
+            "图 片.png#top",
             "//network/share",
+            "\\\\network\\share",
+            "\\\\?\\UNC\\network\\share\\a.png",
             "C:/users/a.png",
         ] {
             assert!(picture(&root, path).is_err(), "{path}");
