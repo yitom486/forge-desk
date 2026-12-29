@@ -1,0 +1,166 @@
+diff --git a/src/adapters/codex/events.rs b/src/adapters/codex/events.rs
+--- a/src/adapters/codex/events.rs
++++ b/src/adapters/codex/events.rs
+@@ -13,6 +13,16 @@
+     pub tool: Option<String>,
+     /// Native execution status, when supplied.
+     pub status: Option<String>,
++    /// Allow-listed operation, never arbitrary command text or arguments.
++    pub operation: Option<&'static str>,
++    /// Native process exit code, if provided.
++    pub exit_code: Option<i32>,
++    /// Provider-reported duration in milliseconds.
++    pub duration_ms: Option<u64>,
++    /// Size of the reported output snapshot, excluding the content.
++    pub output_bytes: Option<usize>,
++    /// Recognized diagnostic category. Never contains provider text.
++    pub diagnostic: Option<&'static str>,
+ }
+
+ impl ToolInfo {
+@@ -48,8 +58,117 @@
+             server: field("server"),
+             tool: field("tool"),
+             status: field("status"),
++            operation: (kind == "commandExecution")
++                .then(|| operation(item))
++                .flatten(),
++            exit_code: item["exitCode"].as_i64().and_then(|n| n.try_into().ok()),
++            duration_ms: item["durationMs"].as_u64(),
++            output_bytes: item["aggregatedOutput"].as_str().map(str::len),
++            diagnostic: diagnostic(item),
+         })
+     }
++}
++
++// Only report constants. Neither an unrecognized executable nor user arguments
++// may leak into the public metadata. Prefer the server's parsed command actions.
++fn operation(item: &Value) -> Option<&'static str> {
++    if let Some(actions) = item["commandActions"].as_array() {
++        if actions.len() > 1 {
++            return Some("multi");
++        }
++        match actions.first().and_then(|a| a["type"].as_str()) {
++            Some("read") => return Some("read"),
++            Some("listFiles") => return Some("listFiles"),
++            Some("search") => return Some("search"),
++            _ => {}
++        }
++    }
++    let cmd = item["command"].as_str()?;
++    let mut words = cmd
++        .get(..cmd.floor_char_boundary(512))?
++        .split_ascii_whitespace();
++    let program = |word: &str| {
++        word.trim_matches(['"', '\''])
++            .rsplit(['/', '\\'])
++            .next()
++            .unwrap_or_default()
++            .to_ascii_lowercase()
++    };
++    let mut exe = program(words.next()?);
++    if matches!(
++        exe.trim_end_matches(".exe"),
++        "sh" | "bash" | "zsh" | "pwsh" | "powershell" | "cmd"
++    ) {
++        words.by_ref().find(|w| {
++            matches!(
++                w.to_ascii_lowercase().as_str(),
++                "-lc" | "-c" | "-command" | "/c"
++            )
++        })?;
++        exe = program(words.next()?);
++    }
++    let exe = exe.trim_end_matches(".exe");
++    let sub = words.next().unwrap_or_default().trim_matches(['"', '\'']);
++    Some(match (exe, sub) {
++        ("git", "status") => "git status",
++        ("git", "diff") => "git diff",
++        ("git", "log") => "git log",
++        ("git", "show") => "git show",
++        ("git", "grep") => "git grep",
++        ("git", _) => "git",
++        ("cargo", "test") => "cargo test",
++        ("cargo", "check") => "cargo check",
++        ("cargo", "clippy") => "cargo clippy",
++        ("cargo", "build") => "cargo build",
++        ("cargo", "fmt") => "cargo fmt",
++        ("go", "test") => "go test",
++        ("go", "build") => "go build",
++        ("go", "vet") => "go vet",
++        ("npm", "test") => "npm test",
++        ("pnpm", "test") => "pnpm test",
++        ("pytest", _) => "pytest",
++        ("rg", _) => "rg",
++        ("grep", _) => "grep",
++        ("find", _) => "find",
++        ("ls", _) => "ls",
++        ("cat", _) => "cat",
++        ("get-content", _) => "Get-Content",
++        ("get-childitem", _) => "Get-ChildItem",
++        ("select-string", _) => "Select-String",
++        ("head", _) => "head",
++        ("tail", _) => "tail",
++        ("sed", _) => "sed",
++        ("pwd", _) => "pwd",
++        ("apply_patch", _) => "apply_patch",
++        ("python" | "python3", _) => "python",
++        ("node", _) => "node",
++        ("cargo", _) => "cargo",
++        ("npm", _) => "npm",
++        ("go", _) => "go",
++        _ => return None,
++    })
++}
++
++fn diagnostic(item: &Value) -> Option<&'static str> {
++    if item["status"] != "failed" && item["exitCode"].as_i64().is_none_or(|n| n == 0) {
++        return None;
++    }
++    let text = item["error"]["message"]
++        .as_str()
++        .or_else(|| item["aggregatedOutput"].as_str())?;
++    let excerpt = text[..text.floor_char_boundary(4096)].to_ascii_lowercase();
++    [
++        "permission denied",
++        "access is denied",
++        "command not found",
++        "no such file or directory",
++        "timed out",
++        "connection refused",
++        "test failed",
++        "could not compile",
++    ]
++    .into_iter()
++    .find(|pattern| excerpt.contains(pattern))
+ }
+
+ /// Changes in native tool execution. Treat progress and output as sensitive.
+@@ -347,3 +466,27 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod display_tests {
++    use super::ToolInfo;
++    use serde_json::json;
++    #[test]
++    fn command_metadata_never_copies_arguments_or_output() {
++        let item = json!({"type":"commandExecution","status":"failed",
++            "command":"/bin/bash -lc 'cargo test --token private-key'",
++            "exitCode":101,"durationMs":42,"aggregatedOutput":"permission denied private-key"});
++        let info = ToolInfo::parse(&item).unwrap();
++        assert_eq!(info.operation, Some("cargo test"));
++        assert_eq!(info.exit_code, Some(101));
++        assert_eq!(info.duration_ms, Some(42));
++        assert_eq!(info.diagnostic, Some("permission denied"));
++        assert_eq!(info.output_bytes, Some(29));
++        assert!(!format!("{info:?}").contains("private-key"));
++        assert_eq!(super::operation(&json!({"command":"private-key"})), None);
++        assert_eq!(
++            super::operation(&json!({"commandActions":[{"type":"read","path":"private-key"}]})),
++            Some("read")
++        );
++    }
++}

@@ -1,1 +1,2 @@
 tests/fixtures/*.pdf binary
+scripts/*.patch text eol=lf

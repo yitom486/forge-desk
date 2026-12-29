@@ -1,0 +1,983 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -110,6 +110,7 @@
+ required-features = ["mcp-stdio"]
+
+ [dependencies.acp-client]
++path = "vendor/acp-client"
+ version = "=0.1.4"
+ features = ["runtimes"]
+ optional = true
+diff --git a/src/adapters/sqlite/ledger.rs b/src/adapters/sqlite/ledger.rs
+--- a/src/adapters/sqlite/ledger.rs
++++ b/src/adapters/sqlite/ledger.rs
+@@ -359,6 +359,20 @@
+             });
+         }
+         Ok(result)
++    }
++
++    fn completed_input(&self, key: &Key, request: &str) -> Result<Option<String>> {
++        let [workspace, principal, channel, name] = key.parts();
++        Ok(self
++            .0
++            .query_row(
++                "SELECT t.input FROM turns t JOIN sessions s ON s.id=t.session
++             WHERE s.workspace=? AND s.principal=? AND s.channel=? AND s.name=?
++               AND t.request=? AND t.phase='done'",
++                params![workspace, principal, channel, name, request],
++                |row| row.get(0),
++            )
++            .optional()?)
+     }
+
+     fn turn_parts(
+diff --git a/src/application/mod.rs b/src/application/mod.rs
+--- a/src/application/mod.rs
++++ b/src/application/mod.rs
+@@ -189,6 +189,13 @@
+         self.store.unfinished(workspace, principal, channel)
+     }
+
++    /// Original input for one completed request, scoped to this conversation.
++    pub fn completed_input(&self, key: &Key, request: &str) -> Result<Option<String>> {
++        validate(&key.parts())?;
++        validate(&[request])?;
++        self.store.completed_input(key, request)
++    }
++
+     /// Get structured history for the requested page. Legacy receipts have no entry.
+     pub fn turn_parts(
+         &self,
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -14,7 +14,9 @@
+ #[cfg(feature = "native")]
+ pub mod native;
+ mod parts;
+-pub use parts::{ChangeKind, ToolKind, ToolOutcome, TurnDiff, TurnPart, TurnParts};
++pub use parts::{
++    ChangeKind, ToolDetails, ToolKind, ToolOutcome, ToolReason, TurnDiff, TurnPart, TurnParts,
++};
+ mod policy;
+ mod receipt;
+ #[cfg(feature = "native")]
+diff --git a/src/native.rs b/src/native.rs
+--- a/src/native.rs
++++ b/src/native.rs
+@@ -8,7 +8,7 @@
+ mod pool;
+ #[cfg(feature = "chord")]
+ pub use metrics::{MetricsObserver, ToolTiming, TurnMetrics};
+-pub use pool::{PoolConfig, PoolStats, SessionPool};
++pub use pool::{ConnectionObserver, ConnectionState, PoolConfig, PoolStats, SessionPool};
+ #[cfg(feature = "chord")]
+ pub(crate) mod progress;
+ use crate::{
+diff --git a/src/native/connection.rs b/src/native/connection.rs
+--- a/src/native/connection.rs
++++ b/src/native/connection.rs
+@@ -95,7 +95,7 @@
+         CallbackInstall::Direct(callbacks),
+         cwd,
+         mode,
+-        &shared,
++        Some(&shared),
+     )
+     .await?;
+     Ok(Session {
+@@ -175,7 +175,7 @@
+         },
+         cwd,
+         mode,
+-        &shared,
++        Some(&shared),
+     )
+     .await?;
+     let lease = pool.lease(router, guard, false);
+@@ -341,15 +341,43 @@
+     Ok(result?)
+ }
+
++pub(super) async fn prepare_codex(
++    config: Box<codex::Config>,
++    callbacks: Callbacks,
++    cwd: &Path,
++    fingerprint: [u8; 32],
++) -> Result<WarmConnection, Error> {
++    let router = Arc::new(TurnRouter::default());
++    let install = CallbackInstall::Pooled {
++        router: router.clone(),
++        has_interactions: callbacks.interactions.is_some(),
++        review_codex: callbacks.review_codex,
++    };
++    // Configure the history hook without exposing the future turn's sinks.
++    let guard = router.bind(Callbacks {
++        capture: callbacks.capture.map(|_| Default::default()),
++        ..Default::default()
++    });
++    let conn = open_raw(Launch::Codex(config), install, cwd, OpenMode::New, None).await?;
++    drop(guard);
++    Ok(WarmConnection {
++        conn,
++        router,
++        fingerprint,
++        unbound: true,
++    })
++}
++
+ async fn open_raw(
+     launch: Launch,
+     install: CallbackInstall,
+     cwd: &Path,
+     mode: OpenMode<'_>,
+-    shared: &Rc<Shared>,
++    shared: Option<&Shared>,
+ ) -> Result<RawConnection, Error> {
++    let media = shared.and_then(|s| s.media.as_ref());
+     match launch {
+-        Launch::Acp(setup) => open_acp(*setup, install, cwd, mode, shared.media.as_ref()).await,
++        Launch::Acp(setup) => open_acp(*setup, install, cwd, mode, media).await,
+         Launch::Codex(config) => {
+             let config = match install {
+                 CallbackInstall::Direct(callbacks) => apply_direct_codex(*config, callbacks),
+@@ -377,7 +405,7 @@
+                         chat.select_model(model, level).await?;
+                     }
+                 }
+-                if let Some(media) = &shared.media {
++                if let Some(media) = media {
+                     let caps = chat.input_modalities().await?;
+                     media.check(caps.image, caps.audio)?;
+                 }
+@@ -388,7 +416,9 @@
+                 chat.disconnect().await?;
+                 return Err(error.into());
+             }
+-            shared.model.set(Some(chat.model().to_owned()));
++            if let Some(shared) = shared {
++                shared.model.set(Some(chat.model().to_owned()));
++            }
+             Ok(RawConnection::Codex(Box::new(chat), model.is_some()))
+         }
+     }
+diff --git a/src/native/controls.rs b/src/native/controls.rs
+--- a/src/native/controls.rs
++++ b/src/native/controls.rs
+@@ -1,6 +1,24 @@
+ //! Native capabilities, dynamic options and metadata for application controls.
+ use super::{Agent, ClientError, Error, Launch, codex, stdio};
++use crate::{ToolDetails, ToolReason};
+ use std::path::Path;
++
++// Only structured tool identifiers are eligible. Titles can contain arbitrary input.
++fn tool_name(server: Option<&str>, name: Option<&str>) -> Option<String> {
++    let valid = |s: &&str| {
++        !s.is_empty()
++            && s.len() <= 64
++            && s.bytes()
++                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
++            && !s.starts_with("sk-")
++            && !s.starts_with("ghp_")
++    };
++    let name = name.filter(valid)?;
++    Some(match server.filter(valid) {
++        Some(server) => format!("{server} / {name}"),
++        None => name.to_owned(),
++    })
++}
+
+ /// Handshake information. Authentication methods are not a login result.
+ pub enum Probe {
+@@ -71,6 +89,7 @@
+     pub name: Option<String>,
+     pub state: Option<ToolState>,
+     pub files: Option<usize>,
++    pub details: ToolDetails,
+ }
+
+ impl From<stdio::ToolEvent> for ToolEvent {
+@@ -87,6 +106,11 @@
+             turn_id: None,
+             kind: e.kind.map(|k| format!("{k:?}")),
+             server: None,
++            details: ToolDetails {
++                operation: tool_name(None, e.name.as_deref()),
++                reason: (state == Some(ToolState::Failed)).then_some(ToolReason::Failed),
++                ..Default::default()
++            },
+             name: e.name,
+             state,
+             files: None,
+@@ -104,6 +128,7 @@
+             name: None,
+             state: None,
+             files: None,
++            details: ToolDetails::default(),
+         };
+         let (info, state) = match e.activity {
+             A::Started(i) => (i, ToolState::Running),
+@@ -123,6 +148,35 @@
+             }
+             _ => return None,
+         };
++        let state = if state == ToolState::Completed && info.exit_code.is_some_and(|n| n != 0) {
++            ToolState::Failed
++        } else {
++            state
++        };
++        event.details = ToolDetails {
++            operation: match info.kind.as_str() {
++                "commandExecution" => info.operation.map(str::to_owned),
++                "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" => {
++                    tool_name(info.server.as_deref(), info.tool.as_deref())
++                }
++                "imageView" | "imageGeneration" | "webSearch" | "sleep" => Some(info.kind.clone()),
++                _ => None,
++            },
++            exit_code: info.exit_code,
++            output_bytes: info.output_bytes,
++            duration_ms: info.duration_ms,
++            diagnostic: info.diagnostic.map(str::to_owned),
++            reason: match state {
++                ToolState::Failed => Some(match info.status.as_deref() {
++                    Some("declined") => ToolReason::Declined,
++                    Some("cancelled" | "canceled") => ToolReason::Cancelled,
++                    Some("interrupted") => ToolReason::Interrupted,
++                    _ => ToolReason::Failed,
++                }),
++                ToolState::Unconfirmed => Some(ToolReason::UnknownStatus),
++                _ => None,
++            },
++        };
+         event.state = Some(state);
+         event.kind = Some(info.kind);
+         event.server = info.server;
+diff --git a/src/native/history.rs b/src/native/history.rs
+--- a/src/native/history.rs
++++ b/src/native/history.rs
+@@ -26,6 +26,7 @@
+     root: PathBuf,
+     parts: TurnParts,
+     tools: HashMap<String, usize>,
++    started: HashMap<usize, std::time::Instant>,
+     last_summary: Option<(String, u64)>,
+     bytes: usize,
+     paths: usize,
+@@ -42,7 +43,7 @@
+     }
+
+     /// Opt in to structured completed history, replacing the native detail handler.
+-    /// Only published summaries, tool categories, outcomes and relative paths are stored.
++    /// Only public summaries, bounded tool metadata, outcomes and relative paths are stored.
+     pub fn with_history_parts(mut self) -> Self {
+         self.callbacks.capture.get_or_insert_default();
+         self
+@@ -60,8 +61,8 @@
+         self.data.lock().unwrap().root = root.to_owned();
+         let next = sink.take();
+         let data = self.data.clone();
+-        *sink = Some(Arc::new(move |event| {
+-            data.lock().unwrap().tool(&event);
++        *sink = Some(Arc::new(move |mut event| {
++            data.lock().unwrap().tool(&mut event);
+             if let Some(next) = &next {
+                 next(event);
+             }
+@@ -70,6 +71,18 @@
+
+     pub(super) fn take(&self) -> TurnParts {
+         let mut record = std::mem::take(&mut *self.data.lock().unwrap());
++        for item in &mut record.parts.items {
++            if let TurnPart::Tool {
++                outcome: ToolOutcome::Unconfirmed,
++                details,
++                ..
++            } = item
++            {
++                details
++                    .reason
++                    .get_or_insert(crate::ToolReason::MissingCompletion);
++            }
++        }
+         if let Some(diff) = record.snapshot {
+             record.parts.files = file_headers(&record.root, &diff);
+             if record.parts.files.is_none() {
+@@ -300,16 +313,18 @@
+         self.parts.items.push(TurnPart::Tool {
+             kind: ToolKind::Other,
+             outcome: ToolOutcome::Unconfirmed,
++            details: Default::default(),
+             changes: Vec::new(),
+         });
+         Some(ix)
+     }
+
+-    fn tool(&mut self, e: &ToolEvent) {
++    fn tool(&mut self, e: &mut ToolEvent) {
+         let Some(ix) = self.slot(&e.id) else { return };
+         let TurnPart::Tool {
+             kind,
+             outcome,
++            details,
+             changes,
+         } = &mut self.parts.items[ix]
+         else {
+@@ -330,13 +345,28 @@
+                 file.change = ChangeKind::Delete;
+             }
+         }
++        // Partial patches and late starts must not undo a terminal result.
++        if *outcome != ToolOutcome::Unconfirmed || details.reason.is_some() {
++            return;
++        }
+         if let Some(state) = e.state {
++            if state == ToolState::Running {
++                self.started
++                    .entry(ix)
++                    .or_insert_with(std::time::Instant::now);
++            } else if let Some(start) = self.started.remove(&ix) {
++                e.details
++                    .duration_ms
++                    .get_or_insert(start.elapsed().as_millis() as u64);
++            }
+             *outcome = match state {
+                 ToolState::Completed => ToolOutcome::Completed,
+                 ToolState::Failed => ToolOutcome::Failed,
+                 ToolState::Running | ToolState::Unconfirmed => ToolOutcome::Unconfirmed,
+             }
+         }
++        details.merge(&e.details);
++        e.details = details.clone();
+     }
+
+     fn replace<'a>(&mut self, id: &str, files: impl Iterator<Item = (&'a Path, ChangeKind)>) {
+@@ -371,6 +401,65 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn terminal_reasons_and_old_history_are_unambiguous() {
++        use crate::ToolReason;
++        let old = r#"{"type":"tool","kind":"execute","outcome":"failed","changes":[]}"#;
++        let part: TurnPart = serde_json::from_str(old).unwrap();
++        assert_eq!(serde_json::to_string(&part).unwrap(), old);
++        for (status, expected) in [
++            ("declined", ToolReason::Declined),
++            ("cancelled", ToolReason::Cancelled),
++            ("interrupted", ToolReason::Interrupted),
++            ("failed", ToolReason::Failed),
++            ("unknown", ToolReason::UnknownStatus),
++        ] {
++            let capture = Capture::default();
++            let mut sink = None;
++            capture.prepare(Path::new("."), &mut sink);
++            let send = sink.unwrap();
++            let info = codex::ToolInfo {
++                kind: "commandExecution".into(),
++                server: None,
++                tool: None,
++                status: Some(status.to_owned()),
++                operation: Some("git status"),
++                duration_ms: Some(19),
++                exit_code: None,
++                output_bytes: Some(256),
++                diagnostic: None,
++            };
++            for (id, activity) in [
++                ("a", codex::ToolActivity::Started(info.clone())),
++                ("b", codex::ToolActivity::Started(info.clone())),
++                ("a", codex::ToolActivity::Completed(info.clone())),
++                ("a", codex::ToolActivity::Started(info)),
++            ] {
++                send(
++                    ToolEvent::codex(codex::ToolEvent {
++                        thread_id: "private-thread".into(),
++                        turn_id: "private-turn".into(),
++                        item_id: id.into(),
++                        activity,
++                    })
++                    .unwrap(),
++                );
++            }
++            let parts = capture.take();
++            let json = serde_json::to_string(&parts).unwrap();
++            assert!(!json.contains("private"));
++            let TurnPart::Tool { details, .. } = &parts.items[0] else {
++                panic!()
++            };
++            assert_eq!(details.reason, Some(expected));
++            assert_eq!(details.duration_ms, Some(19));
++            let TurnPart::Tool { details, .. } = &parts.items[1] else {
++                panic!()
++            };
++            assert_eq!(details.reason, Some(ToolReason::MissingCompletion));
++        }
++    }
++
+     #[test]
+     fn paths_require_a_complete_in_scope_snapshot_and_last_update_wins() {
+         let root = std::env::current_dir().unwrap();
+diff --git a/src/native/pool.rs b/src/native/pool.rs
+--- a/src/native/pool.rs
++++ b/src/native/pool.rs
+@@ -10,7 +10,7 @@
+ use sha2::{Digest, Sha256};
+ use std::{
+     cell::{Cell, RefCell},
+-    collections::HashMap,
++    collections::{HashMap, VecDeque},
+     path::{Path, PathBuf},
+     rc::Rc,
+     sync::{
+@@ -43,7 +43,7 @@
+ /// Snapshot of pool occupancy and reuse counters.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct PoolStats {
+-    /// Connections currently executing a turn.
++    /// Worker slots busy preparing a session or executing a turn.
+     pub active: usize,
+     /// Warm connections parked idle and ready for immediate reuse.
+     pub idle: usize,
+@@ -91,18 +91,70 @@
+     }
+ }
+
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum SlotState {
++    Controls,
++    Preparing,
++    // A single real turn has reserved the worker before preparation finished.
++    Handoff,
++    Running,
++    Idle(Instant),
++}
++
++impl SlotState {
++    fn idle(self) -> bool {
++        matches!(self, Self::Idle(_))
++    }
++
++    fn claim(self, operation: Operation) -> Option<Self> {
++        match (self, operation) {
++            (Self::Preparing, Operation::Turn) => Some(Self::Handoff),
++            (Self::Idle(_), Operation::Controls) => Some(Self::Controls),
++            (Self::Idle(_), Operation::Turn) => Some(Self::Running),
++            _ => None,
++        }
++    }
++}
++
++#[derive(Clone, Copy)]
++enum Operation {
++    Prewarm,
++    Controls,
++    Turn,
++}
++
+ struct SlotEntry {
+     id: u64,
+     cwd: PathBuf,
+     tx: mpsc::UnboundedSender<WorkerCmd>,
+     keep_alive: Arc<AtomicBool>,
+-    busy: bool,
+-    warm_ready: bool,
+-    idle_since: Option<Instant>,
++    state: SlotState,
+     exited: Arc<ExitLatch>,
+ }
+
++/// A local worker observation, not a health check or a delivery receipt.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum ConnectionState {
++    Cold,
++    Preparing,
++    Ready,
++    Busy,
++    Sleeping,
++    Disconnected,
++    SetupFailed,
++}
++
++/// Coalesced invalidation only. Read the latest state by logical key after a change.
++pub struct ConnectionObserver(watch::Receiver<()>);
++impl ConnectionObserver {
++    pub async fn changed(&mut self) -> bool {
++        self.0.changed().await.is_ok()
++    }
++}
++
+ struct PoolState {
++    changes: watch::Sender<()>,
++    retired: VecDeque<(Key, ConnectionState)>,
+     slots: HashMap<SlotKey, SlotEntry>,
+     next_id: u64,
+     hits: u64,
+@@ -112,8 +164,17 @@
+ }
+
+ impl PoolState {
++    fn retire(&mut self, key: &Key, reason: ConnectionState) {
++        self.retired.retain(|(old, _)| old != key);
++        self.retired.push_front((key.clone(), reason));
++        self.retired.truncate(128);
++        self.changes.send_replace(());
++    }
++
+     fn new() -> Self {
+         Self {
++            changes: watch::channel(()).0,
++            retired: VecDeque::new(),
+             slots: HashMap::new(),
+             next_id: 1,
+             hits: 0,
+@@ -176,14 +237,39 @@
+         self.inner.config
+     }
+
++    pub fn subscribe_connections(&self) -> ConnectionObserver {
++        ConnectionObserver(self.inner.state.lock().unwrap().changes.subscribe())
++    }
++
++    pub fn connection_state(&self, key: &Key) -> ConnectionState {
++        let state = self.inner.state.lock().unwrap();
++        let current = state
++            .slots
++            .iter()
++            .filter(|((k, _), _)| k == key)
++            .map(|(_, entry)| entry)
++            .max_by_key(|entry| entry.id);
++        match current {
++            Some(entry) if entry.tx.is_closed() => ConnectionState::Disconnected,
++            Some(entry) => match entry.state {
++                SlotState::Preparing | SlotState::Controls | SlotState::Handoff => {
++                    ConnectionState::Preparing
++                }
++                SlotState::Running => ConnectionState::Busy,
++                SlotState::Idle(_) => ConnectionState::Ready,
++            },
++            None => state
++                .retired
++                .iter()
++                .find(|(k, _)| k == key)
++                .map_or(ConnectionState::Cold, |(_, s)| *s),
++        }
++    }
++
+     pub fn stats(&self) -> PoolStats {
+         let state = self.inner.state.lock().unwrap();
+-        let active = state.slots.values().filter(|e| e.busy).count();
+-        let idle = state
+-            .slots
+-            .values()
+-            .filter(|e| !e.busy && e.warm_ready)
+-            .count();
++        let active = state.slots.values().filter(|e| !e.state.idle()).count();
++        let idle = state.slots.values().filter(|e| e.state.idle()).count();
+         PoolStats {
+             active,
+             idle,
+@@ -199,7 +285,7 @@
+         state
+             .slots
+             .iter()
+-            .any(|((k, _), entry)| k == key && !entry.busy && entry.warm_ready)
++            .any(|((k, _), entry)| k == key && entry.state.idle())
+     }
+
+     /// Disconnect any idle warm connections bound to `key`. Active turns finish normally and exit
+@@ -227,10 +313,11 @@
+             for key in keys {
+                 if let Some(entry) = state.slots.get(&key) {
+                     entry.keep_alive.store(false, Ordering::Release);
+-                    if !entry.busy
++                    if entry.state.idle()
+                         && let Some(removed) = state.slots.remove(&key)
+                     {
+                         state.evictions += 1;
++                        state.retire(&key.0, ConnectionState::Disconnected);
+                         to_stop.push(removed);
+                     }
+                 }
+@@ -270,10 +357,11 @@
+         for key in keys {
+             if let Some(entry) = state.slots.get(&key) {
+                 entry.keep_alive.store(false, Ordering::Release);
+-                if !entry.busy
++                if entry.state.idle()
+                     && let Some(removed) = state.slots.remove(&key)
+                 {
+                     state.evictions += 1;
++                    state.retire(&key.0, ConnectionState::Disconnected);
+                     idle.push(removed);
+                 }
+             }
+@@ -298,7 +386,7 @@
+ enum IdleEvent {
+     Cmd(WorkerCmd),
+     Closed,
+-    Timeout,
++    Retire(ConnectionState),
+ }
+
+ impl PoolInner {
+@@ -321,30 +409,43 @@
+             if entry.id != slot_id {
+                 return false;
+             }
++            // A submitted job owns the next command even if setup failed, was
++            // evicted or raced shutdown. Never lose it or retry its submission.
++            if entry.state == SlotState::Handoff {
++                entry.state = SlotState::Running;
++                state.changes.send_replace(());
++                return true;
++            }
+             if !has_warm || shutdown || !entry.keep_alive.load(Ordering::Acquire) {
++                let reason = if matches!(entry.state, SlotState::Preparing | SlotState::Controls)
++                    && entry.keep_alive.load(Ordering::Acquire)
++                {
++                    ConnectionState::SetupFailed
++                } else {
++                    ConnectionState::Disconnected
++                };
+                 state.slots.remove(slot_key);
++                state.retire(&slot_key.0, reason);
+                 return false;
+             }
+-            entry.busy = false;
+-            entry.warm_ready = true;
+-            entry.idle_since = Some(Instant::now());
++            entry.state = SlotState::Idle(Instant::now());
++            state.changes.send_replace(());
+
+             // Enforce max_idle via LRU eviction of other idle slots.
+             let max_idle = self.config.max_idle;
+             loop {
+-                let idle_count = state
+-                    .slots
+-                    .values()
+-                    .filter(|e| !e.busy && e.warm_ready)
+-                    .count();
++                let idle_count = state.slots.values().filter(|e| e.state.idle()).count();
+                 if idle_count <= max_idle {
+                     break;
+                 }
+                 let victim = state
+                     .slots
+                     .iter()
+-                    .filter(|(_, e)| !e.busy && e.warm_ready && e.id != slot_id)
+-                    .min_by_key(|(_, e)| e.idle_since)
++                    .filter_map(|(k, e)| match e.state {
++                        SlotState::Idle(at) if e.id != slot_id => Some((k, at)),
++                        _ => None,
++                    })
++                    .min_by_key(|(_, at)| *at)
+                     .map(|(k, _)| k.clone());
+                 let Some(victim_key) = victim else {
+                     break;
+@@ -352,6 +453,7 @@
+                 if let Some(removed) = state.slots.remove(&victim_key) {
+                     removed.keep_alive.store(false, Ordering::Release);
+                     state.evictions += 1;
++                    state.retire(&victim_key.0, ConnectionState::Sleeping);
+                     evicted.push(removed);
+                 }
+             }
+@@ -363,7 +465,7 @@
+         keep_waiting
+     }
+
+-    fn try_expire_idle(&self, slot_key: &SlotKey, slot_id: u64) -> bool {
++    fn try_expire_idle(&self, slot_key: &SlotKey, slot_id: u64, reason: ConnectionState) -> bool {
+         let mut state = self.state.lock().unwrap();
+         let Some(entry) = state.slots.get(slot_key) else {
+             return true;
+@@ -371,12 +473,13 @@
+         if entry.id != slot_id {
+             return true;
+         }
+-        if entry.busy {
++        if !entry.state.idle() {
+             // A new turn was dispatched concurrently; loop back to receive it.
+             return false;
+         }
+         if let Some(removed) = state.slots.remove(slot_key) {
+             removed.keep_alive.store(false, Ordering::Release);
++            state.retire(&slot_key.0, reason);
+             state.evictions += 1;
+         }
+         true
+@@ -386,6 +489,7 @@
+         let mut state = self.state.lock().unwrap();
+         if state.slots.get(slot_key).is_some_and(|e| e.id == slot_id) {
+             state.slots.remove(slot_key);
++            state.retire(&slot_key.0, ConnectionState::Disconnected);
+         }
+     }
+ }
+@@ -572,20 +676,29 @@
+     FallbackOneShot,
+ }
+
+-fn reserve(pool: &SessionPool, slot_key: &SlotKey, cwd: &Path) -> DispatchTarget {
++fn reserve(
++    pool: &SessionPool,
++    slot_key: &SlotKey,
++    cwd: &Path,
++    operation: Operation,
++) -> DispatchTarget {
+     let mut state = pool.inner.state.lock().unwrap();
+     if state.shutdown {
+         DispatchTarget::FallbackOneShot
+     } else if let Some(entry) = state.slots.get_mut(slot_key) {
+-        if entry.busy || entry.tx.is_closed() {
++        let Some(next) = entry.state.claim(operation) else {
++            return DispatchTarget::FallbackOneShot;
++        };
++        if entry.tx.is_closed() {
+             DispatchTarget::FallbackOneShot
+         } else {
+-            entry.busy = true;
+-            entry.idle_since = None;
+-            DispatchTarget::Reuse {
++            entry.state = next;
++            let target = DispatchTarget::Reuse {
+                 tx: entry.tx.clone(),
+                 keep_alive: entry.keep_alive.clone(),
+-            }
++            };
++            state.changes.send_replace(());
++            target
+         }
+     } else {
+         let slot_id = state.next_id;
+@@ -600,12 +713,15 @@
+                 cwd: cwd.to_owned(),
+                 tx,
+                 keep_alive: keep_alive.clone(),
+-                busy: true,
+-                warm_ready: false,
+-                idle_since: None,
++                state: match operation {
++                    Operation::Prewarm => SlotState::Preparing,
++                    Operation::Controls => SlotState::Controls,
++                    _ => SlotState::Running,
++                },
+                 exited: exited.clone(),
+             },
+         );
++        state.changes.send_replace(());
+         DispatchTarget::Spawn {
+             slot_id,
+             rx,
+@@ -664,6 +780,46 @@
+ }
+
+ impl Agent {
++    /// Schedule a fresh, unbound Codex thread on its owning worker. Only use
++    /// for a newly created logical key. No ledger, queue or prompt is touched.
++    /// A first turn can be submitted immediately, even before setup completes.
++    /// Dropping the returned future only discards the setup result.
++    pub fn prepare_codex(
++        self,
++        pool: &SessionPool,
++        key: Key,
++    ) -> Result<impl Future<Output = Result<(), Error>> + use<>, Error> {
++        let cwd = PathBuf::from(key.parts()[0]);
++        if !cwd.is_absolute() {
++            return Err(ClientError::RelativeDirectory.into());
++        }
++        let fp = fingerprint(&self.launch, &self.profile, &cwd, &self.callbacks)
++            .filter(|_| pool.inner.config.max_idle > 0)
++            .ok_or(ClientError::Configuration)?;
++        let Launch::Codex(config) = self.launch else {
++            return Err(ClientError::MethodNotFound.into());
++        };
++        let slot_key = (key, self.profile);
++        let target = reserve(pool, &slot_key, &cwd, Operation::Prewarm);
++        let (tx, rx) = oneshot::channel();
++        dispatch(pool, slot_key, target, |_| {
++            Box::new(move |io, warm| {
++                let result = io
++                    .block_on(super::connection::prepare_codex(
++                        config,
++                        self.callbacks,
++                        &cwd,
++                        fp,
++                    ))
++                    .map(|conn| *warm.borrow_mut() = Some(conn));
++                Box::new(move || {
++                    let _ = tx.send(result);
++                })
++            })
++        })?;
++        Ok(async move { rx.await.map_err(|_| Error::WorkerStopped)? })
++    }
++
+     /// Explicitly open or update an unbound ACP draft. Never prompts, restores,
+     /// writes a receipt, consumes queued work, or replaces a bound connection.
+     pub async fn prepare_acp(
+@@ -710,7 +866,7 @@
+             return Err(ClientError::MethodNotFound.into());
+         };
+         let slot_key = (key, self.profile);
+-        let target = reserve(pool, &slot_key, &cwd);
++        let target = reserve(pool, &slot_key, &cwd, Operation::Controls);
+         let (tx, rx) = oneshot::channel();
+         dispatch(pool, slot_key, target, |_| {
+             Box::new(move |io, warm| {
+@@ -755,7 +911,7 @@
+
+     let slot_key: SlotKey = (key.clone(), agent.profile.clone());
+
+-    let target = reserve(pool, &slot_key, &cwd);
++    let target = reserve(pool, &slot_key, &cwd, Operation::Turn);
+     if matches!(target, DispatchTarget::FallbackOneShot) {
+         return agent.start(store, key, request, submission, emit);
+     }
+@@ -896,16 +1052,24 @@
+         }
+
+         let event = io.block_on(async {
+-            if idle_timeout.is_zero() {
+-                return IdleEvent::Timeout;
+-            }
+-            tokio::select! {
+-                biased;
+-                cmd = rx.recv() => match cmd {
+-                    Some(cmd) => IdleEvent::Cmd(cmd),
+-                    None => IdleEvent::Closed,
+-                },
+-                _ = tokio::time::sleep(idle_timeout) => IdleEvent::Timeout,
++            // Poll only the local transport on its owning worker. Never send a
++            // probe or reset the idle deadline, and never lose a racing claim.
++            let expiry = tokio::time::sleep(idle_timeout);
++            tokio::pin!(expiry);
++            loop {
++                tokio::select! {
++                    biased;
++                    cmd = rx.recv() => break match cmd {
++                        Some(cmd) => IdleEvent::Cmd(cmd),
++                        None => IdleEvent::Closed,
++                    },
++                    _ = &mut expiry => break IdleEvent::Retire(ConnectionState::Sleeping),
++                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
++                        if !warm.borrow_mut().as_mut().is_some_and(|w| w.conn.is_live()) {
++                            break IdleEvent::Retire(ConnectionState::Disconnected);
++                        }
++                    }
++                }
+             }
+         });
+
+@@ -914,10 +1078,10 @@
+                 next_work = Some(work);
+             }
+             IdleEvent::Cmd(WorkerCmd::Disconnect) | IdleEvent::Closed => break,
+-            IdleEvent::Timeout => {
++            IdleEvent::Retire(reason) => {
+                 let expired = pool
+                     .upgrade()
+-                    .is_none_or(|p| p.try_expire_idle(&slot_key, slot_id));
++                    .is_none_or(|p| p.try_expire_idle(&slot_key, slot_id, reason));
+                 if expired {
+                     break;
+                 }
+@@ -949,6 +1113,19 @@
+ mod tests {
+     use super::*;
+     use crate::native::{Scope, Setting};
++
++    #[test]
++    fn only_one_submission_can_take_over_a_preparing_slot() {
++        let next = SlotState::Preparing.claim(Operation::Turn).unwrap();
++        assert!(matches!(next, SlotState::Handoff));
++        assert!(next.claim(Operation::Turn).is_none());
++        assert!(SlotState::Preparing.claim(Operation::Controls).is_none());
++        assert!(
++            SlotState::Idle(Instant::now())
++                .claim(Operation::Prewarm)
++                .is_none()
++        );
++    }
+
+     #[test]
+     fn codex_fingerprint_distinguishes_runtime_settings() {
+diff --git a/src/parts.rs b/src/parts.rs
+--- a/src/parts.rs
++++ b/src/parts.rs
+@@ -21,6 +21,8 @@
+         kind: ToolKind,
+         outcome: ToolOutcome,
+         changes: Vec<TurnDiff>,
++        #[serde(default, skip_serializing_if = "ToolDetails::empty")]
++        details: ToolDetails,
+     },
+ }
+
+@@ -57,3 +59,45 @@
+     Delete,
+     Move { to: String },
+ }
++
++/// Bounded display metadata only. No input, output body, identifiers or error text.
++#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(default)]
++pub struct ToolDetails {
++    pub operation: Option<String>,
++    pub duration_ms: Option<u64>,
++    pub exit_code: Option<i32>,
++    pub output_bytes: Option<usize>,
++    pub diagnostic: Option<String>,
++    pub reason: Option<ToolReason>,
++}
++
++impl ToolDetails {
++    fn empty(&self) -> bool {
++        self == &Self::default()
++    }
++
++    pub fn merge(&mut self, patch: &Self) {
++        if let Some(value) = &patch.operation {
++            self.operation = Some(value.clone());
++        }
++        if let Some(value) = &patch.diagnostic {
++            self.diagnostic = Some(value.clone());
++        }
++        self.duration_ms = patch.duration_ms.or(self.duration_ms);
++        self.exit_code = patch.exit_code.or(self.exit_code);
++        self.output_bytes = patch.output_bytes.or(self.output_bytes);
++        self.reason = patch.reason.or(self.reason);
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum ToolReason {
++    Failed,
++    Declined,
++    Cancelled,
++    Interrupted,
++    UnknownStatus,
++    MissingCompletion,
++}
+diff --git a/src/ports/storage.rs b/src/ports/storage.rs
+--- a/src/ports/storage.rs
++++ b/src/ports/storage.rs
+@@ -104,6 +104,14 @@
+         channel: Channel,
+     ) -> Result<Vec<Unfinished>>;
+     fn history(&self, key: &Key) -> Result<Vec<Turn>>;
++    /// Read just the original input for one completed request.
++    fn completed_input(&self, key: &Key, request: &str) -> Result<Option<String>> {
++        Ok(self
++            .history(key)?
++            .into_iter()
++            .find(|t| t.request == request)
++            .map(|t| t.input))
++    }
+     /// Load display metadata only for explicitly requested, completed receipts.
+     fn turn_parts(
+         &self,

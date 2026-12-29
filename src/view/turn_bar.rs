@@ -90,6 +90,17 @@ impl Desk {
             } else {
                 format!("工具进行中 · {name}")
             }
+        } else if let Some(job) = &self.job
+            && job.phase() == Phase::Executing
+        {
+            match *job.activity.borrow() {
+                crate::agent::Activity::Thinking => "正在思考".into(),
+                crate::agent::Activity::Replying => "正在回复".into(),
+                activity => activity
+                    .label(Phase::Executing)
+                    .unwrap_or("等待回复")
+                    .into(),
+            }
         } else if self.partial.is_empty() {
             if self.status.is_empty() {
                 "等待回复".into()

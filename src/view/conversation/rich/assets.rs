@@ -288,7 +288,7 @@ pub(in crate::view) fn load_workspace_image(
     ))
 }
 
-const MAX_DIAGRAM_BYTES: usize = 16_384;
+pub(super) const MAX_DIAGRAM_BYTES: usize = 16_384;
 const MAX_DIAGRAM_LINES: usize = 160;
 
 fn strip_mermaid_directives(code: &str) -> String {

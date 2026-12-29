@@ -1,11 +1,13 @@
 use super::{tasks::PhaseDisplay, *};
 use crate::library::Unread;
 use gpui_kit::component::input::Input;
+use turnforge::native::ConnectionState;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionBadge {
     Waiting(&'static str),
     Running(&'static str),
+    Connection(ConnectionState),
     Receipt,
     Failed,
     Unread,
@@ -15,6 +17,15 @@ impl SessionBadge {
     fn label(self) -> &'static str {
         match self {
             Self::Waiting(text) | Self::Running(text) => text,
+            Self::Connection(state) => match state {
+                ConnectionState::Cold => "未连接",
+                ConnectionState::Preparing => "连接中",
+                ConnectionState::Ready => "已就绪",
+                ConnectionState::Busy => "使用中",
+                ConnectionState::Sleeping => "已休眠",
+                ConnectionState::Disconnected => "已断开",
+                ConnectionState::SetupFailed => "连接失败",
+            },
             Self::Receipt => "核对回执",
             Self::Failed => "失败",
             Self::Unread => "未读",
@@ -24,7 +35,12 @@ impl SessionBadge {
     fn color(self) -> u32 {
         match self {
             Self::Waiting(_) | Self::Unread => palette().accent,
-            Self::Running(_) => palette().success,
+            Self::Running(_) | Self::Connection(ConnectionState::Ready) => palette().success,
+            Self::Connection(ConnectionState::SetupFailed) => palette().danger,
+            Self::Connection(ConnectionState::Preparing | ConnectionState::Busy) => {
+                palette().accent
+            }
+            Self::Connection(_) => palette().muted,
             Self::Receipt | Self::Failed => palette().danger,
         }
     }
@@ -773,11 +789,22 @@ impl Desk {
                                 .is_some_and(|s| s.pending_receipts.contains(id))
                         };
                         let unread = labels.and_then(|m| m.get(id)).and_then(|n| n.unread);
-                        let badge = if let Some((_, phase)) = active_task {
+                        let connection = cx.try_global::<AgentPool>().map(|pool| {
+                            let key = turnforge::Key::new(
+                                root.to_str().unwrap_or_default(),
+                                "local",
+                                turnforge::Channel::Topic,
+                                id,
+                            );
+                            pool.0.connection_state(&key)
+                        });
+                        let badge = if let Some((_, phase, activity)) = active_task {
                             Some(if phase.waiting() {
                                 SessionBadge::Waiting(phase.label())
                             } else {
-                                SessionBadge::Running(phase.label())
+                                SessionBadge::Running(
+                                    activity.label(phase).unwrap_or_else(|| phase.label()),
+                                )
                             })
                         } else if detached.contains(id) {
                             Some(SessionBadge::Running("后台执行"))
@@ -787,12 +814,26 @@ impl Desk {
                             match unread {
                                 Some(Unread::Failed) => Some(SessionBadge::Failed),
                                 Some(Unread::Reply) => Some(SessionBadge::Unread),
-                                None => None,
+                                None => connection
+                                    .filter(|state| {
+                                        *state != ConnectionState::Cold
+                                            || (active && id == self.selected)
+                                    })
+                                    .map(SessionBadge::Connection),
                             }
                         };
                         let tooltip = match (active_task, badge) {
-                            (Some((Some(window), _)), Some(b)) if window != self.window => {
+                            (Some((Some(window), _, _)), Some(b)) if window != self.window => {
                                 format!("{title} · {agent} · {} · 打开任务窗口", b.label())
+                            }
+                            (_, Some(SessionBadge::Connection(ConnectionState::Ready))) => {
+                                format!("{title} · {agent} · 已就绪，发送时校验连接和配置")
+                            }
+                            (_, Some(SessionBadge::Connection(ConnectionState::Sleeping))) => {
+                                format!("{title} · {agent} · 空闲连接已回收，发送时重新连接")
+                            }
+                            (_, Some(SessionBadge::Connection(ConnectionState::SetupFailed))) => {
+                                format!("{title} · {agent} · 预连接失败，发送时重新尝试")
                             }
                             (_, Some(b)) => format!("{title} · {agent} · {}", b.label()),
                             _ => format!("{title} · {agent}"),
@@ -875,7 +916,7 @@ impl Desk {
                                 )
                             })
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                if let Some((Some(window), _)) = active_task
+                                if let Some((Some(window), _, _)) = active_task
                                     && window != s.window
                                 {
                                     Tasks::activate_session(

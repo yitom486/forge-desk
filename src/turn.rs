@@ -72,15 +72,26 @@ fn schedule_progress_frame(target: WeakEntity<Desk>, window: &mut Window) {
     });
 }
 
-pub(crate) fn launch_status(label: &str, warm: bool) -> String {
-    if warm {
-        format!("正在发送给 {label}")
-    } else {
-        format!("正在连接 {label}")
+pub(crate) fn launch_status(label: &str, activity: crate::agent::Activity) -> String {
+    use crate::agent::Activity;
+    match activity {
+        Activity::Sending => format!("正在发送给 {label}"),
+        Activity::Preparing => format!("等待 {label} 连接就绪"),
+        Activity::Reconnecting => format!("正在重新连接 {label}"),
+        Activity::Waiting => format!("正在连接 {label}"),
+        _ => "正在处理".into(),
     }
 }
 
 impl Desk {
+    // Keep the prepared session's runtime fingerprint identical to the submission.
+    pub(crate) fn configure_turn(&self, request: &mut Request, cx: &App) {
+        request.plan = self.agents.plan;
+        request.write = self.agent_write;
+        request.ask = self.native() && self.agents.ask;
+        request.selection = self.model_selection(cx);
+    }
+
     pub(crate) fn cancel_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = &self.job {
             self.cancelling = true;
@@ -173,10 +184,7 @@ impl Desk {
             launch.auto = self.auto_once(cx);
             launch.selection = self.agents.choices.clone();
         }
-        request.plan = self.agents.plan;
-        request.ask = self.native() && self.agents.ask;
-        request.write = self.agent_write;
-        request.selection = self.model_selection(cx);
+        self.configure_turn(&mut request, cx);
         let meta = worker::Summary::new(&request, id);
         self.queue.editing = true;
         self.notice = Some("正在启动独立后台进程…".into());
@@ -316,7 +324,14 @@ impl Desk {
                                 3 => report::State::Unconfirmed,
                                 _ => report::State::Running,
                             };
-                            s.report.merge(tool.id, tool.label, state, tool.files);
+                            s.report.merge_details(
+                                tool.id,
+                                (report::Tool::Other, tool.label),
+                                state,
+                                tool.files,
+                                tool.details,
+                            );
+                            s.views.note_report_changed();
                             changed = true;
                         }
                         if !update.text.is_empty() {
@@ -578,10 +593,7 @@ impl Desk {
                 .detach();
             }
         }
-        request.plan = self.agents.plan;
-        request.write = self.agent_write;
-        request.ask = self.native() && self.agents.ask;
-        request.selection = self.model_selection(cx);
+        self.configure_turn(&mut request, cx);
         let id = request.id.clone();
         let direct_text = queued.is_none() && request.attachment.is_none();
         let question = request
@@ -590,7 +602,6 @@ impl Desk {
             .map(|a| a.receipt(&input))
             .unwrap_or(input);
         let pool = cx.try_global::<AgentPool>().map(|p| p.0.clone());
-        let warm = pool.as_ref().is_some_and(|p| p.has_warm(&request.key));
         let Ok(locks) = worker::reserve(&request) else {
             self.notice = Some("当前会话已在其他窗口或后台运行，请稍后核对。".into());
             self.reload_silent(false, cx);
@@ -614,6 +625,7 @@ impl Desk {
             };
         let session_key = (ws_root, self.selected.clone());
         self.queue.steering = false;
+        self.status = launch_status(&label, *job.activity.borrow());
         self.job = Some(job);
         self.reading.live_summary.clear();
         self.report_id = id;
@@ -633,7 +645,6 @@ impl Desk {
         self.partial = String::new();
         self.cancelling = false;
         self.agents.stop_note = None;
-        self.status = launch_status(&label, warm);
         self.start_reply(queued.is_some());
         if queued.is_none() {
             self.start_send_flight(self.report_id.clone(), cx);

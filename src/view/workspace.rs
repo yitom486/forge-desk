@@ -285,6 +285,11 @@ impl Desk {
                 "后台会话系统通知",
                 !prefs.mute_notifications,
             ),
+            (
+                "notification-questions",
+                "在完成通知中显示本轮提问摘要",
+                !prefs.hide_notification_questions,
+            ),
             ("split", "默认并排查看 Git 变更", prefs.split_diff),
             (
                 "available",
@@ -295,7 +300,10 @@ impl Desk {
             panel = panel.child(
                 h_flex().justify_between().child(name).child(
                     Button::new(id)
-                        .disabled(id == "restore-layout" && !prefs.remember)
+                        .disabled(
+                            (id == "restore-layout" && !prefs.remember)
+                                || (id == "notification-questions" && prefs.mute_notifications),
+                        )
                         .small()
                         .outline()
                         .w(px(76.))
@@ -308,6 +316,7 @@ impl Desk {
                                     "restore-layout" => &mut p.restore_windows,
                                     "smooth-wheel" => &mut p.direct_wheel,
                                     "notifications" => &mut p.mute_notifications,
+                                    "notification-questions" => &mut p.hide_notification_questions,
                                     "split" => &mut p.split_diff,
                                     _ => &mut p.installed_only,
                                 };

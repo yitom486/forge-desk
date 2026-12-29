@@ -1338,6 +1338,7 @@ impl Desk {
                                 .filter(|_| slice_media)
                                 .map(|ws| ws.root.clone()),
                             media: slice_media,
+                            streaming: live && tail,
                             rich: slice_rich,
                             desk: Some(desk.downgrade()),
                             row: self.reading.rows.answer_row(ix, start),

@@ -87,7 +87,7 @@ jobs:
               RUN_RELEASE=true
             fi
           else
-            if echo "$CHANGED" | grep -qE '^(src/|tests/|assets/|build\.rs$|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|scripts/build-test-peer\.sh$|docs/opencode-alignment-plan\.md$|\.github/workflows/forge-desk\.yml$)'; then
+            if echo "$CHANGED" | grep -qE '^(src/|tests/|assets/|build\.rs$|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|scripts/build-test-peer\.sh$|scripts/prepare-turnforge\.py$|scripts/(turnforge|acp-client)-.*\.patch$|docs/opencode-alignment-plan\.md$|\.github/workflows/forge-desk\.yml$)'; then
               RUN_VERIFY=true
             fi
             if [ "${{ github.ref }}" = "refs/heads/main" ] && echo "$CHANGED" | grep -qE '^(Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|build\.rs$|assets/|packaging/|\.github/workflows/forge-desk\.yml$|\.github/workflows/release\.yml$)'; then
@@ -113,6 +113,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Prepare pinned TurnForge extension
+        run: python3 scripts/prepare-turnforge.py
       - uses: dtolnay/rust-toolchain@stable
         id: rust
         with:
@@ -131,7 +133,7 @@ jobs:
           shared-key: "verify"
           cache-bin: "false"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Record published runtime versions
+      - name: Record runtime versions
         run: cargo tree --locked --invert acp-client
       - run: cargo clippy --all-targets --features ui-tests,dev-reload --locked -- -D warnings
       - name: Restore pinned test peers
@@ -194,6 +196,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Prepare pinned TurnForge extension
+        run: python3 scripts/prepare-turnforge.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1

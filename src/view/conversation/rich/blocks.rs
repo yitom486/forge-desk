@@ -24,6 +24,7 @@ const WORKSPACE_REF_SCHEME: &str = "forgedesk-ref:";
 pub(in crate::view) struct RichContext {
     pub(in crate::view) root: Option<PathBuf>,
     pub(in crate::view) media: bool,
+    pub(in crate::view) streaming: bool,
     pub(in crate::view) rich: bool,
     pub(in crate::view) desk: Option<WeakEntity<Desk>>,
     pub(in crate::view) row: usize,

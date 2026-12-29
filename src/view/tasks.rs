@@ -1,7 +1,7 @@
 mod center;
 mod notifications;
 use super::*;
-use crate::agent::{Phase, TurnObserver};
+use crate::agent::{Activity, Phase, TurnObserver};
 use std::{collections::VecDeque, time::Instant};
 
 #[derive(Default)]
@@ -98,6 +98,7 @@ struct Running {
     desk: WeakEntity<Desk>,
     info: Info,
     observer: TurnObserver,
+    activity: tokio::sync::watch::Receiver<Activity>,
     window: AnyWindowHandle,
 }
 struct Record {
@@ -116,7 +117,6 @@ impl Tasks {
     // Discovery requests metadata only. Never fetch transcripts, card contents
     // or form answers on behalf of a task list.
     pub(crate) fn watch_detached(db: PathBuf, cx: &mut App) {
-        #[cfg(windows)]
         notifications::install(cx);
         let executor = cx.background_executor().clone();
         cx.spawn(async move |cx| {
@@ -204,6 +204,7 @@ impl Tasks {
                 }
                 r.phase = phase;
                 r.meta.status = m.status;
+                r.meta.activity = m.activity;
                 continue;
             }
             let age = std::time::SystemTime::now()
@@ -323,18 +324,18 @@ impl Tasks {
         &self,
         root: &Path,
         topic: &str,
-    ) -> Option<(Option<AnyWindowHandle>, Phase)> {
+    ) -> Option<(Option<AnyWindowHandle>, Phase, Activity)> {
         if let Some(r) = self
             .running
             .iter()
             .find(|r| r.info.root == root && r.info.topic == topic)
         {
-            return Some((Some(r.window), r.observer.snapshot()));
+            return Some((Some(r.window), r.observer.snapshot(), *r.activity.borrow()));
         }
         self.remote
             .iter()
             .find(|r| r.info.root == root && r.info.topic == topic)
-            .map(|r| (None, r.phase))
+            .map(|r| (None, r.phase, r.meta.activity))
     }
 
     pub(crate) fn active(
@@ -395,6 +396,7 @@ impl Desk {
                     started: Instant::now(),
                 },
                 observer: job.observer(),
+                activity: job.activity.clone(),
                 window: self.window,
             });
         });
@@ -403,6 +405,16 @@ impl Desk {
 
     pub(crate) fn watch_tasks(&mut self, cx: &mut Context<Self>) {
         self.task_watches = watch_tasks_with(cx, |s, cx| s.notify_sidebar(cx));
+        if let Some(pool) = cx.try_global::<AgentPool>() {
+            let mut changes = pool.0.subscribe_connections();
+            self.task_watches.push(cx.spawn(async move |this, cx| {
+                while changes.changed().await {
+                    if this.update(cx, |desk, cx| desk.notify_sidebar(cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
         self.notify_sidebar(cx);
         self.notify_header(cx);
     }
@@ -450,7 +462,12 @@ impl Desk {
                 .as_ref()
                 .is_some_and(|ws| ws.root == task.info.root);
             if self.task_filter.includes(phase, local) {
-                visible.push((&task.info, Some(task.window), phase));
+                visible.push((
+                    &task.info,
+                    Some(task.window),
+                    phase,
+                    *task.activity.borrow(),
+                ));
             }
         }
         for r in &registry.remote {
@@ -459,10 +476,10 @@ impl Desk {
                 .as_ref()
                 .is_some_and(|ws| ws.root == r.info.root);
             if self.task_filter.includes(r.phase, local) {
-                visible.push((&r.info, None, r.phase));
+                visible.push((&r.info, None, r.phase, r.meta.activity));
             }
         }
-        visible.sort_by_key(|(_, _, phase)| !phase.waiting());
+        visible.sort_by_key(|(_, _, phase, _)| !phase.waiting());
         let checks = registry
             .history
             .iter()
@@ -552,7 +569,7 @@ impl Desk {
                         .id("running")
                         .overflow_y_scroll()
                         .max_h(px(112.))
-                        .children(visible.into_iter().map(|(info, window, phase)| {
+                        .children(visible.into_iter().map(|(info, window, phase, activity)| {
                             Button::new(("running", info.number))
                                 .small()
                                 .h(px(32.))
@@ -591,7 +608,9 @@ impl Desk {
                                         } else {
                                             palette().success
                                         }))
-                                        .child(phase.label()),
+                                        .child(
+                                            activity.label(phase).unwrap_or_else(|| phase.label()),
+                                        ),
                                 )
                                 .on_click(cx.listener({
                                     let root = info.root.clone();
@@ -629,13 +648,18 @@ fn watch_tasks_with<T: 'static>(
         .global::<Tasks>()
         .running
         .iter()
-        .map(|r| r.observer.clone())
+        .map(|r| (r.observer.clone(), r.activity.clone()))
         .collect();
     observers
         .into_iter()
-        .map(|mut observer| {
+        .map(|(mut observer, mut activity)| {
             cx.spawn(async move |this, cx| {
-                while observer.changed().await.is_ok() {
+                let mut live = true;
+                loop {
+                    tokio::select! {
+                        result = observer.changed() => if result.is_err() { break; },
+                        result = activity.changed(), if live => if result.is_err() { live = false; continue; },
+                    }
                     if this.update(cx, notify).is_err() {
                         break;
                     }

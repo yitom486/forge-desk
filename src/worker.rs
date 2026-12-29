@@ -340,6 +340,7 @@ fn execute(request: Request, task: &Active, record: &Record) -> Result<Phase> {
             let cp_snapshot = {
                 let mut shared = state.lock().unwrap();
                 let (update, _) = job.take_progress_bounded(shared.available(), None);
+                shared.meta.activity = *job.activity.borrow();
                 shared.text.push_str(&update.text);
                 shared.thought.push_str(&update.summary);
                 if let Some(title) = update.title {

@@ -1,6 +1,7 @@
 //! Markdown integration uses the existing parser and GPUI's native dialog.
 mod assets;
 mod blocks;
+mod diagram;
 mod math;
 use super::*;
 use assets::Source;
@@ -164,14 +165,19 @@ fn enlarge(title: SharedString, image: Arc<RenderImage>, w: &mut Window, cx: &mu
 }
 
 #[derive(Clone)]
-struct Pictures(Option<Arc<PathBuf>>);
+struct Pictures {
+    root: Option<Arc<PathBuf>>,
+    desk: Option<WeakEntity<Desk>>,
+    row: usize,
+    streaming: bool,
+}
 
 enum Media {
     Picture {
         src: SharedString,
         alt: SharedString,
     },
-    Diagram(SharedString),
+    Diagram(diagram::Diagram),
 }
 fn picture(image: &markdown::mdast::Image) -> MarkdownNode {
     let alt = if image.alt.is_empty() {
@@ -231,7 +237,7 @@ impl Pictures {
                         .on_click(move |_, w, cx| confirm(url.clone(), w, cx))
                         .into_any_element();
                 }
-                let Some(root) = self.0.clone() else {
+                let Some(root) = self.root.clone() else {
                     return div()
                         .text_color(rgb(palette().muted))
                         .text_size(px(12.))
@@ -240,10 +246,7 @@ impl Pictures {
                 };
                 (Source::Local(root, src.clone()), alt.clone())
             }
-            Media::Diagram(code) => (
-                Source::Diagram(code.clone(), theme::dark()),
-                SharedString::from("Mermaid"),
-            ),
+            Media::Diagram(diagram) => return diagram.render(index, self, w, cx),
         };
         let mut panel = v_flex()
             .gap_1()
@@ -257,15 +260,7 @@ impl Pictures {
             .gap_2()
             .w_full()
             .child(div().flex_1().min_w_0().truncate().child(label.clone()));
-        if let Media::Diagram(code) = media {
-            header = header.child(
-                Clipboard::new(("copy-mermaid", index))
-                    .value(code.clone())
-                    .tooltip("复制 Mermaid 源码")
-                    .accessibility_label("复制 Mermaid 源码"),
-            );
-        }
-        if matches!(media, Media::Picture { .. }) && !inline {
+        if !inline {
             let target = source.clone();
             header = header.child(
                 Button::new(("refresh-media", index))
@@ -280,14 +275,7 @@ impl Pictures {
         }
         let body = match source.fetch(w, cx) {
             None => div().child("加载中…").into_any_element(),
-            Some(Err(reason)) => {
-                let mut fallback = v_flex().gap_1().child(reason);
-                if let Media::Diagram(code) = media {
-                    fallback =
-                        fallback.child(div().text_color(rgb(palette().text)).child(code.clone()));
-                }
-                fallback.into_any_element()
-            }
+            Some(Err(reason)) => div().child(reason).into_any_element(),
             Some(Ok(image)) => {
                 let dims = image.size(0);
                 let height = if inline {
@@ -345,20 +333,8 @@ fn block(node: &Node, ctx: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case("mermaid")) =>
         {
-            let src = ctx.node_source(node)?.trim();
-            let marker = src.chars().next()?;
-            let n = src.chars().take_while(|c| *c == marker).count();
-            let end = src.lines().last()?.trim();
-            if !matches!(marker, '`' | '~')
-                || n < 3
-                || end.len() < n
-                || !end.chars().all(|c| c == marker)
-                || code.value.len() > 16_384
-            {
-                return None;
-            }
-            MarkdownNode::new("picture", Media::Diagram(code.value.clone().into()))
-                .text(code.value.clone())
+            let diagram = diagram::Diagram::parse(ctx.node_source(node)?, &code.value)?;
+            MarkdownNode::new("picture", Media::Diagram(diagram)).text(code.value.clone())
         }
         _ => return None,
     };
@@ -475,7 +451,12 @@ pub(in crate::view) fn attach(text: TextView, ctx: RichContext) -> TextView {
     }
     let root = ctx.root.map(Arc::new);
     if ctx.media {
-        let pictures = Pictures(root.clone());
+        let pictures = Pictures {
+            root: root.clone(),
+            desk: ctx.desk,
+            row: ctx.row,
+            streaming: ctx.streaming,
+        };
         extensions = extensions
             .plugin(pictures.clone())
             .block_parser(block)
@@ -564,6 +545,7 @@ mod ui_tests {
                 super::RichContext {
                     root: Some(self.0.clone()),
                     media: true,
+                    streaming: false,
                     rich: true,
                     desk: None,
                     row: 0,
@@ -641,6 +623,7 @@ mod ui_tests {
                     super::RichContext {
                         root: None,
                         media: true,
+                    streaming: false,
                         rich: true,
                         desk: None,
                         row: 0,

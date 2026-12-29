@@ -182,6 +182,9 @@ impl FenceScan {
                 }
                 None => {
                     open = parse_fence_open(line);
+                    if open.is_some_and(|fence| fence.mermaid) {
+                        mermaid_floor = end;
+                    }
                 }
             }
             start = end;
@@ -648,6 +651,9 @@ mod tests {
 
     #[test]
     fn commits_mermaid_blocks_by_complete_lines() {
+        let opening = "前文\n\n~~~Mermaid\n";
+        let text = format!("{opening}fl");
+        assert_eq!(snap_stream_slice(&text, text.len(), false), opening.len());
         let partial = "```mermaid\ngraph TD\nA -->";
         assert_eq!(
             snap_stream_slice(partial, partial.len(), false),

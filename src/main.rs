@@ -657,9 +657,7 @@ impl Desk {
             lib.edit(&root, &topic, |n| n.created = false);
             lib.save(&self.db);
         });
-        if !self.native()
-            && let Some(pool) = cx.try_global::<AgentPool>()
-        {
+        if let Some(pool) = cx.try_global::<AgentPool>() {
             pool.0.evict_key(&key);
         }
         if self.last_topics.get(&root).is_some_and(|t| t == &topic) {

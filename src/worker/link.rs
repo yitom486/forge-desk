@@ -16,6 +16,8 @@ pub(crate) struct Summary {
     pub ask: bool,
     pub started: u64,
     pub status: Status,
+    #[serde(default)]
+    pub activity: crate::agent::Activity,
 }
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status {
@@ -37,6 +39,8 @@ pub(crate) struct ToolSnapshot {
     /// 0 = Running, 1 = Done, 2 = Failed, 3 = Unconfirmed
     pub state: u8,
     pub files: Option<usize>,
+    #[serde(default)]
+    pub details: turnforge::ToolDetails,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,7 +81,7 @@ struct Slice<'a> {
 }
 
 pub(super) struct State {
-    meta: Summary,
+    pub(super) meta: Summary,
     pub question: String,
     pub text: String,
     pub thought: String,
@@ -118,6 +122,7 @@ impl State {
                     crate::report::State::Unconfirmed => 3,
                 },
                 files: step.files,
+                details: step.details.clone(),
             })
             .collect();
     }
@@ -273,6 +278,7 @@ impl Summary {
                 .unwrap_or_default()
                 .as_secs(),
             status: Status::Running,
+            activity: Default::default(),
         }
     }
     pub(crate) fn finished(&self, db: &Path) -> Option<crate::agent::Phase> {

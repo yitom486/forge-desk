@@ -38,6 +38,8 @@ pub struct Preferences {
     pub direct_wheel: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mute_notifications: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_notification_questions: bool,
     pub split_diff: bool,
     pub installed_only: bool,
     pub remember: bool,
@@ -143,6 +145,7 @@ mod tests {
         prefs.disable_auto_updates = true;
         prefs.direct_wheel = true;
         prefs.mute_notifications = true;
+        prefs.hide_notification_questions = true;
         prefs.appearance = Appearance::System;
         prefs.save(&db);
         let restored = Preferences::load(&db);
@@ -150,7 +153,11 @@ mod tests {
         assert!(restored.split_diff);
         assert!(restored.check_updates);
         assert!(restored.disable_auto_updates);
-        assert!(restored.direct_wheel && restored.mute_notifications);
+        assert!(
+            restored.direct_wheel
+                && restored.mute_notifications
+                && restored.hide_notification_questions
+        );
         prefs.disable_auto_updates = false;
         prefs.direct_wheel = false;
         prefs.mute_notifications = false;

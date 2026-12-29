@@ -317,6 +317,7 @@ impl Render for Reader {
                                 conversation::rich::RichContext {
                                     root: slice_media.then(|| root.clone()),
                                     media: slice_media,
+                                    streaming: false,
                                     rich: slice_rich,
                                     desk: None,
                                     row,
@@ -346,6 +347,7 @@ impl Render for Reader {
                     conversation::rich::RichContext {
                         root: Some(self.root.clone()),
                         media: false,
+                        streaming: false,
                         rich: false,
                         desk: None,
                         row: 0,

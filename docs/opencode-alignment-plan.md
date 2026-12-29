@@ -243,12 +243,30 @@
 | Phase 2 | M2.4 帧内事件时间片预算与滚动期降频 | `forge-desk` | ✅ 已完成 | 接入 `800 µs` `FrameBudget` + 16 KiB UTF-8 分片 `take_progress_bounded` 跨帧续接 + 180 ms 滚动静默期延后磁盘备份/他窗重载；158 项测试全过 |
 | Phase 3 | M3.1 会话热缓存与单窗口运行中自由切会话 | `forge-desk` | ✅ 已完成 | 新增 `session_cache.rs`（12 槽 LRU + 活跃任务 pin + park/unpark 热命中不进入加载态），升级 `Tasks` 序号级多任务追踪与 `turn.rs` 离屏流式/完成回写；165 项测试全过 |
 | Phase 3 | M3.2 历史分页加载与离屏冷压缩 | `turnforge` + `forge-desk` | ✅ 已完成 | `turnforge` 新增 `HistoryPage`/`history_page`（69 项测试+doctests 全过）；`forge-desk` 接入 36 轮热尾分页、触顶零跳变回填与 `cold_pack.rs` 双层 LRU 压缩（168 项测试全过）。M1.1–M3.2 收尾后 175 项测试全过，详见 4.1 |
-| Phase 3 | M3.3 `TrackedGroup` 长连接复用接入 | 三仓 | ✅ 已完成 | 三仓落地 `SessionPool` + `Agent::start_pooled` + `TurnRouter` 动态回调隔离 + `TrackedGroup::with_queue_claim` 与 `forge-desk` 全局 `AgentPool`；`acp-client-rs` 11 项、`turnforge` `desktop` 23 项、`forge-desk` 172 项全过 |
+| Phase 3 | M3.3 `TrackedGroup` 长连接复用接入 | 三仓 | ✅ 已完成 | 三仓落地 `SessionPool` + `Agent::start_pooled` + `TurnRouter` 动态回调隔离 + `TrackedGroup::with_queue_claim` 与 `forge-desk` 全局 `AgentPool`；`acp-client-rs` 11 项、`turnforge` `desktop` 23 项、`forge-desk` 172 项全过。2026-12-29 增补显式新建 Codex 会话预连接，首发前已建线程、零提问。增补连接池状态和任务活动订阅，详见下方复测 |
 | Phase 3 | M3.4 SQLite FTS5 索引与全局 Switcher | `turnforge` + `forge-desk` | ✅ 已完成 | v10 旧库迁移和增量维护、侧栏检索、Ctrl / ⌘ + Shift + P 统一面板。500 会话样本查询 P95 最高 9.37 ms，详见 4.2 |
-| Phase 4 | M4.1 结构化 Turn Parts 与精确 TurnDiff 持久化 | 三仓 | ✅ 已完成 | v11 按轮保存公开摘要、工具状态和可确认的文件变更。已验证重开、分页、缓存恢复与原生窗口跳转，详见 4.3 |
+| Phase 4 | M4.1 结构化 Turn Parts 与精确 TurnDiff 持久化 | 三仓 | ✅ 已完成 | v11 按轮保存公开摘要、工具状态和可确认的文件变更。已验证重开、分页、缓存恢复与原生窗口跳转，详见 4.3。2026-12-29 增补单次工具详情、终态分类和历史筛选，Linux 295 项测试通过 |
 | Phase 4 | M4.2 终端能力全面升级 | `forge-desk` | ✅ 已完成 | 自适应 PTY、ANSI 真彩色、选区复制、IME 和粘贴确认。Windows 182 项测试通过，详见 4.4 |
-| Phase 4 | M4.3 语义化主题 Token 体系与富内容渲染 | `forge-desk` | ✅ 功能完成 | 三种外观、本机图片预览、外链确认、离线 Mermaid。189 项测试通过，呈现间隔未达标，详见 4.5 和 4.6 |
+| Phase 4 | M4.3 语义化主题 Token 体系与富内容渲染 | `forge-desk` | ✅ 功能完成 | 三种外观、本机图片预览、外链确认、离线 Mermaid。189 项测试通过，呈现间隔未达标，详见 4.5 和 4.6。2026-12-29 增补 Mermaid 流式预览和长图展开，Linux 292 项测试通过 |
 | 后续 | 流式帧回调与 Windows 更新 | `forge-desk` | 🟡 本机验收通过 | 195 项测试通过，120 Hz 与线上发布仍待验收，详见 4.6 和第 5 节 |
+
+### 2026-12-29 · M3.3 与 M4.1 会话和工具状态复测（Linux）
+
+- TurnForge 使用本机 Codex 和 ACP 模拟端，启用 `native,chord` 串行运行 147 项（含 11 项文档测试），全部通过。覆盖预连接通知、准备中首发、同一会话连续复用、配置切换、异常退出和空闲回收。分别关闭默认功能运行 `session-controls`、`acp-runtime`、`chord` 测试通过。
+- ForgeDesk 启用 `ui-tests,dev-reload` 串行运行 295 项，41.50 秒，全部通过。并发活动测试覆盖重复通知抑制、工具完成后恢复仍在执行的调用、待审批与停止优先。历史测试重开包含 10 次工具调用的会话，先显示 8 次，展开后定位第 10 次，筛选保留第 3、4 次，打开详情并返回后可跳转已确认写入的文件。
+- 旧工具记录按原结构反序列化和回写，未知结果与缺少结束事件分别验证。三仓格式及严格 Clippy 检查通过。使用 GPUI 测试窗口和模拟端，未测试真实账户、系统通知横幅、Windows 或 macOS 实机。
+
+### 2026-12-29 · M4.3 Mermaid 聊天布局与流式预览复测（Linux）
+
+使用原生图表组件按列宽和图像比例占位，预览区最高占窗口高度的 70%，可原位展开。图片加载或展开导致高度改变时重新测量对应的对话行。完整行到达后开始预览，后续变化按 300 ms 合并，围栏闭合和回复结束时跳过等待，沿用本地渲染及资源限制。
+
+GPUI 无界面测试使用 880 × 760 窗口，验证长图预览高于旧上限 340 且不超过 533 个逻辑像素（含取整误差），后续表格位于图下方。展开后正文列宽由 720 缩至 360，图高等比例变化。另测未闭合占位、临时错误保留有效图、停止后回退源码。启用 `ui-tests,dev-reload` 并使用本地模拟端串行运行 292 项，全部通过。未复测 Windows 实机和帧间隔。
+
+### 2026-12-29 · M3.3 首轮预连接与完成通知复测（Linux）
+
+确认创建 Codex 会话后，GPUI 模拟点击和本机模拟端记录到首条消息前 `thread/start=1`、`turn/start=0`，没有待处理回执。首次发送完成后累计 `initialize=1`、`thread/start=1`、`turn/start=1`，连接池命中 1 次。另测初始化期间立即发送，同样只有一个线程和一次投递。
+
+GPUI 测试平台通过独立后台任务结束事件验证同会话三轮中的第二轮预览、隐藏预览、静音和点击回到目标会话。ForgeDesk 启用 `ui-tests,dev-reload` 串行运行 287 项，TurnForge 启用 `native,chord` 运行 146 项（含 11 项文档测试），全部通过。两仓严格 Clippy 通过。未使用真实账号，未测操作系统实际横幅或真实首字延迟。
 
 ### 4.1 M1.1–M3.2 收尾验收（2026-12-21，Windows）
 

@@ -1,41 +1,20 @@
 //! Localize summary events. Raw tool arguments and outputs stay in TurnForge.
 use crate::report::{Report, State};
+use turnforge::ToolKind;
 use turnforge::native::{ToolEvent, ToolState};
-fn label(info: &ToolEvent) -> String {
-    if info.files.is_some() {
-        return "修改文件".into();
-    }
-    match info.kind.as_deref().unwrap_or_default() {
-        "commandExecution" => "运行命令".into(),
-        "fileChange" => "修改文件".into(),
-        "webSearch" => "搜索资料".into(),
-        "imageView" => "查看图片".into(),
-        "imageGeneration" => "生成图片".into(),
-        "collabAgentToolCall" => "协作任务".into(),
-        "sleep" => "等待".into(),
-        _ => {
-            let parts = [info.server.as_deref(), info.name.as_deref()]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
-            if parts.is_empty() {
-                return info
-                    .kind
-                    .as_deref()
-                    .unwrap_or("调用工具")
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(80)
-                    .collect();
-            }
-            parts
-                .join(" / ")
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(80)
-                .collect()
-        }
-    }
+
+fn label(info: &ToolEvent) -> (crate::report::Tool, String) {
+    let kind = match info.kind.as_deref().unwrap_or_default() {
+        "Execute" | "commandExecution" => ToolKind::Execute,
+        "Edit" | "Delete" | "Move" | "fileChange" => ToolKind::Edit,
+        "Read" => ToolKind::Read,
+        "Search" => ToolKind::Search,
+        "mcpToolCall" => ToolKind::Mcp,
+        "collabAgentToolCall" => return (crate::report::Tool::Other, "协作任务".into()),
+        _ if info.files.is_some() => ToolKind::Edit,
+        _ => ToolKind::Other,
+    };
+    crate::report::operation_label(kind, &info.details)
 }
 
 impl Report {
@@ -54,6 +33,6 @@ impl Report {
             Some(ToolState::Unconfirmed) => State::Unconfirmed,
             _ => State::Running,
         };
-        self.merge(event.id, name, state, event.files);
+        self.merge_details(event.id, name, state, event.files, event.details);
     }
 }

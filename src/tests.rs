@@ -817,6 +817,7 @@ fn timeline_drops_raw_output_and_marks_unconfirmed_steps() {
         name: None,
         server: None,
         state: None,
+        details: Default::default(),
         files,
     };
     report.record(event(0, None));
@@ -936,10 +937,89 @@ fn task_receipts_are_scoped_read_only_and_do_not_return_message_text() {
 #[cfg(feature = "ui-tests")]
 #[gpui_kit::test]
 #[ignore = "requires the local codex-test-server"]
+fn explicit_codex_session_opens_before_any_prompt_and_reuses_the_thread(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::{AgentPool, Desk, Library, Preferences, view::Tasks};
+    use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let db = root.join("sessions.sqlite");
+    fs::write(root.join("mode"), "desk-write").unwrap();
+    let pool = AgentPool::default();
+    let sessions = pool.0.clone();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Library::load(&db));
+        cx.set_global(Preferences::load(&db));
+        cx.set_global(Tasks::default());
+        cx.set_global(pool);
+    });
+    let mut desk = None;
+    let handle = cx.open_window(size(px(1080.), px(720.)), |w, cx| {
+        let view = cx.new(|cx| Desk::new(db.clone(), Some(root.clone()), w, cx));
+        desk = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let desk = desk.unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| {
+            s.agents.all = crate::profiles::parse("{}").unwrap();
+            for p in &mut s.agents.all {
+                p.program = p.native().then(fixture);
+            }
+            s.new_session(root.clone(), Some("codex".into()), false, w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!root.join("log").exists());
+    let key = cx
+        .update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("confirm-create", cx);
+            let s = desk.read(cx);
+            s.workspace.as_ref().unwrap().key(&s.selected)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    wait_for(|| sessions.has_warm(&key));
+    let log = || fs::read_to_string(root.join("log")).unwrap();
+    assert_eq!(log().matches("thread/start").count(), 1);
+    assert!(!log().contains("turn/start"));
+    let h = Harness::open(&db).unwrap();
+    assert!(h.history(&key).unwrap().is_empty() && h.pending(&key).unwrap().is_none());
+    cx.update_window(handle.into(), |_, w, cx| {
+        desk.update(cx, |s, cx| {
+            assert!(s.job.is_none() && s.task_serial.is_none());
+            s.input.update(cx, |i, cx| i.set_value("early", w, cx));
+            s.send(w, cx);
+            assert_eq!(s.status, "正在发送给 Codex");
+        });
+    })
+    .unwrap();
+    wait_for(|| {
+        cx.run_until_parked();
+        cx.update(|cx| desk.read(cx).job.is_none())
+    });
+    assert_eq!(h.history(&key).unwrap()[0].input, "early");
+    assert_eq!(log().matches("initialize\n").count(), 1);
+    assert_eq!(log().matches("thread/start").count(), 1);
+    assert_eq!(log().matches("turn/start").count(), 1);
+    assert_eq!(sessions.stats().hits, 1);
+    sessions.shutdown_and_wait(Duration::from_secs(2));
+}
+
+#[cfg(feature = "ui-tests")]
+#[gpui_kit::test]
+#[ignore = "requires the local codex-test-server"]
 fn desk_reuses_global_agent_pool_across_turns_and_updates_status(
     cx: &mut gpui_kit::TestAppContext,
 ) {
-    use crate::{AgentPool, Desk, Library, Preferences, turn::launch_status, view::Tasks};
+    use crate::{
+        AgentPool, Desk, Library, Preferences, agent::Activity, turn::launch_status, view::Tasks,
+    };
     use gpui_kit::{AppContext, base::Root, px, size};
 
     let tmp = tempdir().unwrap();
@@ -990,9 +1070,26 @@ fn desk_reuses_global_agent_pool_across_turns_and_updates_status(
 
     // Before Turn 1: pool is cold -> launch_status displays "正在连接 ...".
     cx.update(|cx| {
-        let warm = cx.global::<AgentPool>().0.has_warm(&key);
-        assert!(!warm);
-        assert_eq!(launch_status("Codex", warm), "正在连接 Codex");
+        let connection = cx.global::<AgentPool>().0.connection_state(&key);
+        assert_eq!(connection, turnforge::native::ConnectionState::Cold);
+        assert_eq!(
+            launch_status("Codex", Activity::opening(Some(connection))),
+            "正在连接 Codex"
+        );
+        assert_eq!(
+            launch_status(
+                "Codex",
+                Activity::opening(Some(turnforge::native::ConnectionState::Preparing))
+            ),
+            "等待 Codex 连接就绪"
+        );
+        assert_eq!(
+            launch_status(
+                "Codex",
+                Activity::opening(Some(turnforge::native::ConnectionState::Sleeping))
+            ),
+            "正在重新连接 Codex"
+        );
     });
 
     let (job1, _) = Job::start_pooled(make_req("1", "early"), &pool_handle).unwrap();
@@ -1005,7 +1102,10 @@ fn desk_reuses_global_agent_pool_across_turns_and_updates_status(
         assert!(global.has_warm(&key));
         assert!(!global.has_warm(&workspace.key("other-topic")));
         assert_eq!(
-            launch_status("Codex", global.has_warm(&key)),
+            launch_status(
+                "Codex",
+                Activity::opening(Some(global.connection_state(&key)))
+            ),
             "正在发送给 Codex"
         );
         assert_eq!((global.stats().idle, global.stats().misses), (1, 1));

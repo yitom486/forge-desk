@@ -1,14 +1,12 @@
 # ForgeDesk 原生运行时迁移反馈
 
-## ForgeDesk 0.1.0 依赖
+## 当前开发依赖
 
-[应用清单](../Cargo.toml) 直接依赖 [TurnForge 0.1.7](https://crates.io/crates/turnforge/0.1.7)，由它引入 [acp-client 0.1.2](https://crates.io/crates/acp-client/0.1.2)。[锁文件](../Cargo.lock) 固定两个包的版本和校验值。运行 `cargo tree --locked -i acp-client` 可以核对依赖链。
-
-构建和测试只需检出 ForgeDesk。测试脚本从 crates.io 安装同版的模拟程序，放在 `target/test-peer/bin`，无需全局安装。开发时如需联调未发布的代码，可通过本地 Cargo 配置临时覆盖两项依赖。提交发布版本前恢复注册表来源并检查锁文件。
+ForgeDesk 通过 `[patch.crates-io]` 使用相邻的 TurnForge 0.1.9 和本次扩展，由 TurnForge 引入 acp-client 0.1.4。独立检出时按 [启动说明](../README.md#启动) 准备同版源码。[TurnForge 补丁](../scripts/turnforge-0.1.9.patch) 与 [acp-client 补丁](../scripts/acp-client-0.1.4.patch) 从固定版本还原运行时扩展。待相关接口正式发布，移除本地覆盖、准备脚本与 CI 准备步骤，更新版本和锁文件。
 
 ## 实际接入
 
-ForgeDesk 通过 TurnForge 的 `Agent::start_pooled` 复用会话连接，无连接池时使用 `Agent::start`。Cargo 只直接引用 [turnforge 0.1.7](../Cargo.toml) 作为智能体运行层，并开启 `native`、`chord` 和默认的 SQLite。应用与测试不直接引用 acp-client 或 ACP SDK。两者仍是 TurnForge 的传递依赖。
+ForgeDesk 通过 TurnForge 的 `Agent::start_pooled` 复用会话连接，无连接池时使用 `Agent::start`。Cargo 只直接引用 [turnforge 0.1.9](../Cargo.toml) 作为智能体运行层，并开启 `native`、`chord` 和默认的 SQLite。应用与测试不直接引用 acp-client 或 ACP SDK。两者仍是 TurnForge 的传递依赖。
 
 | 桌面场景 | 当前实现 |
 | --- | --- |
@@ -20,6 +18,12 @@ ForgeDesk 通过 TurnForge 的 `Agent::start_pooled` 复用会话连接，无连
 | 使用量 | 上下文通过 `with_context` 更新。最终用量来自 `Reply.usage`，保留统计范围，未报告字段不补零。会话累计、最后一次调用和推理用量均不叠加到本轮合计。 |
 | 多窗口 | [任务中心](../src/view/tasks.rs) 为每个窗口独立克隆 Chord `TurnObserver`。`changed()` 唤醒 GPUI，`snapshot()` 读取最新阶段。只有当前任务所属窗口持有控制句柄。关闭观察窗口只释放它自己的订阅。 |
 
+### 连接和工具活动
+
+- 连接状态由 TurnForge 的 `SessionPool::connection_state` 提供。窗口订阅 `subscribe_connections` 变更后只刷新侧栏。连接池保留最近 128 个已释放会话的状态。空闲时每 5 秒检查本地传输，不发送指令、不刷新空闲期限。回收、失联和预连接失败有不同提示，只有真实请求可以触发下一轮执行。
+- 任务阶段由 `TurnObserver` 提供，另用 `Activity` 传递去重后的活动变化。按最近启动且仍运行的工具显示操作类别，审批、待回答和停止优先。无明确进度时不推断正在思考。后台任务列表只传递活动枚举。
+- `TurnPart::Tool.details` 是兼容旧数据的可选展示信息，包含受限操作名、耗时、退出码、输出字节数、诊断类别和原因。耗时优先取原生值，缺失时仅在收到开始和结束事件后以本地时间差补充。拒绝、取消、中断分别记录，未知终态与缺少完成事件均标为未确认。工具记录不保存原始命令、输出正文或交互答案。运行中仅保留最近 64 条结束记录以及仍在执行的调用，完成后按轮恢复，截断时提示。
+
 ### 多窗口状态与关闭
 
 - 同一数据目录的桌面窗口由单一 GPUI 主进程管理。进程在打开会话库前取得系统文件锁，重复启动通过独立的本机通道转交激活或项目目录请求。接口只接受可选的目录路径。该通道复用后台任务的通信实现，端点和凭据独立，不转发提示词、权限或任务命令。热重启与更新接管等待旧进程释放文件锁。显式后台任务入口不参与桌面单实例竞争。
@@ -27,6 +31,7 @@ ForgeDesk 通过 TurnForge 的 `Agent::start_pooled` 复用会话连接，无连
 - 任务列表不保存提问、回复、工具参数或交互句柄。发起窗口从本地读取问题标题。其他窗口的任务卡片展示任务编号、项目、智能体、访问模式、阶段和时间信息，点击运行中的任务可切回发起窗口。同一工作区原有的 SQLite 历史共享与刷新逻辑保持不变。
 - 「后台发送」通过匿名管道把本轮参数交给同一可执行文件的独立进程。工作区和会话锁覆盖前后台，任务状态文件仅保存请求标识与阶段。运行期间使用本机命名管道（Windows）或 Unix 域套接字，连接凭据在用户数据目录的临时 .link 文件中，正常退出时移除。任务中心仅请求摘要，打开会话后按已接收的 UTF-8 字节偏移读取增量。审批和表单由后台进程持有一次性回复通道，按交互 ID 在同一把锁内核对并消费，拒绝过期、重复或不允许的授权。断开窗口不代答。界面通过独立进程持有的系统锁判断任务是否存活，释放后重读 TurnForge 回执。进程丢失后不重发 `Opening` 或 `Sent`。
 - 普通任务正常关窗时会尝试将当前和已停放的任务一起移交其他会话窗口。进度和完成回调用任务序号查找当前所属窗口。没有可用接收窗口或存在待处理表单、审批时提供三个选择，可留在窗口、最小化或请求停止当前窗口的普通任务并等待结束后关闭。重复关闭不重复发起取消。原始任务不重发，按现有流程等待 `finish()`、清理任务并释放工作区占用。强制退出后仍按已有回执核对。观察到阶段变化不会触发投递或推进队列。
+- 仅在需要完成通知且已开启预览时，桌面端在后台调用 `Harness::completed_input`，按工作区、主体、通道、话题和请求 ID 精确读取已完成轮次的原始输入。SQLite 不读取输出或其他轮次。预览不进入任务列表、进程间发现协议或应用偏好文件。系统通知中心可能保留预览。
 - [独立任务中心](../src/view/tasks/center.rs) 按结束顺序在内存中保留最近 50 条摘要，回放单独计数，退出后清空。`Completed` 显示“已结束”，包括拒答等正常返回。`Replayed` 显示“已回放”。只有 `Cancelled` 显示“已取消”。`CheckReceipt` 提示“核对回执”，不能视为取消成功。
 - “查看回执”按原工作区、会话和请求调用 `Harness::status`，只展示当前本地状态，保留结束时的阶段。“定位轮次”在对应会话按请求 ID 查找已保存消息。如果没有窗口正在展示该会话，则另开窗口，保持队列暂停。
 
@@ -34,6 +39,7 @@ ForgeDesk 通过 TurnForge 的 `Agent::start_pooled` 复用会话连接，无连
 
 - 原工作区规范路径、`local`、`Channel::Topic`、原 topic 和请求 ID 保持不变。旧话题使用 `Scope::LegacyForgeDesk`，旧 Codex 保持 `codex-app-server`，旧 ACP 仍按原 ID、程序与参数选择标准 ACP。没有对旧库批量改写或重建。
 - ACP 命令、协议方言与兼容配方由 acp-client-rs 的运行时目录管理。ForgeDesk 通过 TurnForge 读取目录，保留桌面显示名与历史 ID 映射。`LEGACY_ACP` 独立于内置目录，避免改变既有会话身份。
+- 显式确认新建 Codex 会话后，`Agent::prepare_codex` 将初始化与线程创建调度到连接池工作线程。预连接只接受全新槽位，既不申请回执，也不绑定已有线程。一个提前到达的前台请求可接续正在准备的槽位，按正式发送时的配置指纹、原生 ID 和进程存活状态决定复用。准备失败时仍由原来的发送路径处理用户的首次提交。空会话被清理时撤销缓存。
 - `Agent::probe` 只握手。显式创建内置 ACP 会话或手动加载自定义配置时，`Agent::prepare_acp` 在连接池内打开未绑定会话，读取 `AcpControls`，不发送提示、不认领队列、不写入执行回执。首个前台请求仅在同一会话、配置指纹匹配且连接存活时复用。历史会话继续严格核对绑定的原生 ID。独立后台进程不共享连接池。
 - 新话题带 `~tf~` 标记，使用 `Scope::Account`。新内置 ACP 由 `Agent::builtin_acp` 接收目录 ID，自定义 ACP 走 `Agent::acp`。保留旧配置名和已安装的 Gemini、Claude ACP 兼容路径。不会自动将 Claude ACP 会话转给原生 Claude。
 - 可在 [agents.json](../README.md#自定义-acp-和-mcp) 的 `accounts` 中为每个配置填写稳定的账号与存储标识。默认假定每个 CLI 使用一个本机账号和存储。标识不能验证登录归属，用户切换账号时需更新配置并新建会话。旧库没有账户证明。

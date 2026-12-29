@@ -1,0 +1,159 @@
+//! Only coarse activity crosses the task-list boundary. No paths or tool inputs.
+use super::{Phase, Report};
+use crate::report::Tool;
+use turnforge::native::ConnectionState;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Activity {
+    #[default]
+    Waiting,
+    Preparing,
+    Sending,
+    Reconnecting,
+    Thinking,
+    Replying,
+    Tool(Tool),
+}
+
+impl Activity {
+    pub(crate) fn opening(connection: Option<ConnectionState>) -> Self {
+        match connection {
+            Some(ConnectionState::Ready) => Self::Sending,
+            Some(ConnectionState::Preparing) => Self::Preparing,
+            Some(
+                ConnectionState::Sleeping
+                | ConnectionState::Disconnected
+                | ConnectionState::SetupFailed,
+            ) => Self::Reconnecting,
+            _ => Self::Waiting,
+        }
+    }
+
+    pub(super) fn from_report(report: &Report) -> Self {
+        report
+            .steps
+            .iter()
+            .rev()
+            .find(|step| step.state == crate::report::State::Running)
+            .map_or(Self::Waiting, |step| Self::Tool(step.tool))
+    }
+
+    fn step(self, event: Self) -> Self {
+        match (self, event) {
+            (Self::Tool(_), Self::Thinking | Self::Replying) => self,
+            _ => event,
+        }
+    }
+
+    pub(super) fn publish(tx: &tokio::sync::watch::Sender<Self>, event: Self) {
+        let previous = *tx.borrow();
+        if previous.step(event) == previous {
+            return;
+        }
+        tx.send_if_modified(|current| {
+            let next = current.step(event);
+            let changed = next != *current;
+            *current = next;
+            changed
+        });
+    }
+
+    pub(crate) fn label(self, phase: Phase) -> Option<&'static str> {
+        Some(match (phase, self) {
+            (Phase::Connecting, Self::Preparing) => "等待就绪",
+            (Phase::Connecting, Self::Sending) => "发送中",
+            (Phase::Connecting, Self::Reconnecting) => "重连中",
+            (Phase::Executing, Self::Thinking) => "思考中",
+            (Phase::Executing, Self::Replying) => "回复中",
+            (Phase::Executing, Self::Tool(tool)) => match tool {
+                Tool::Read => "读取中",
+                Tool::Search => "搜索中",
+                Tool::Edit => "修改中",
+                Tool::Test => "测试中",
+                Tool::Build => "构建检查",
+                Tool::Command => "运行命令",
+                Tool::Other => "调用工具",
+            },
+            (Phase::Executing, _) => "等待回复",
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use turnforge::native::{ToolEvent, ToolState};
+
+    #[test]
+    fn opening_and_interactions_take_precedence_over_activity() {
+        assert_eq!(
+            Activity::opening(Some(ConnectionState::Ready)).label(Phase::Connecting),
+            Some("发送中")
+        );
+        for state in [
+            ConnectionState::Disconnected,
+            ConnectionState::Sleeping,
+            ConnectionState::SetupFailed,
+        ] {
+            assert_eq!(
+                Activity::opening(Some(state)).label(Phase::Connecting),
+                Some("重连中")
+            );
+        }
+        for phase in [
+            Phase::WaitingForApproval,
+            Phase::WaitingForInput,
+            Phase::Stopping,
+            Phase::Completed,
+        ] {
+            assert_eq!(Activity::Tool(Tool::Test).label(phase), None);
+        }
+    }
+
+    #[test]
+    fn concurrent_tools_override_text_and_reveal_the_remaining_call() {
+        let mut report = Report::default();
+        let event = |id: &str, kind: &str, operation: Option<&str>, state| ToolEvent {
+            id: id.into(),
+            turn_id: None,
+            kind: Some(kind.into()),
+            server: None,
+            name: None,
+            state: Some(state),
+            files: None,
+            details: turnforge::ToolDetails {
+                operation: operation.map(str::to_owned),
+                ..Default::default()
+            },
+        };
+        report.record(event("a", "Read", None, ToolState::Running));
+        report.record(event(
+            "b",
+            "commandExecution",
+            Some("cargo test"),
+            ToolState::Running,
+        ));
+        let (tx, mut rx) = tokio::sync::watch::channel(Activity::Waiting);
+        Activity::publish(&tx, Activity::from_report(&report));
+        assert_eq!(*rx.borrow_and_update(), Activity::Tool(Tool::Test));
+        Activity::publish(&tx, Activity::Replying);
+        assert!(!rx.has_changed().unwrap());
+        report.record(event("b", "commandExecution", None, ToolState::Failed));
+        assert_eq!(Activity::from_report(&report), Activity::Tool(Tool::Read));
+        assert_eq!(
+            report.steps[1].details.operation.as_deref(),
+            Some("cargo test")
+        );
+        report.finish();
+        assert_eq!(
+            report.steps[0].details.reason,
+            Some(turnforge::ToolReason::MissingCompletion)
+        );
+        Activity::publish(&tx, Activity::from_report(&report));
+        Activity::publish(&tx, Activity::Replying);
+        assert_eq!(*rx.borrow_and_update(), Activity::Replying);
+        Activity::publish(&tx, Activity::Replying);
+        assert!(!rx.has_changed().unwrap());
+    }
+}

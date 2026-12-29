@@ -31,6 +31,8 @@ jobs:
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
           persist-credentials: false
+      - name: Prepare pinned TurnForge extension
+        run: python3 scripts/prepare-turnforge.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
@@ -147,6 +149,8 @@ jobs:
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
           persist-credentials: false
+      - name: Prepare pinned TurnForge extension
+        run: python3 scripts/prepare-turnforge.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1

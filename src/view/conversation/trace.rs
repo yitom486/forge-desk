@@ -1,23 +1,12 @@
 //! Turn-scoped display metadata. Never reconstruct attribution from the current Git tree.
 use super::*;
-use turnforge::{ChangeKind, ToolKind, ToolOutcome, TurnDiff, TurnPart, TurnParts};
+use turnforge::{ChangeKind, ToolOutcome, TurnDiff, TurnPart, TurnParts};
 
-fn kind_label(kind: ToolKind) -> &'static str {
-    match kind {
-        ToolKind::Read => "读取文件",
-        ToolKind::Search => "搜索",
-        ToolKind::Edit => "修改文件",
-        ToolKind::Execute => "执行命令",
-        ToolKind::Mcp => "MCP 工具",
-        ToolKind::Other => "工具调用",
-    }
-}
-
-fn status(outcome: ToolOutcome) -> (&'static str, u32) {
+fn state(outcome: ToolOutcome) -> crate::report::State {
     match outcome {
-        ToolOutcome::Completed => ("已完成", palette().success),
-        ToolOutcome::Failed => ("失败", palette().accent),
-        ToolOutcome::Unconfirmed => ("未确认", palette().muted),
+        ToolOutcome::Completed => crate::report::State::Done,
+        ToolOutcome::Failed => crate::report::State::Failed,
+        ToolOutcome::Unconfirmed => crate::report::State::Unconfirmed,
     }
 }
 
@@ -65,25 +54,13 @@ impl Desk {
             .iter()
             .filter(|p| matches!(p, TurnPart::Tool { .. }))
             .count();
-        let failed = items
+        let issues = items
             .iter()
             .filter(|p| {
                 matches!(
                     p,
                     TurnPart::Tool {
-                        outcome: ToolOutcome::Failed,
-                        ..
-                    }
-                )
-            })
-            .count();
-        let unconfirmed = items
-            .iter()
-            .filter(|p| {
-                matches!(
-                    p,
-                    TurnPart::Tool {
-                        outcome: ToolOutcome::Unconfirmed,
+                        outcome: ToolOutcome::Failed | ToolOutcome::Unconfirmed,
                         ..
                     }
                 )
@@ -121,18 +98,20 @@ impl Desk {
                 format!("{label} {count}")
             };
             if key == "tools" {
-                if failed > 0 {
-                    title.push_str(&format!(" · {failed} 失败"));
-                }
-                if unconfirmed > 0 {
-                    title.push_str(&format!(" · {unconfirmed} 未确认"));
-                }
+                title.push_str(&activity::counts(items.iter().filter_map(
+                    |item| match item {
+                        TurnPart::Tool {
+                            outcome, details, ..
+                        } => Some((state(*outcome), details)),
+                        _ => None,
+                    },
+                )));
             }
             tabs = tabs.child(
                 Button::new((key, ix))
                     .small()
                     .ghost()
-                    .text_color(rgb(if key == "tools" && failed > 0 {
+                    .text_color(rgb(if key == "tools" && issues > 0 {
                         palette().accent
                     } else if open {
                         palette().text
@@ -198,8 +177,7 @@ impl Desk {
                 .rounded_md()
                 .px_3()
                 .py_2()
-                .max_h(px(220.))
-                .overflow_y_scroll();
+                .when(key != "tools", |el| el.max_h(px(220.)).overflow_y_scroll());
             match key {
                 "summary" => {
                     if parts.is_none() {
@@ -212,43 +190,96 @@ impl Desk {
                     }
                 }
                 "tools" => {
+                    const PREVIEW: usize = 8;
+                    let all = self
+                        .reading
+                        .trace_open
+                        .contains(&(request.to_owned(), "all-tools"));
+                    let errors = self
+                        .reading
+                        .trace_open
+                        .contains(&(request.to_owned(), "tool-issues"));
+                    let visible = if errors { issues } else { tools };
+                    let toggle = |name: &'static str, label: String| {
+                        let owner = desk.clone();
+                        let id = request.to_owned();
+                        Button::new((name, ix))
+                            .small()
+                            .ghost()
+                            .label(label)
+                            .on_click(move |_, _, cx| {
+                                owner.update(cx, |s, cx| {
+                                    let Some(row) =
+                                        s.data.turns.iter().position(|t| t.request == id)
+                                    else {
+                                        return;
+                                    };
+                                    let key = (id.clone(), name);
+                                    if !s.reading.trace_open.remove(&key) {
+                                        s.reading.trace_open.insert(key);
+                                    }
+                                    s.remeasure_header(row);
+                                    s.anchor_disclosure_row(s.reading.rows.first(row));
+                                    s.notify_timeline(cx);
+                                })
+                            })
+                    };
+                    if issues > 0 || visible > PREVIEW {
+                        panel = panel.child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .when(issues > 0, |el| {
+                                    el.child(toggle(
+                                        "tool-issues",
+                                        if errors {
+                                            format!("显示全部 {tools} 次")
+                                        } else {
+                                            format!("只看异常 {issues} 次")
+                                        },
+                                    ))
+                                })
+                                .when(visible > PREVIEW, |el| {
+                                    el.child(toggle(
+                                        "all-tools",
+                                        if all {
+                                            "收起列表".into()
+                                        } else {
+                                            format!("展开全部 {visible} 次")
+                                        },
+                                    ))
+                                }),
+                        );
+                    }
                     let mut n = 0;
+                    let mut shown = 0;
                     for item in items {
                         let TurnPart::Tool {
                             kind,
                             outcome,
                             changes,
+                            details,
                         } = item
                         else {
                             continue;
                         };
                         n += 1;
-                        let (state, color) = status(*outcome);
-                        let title = if *kind == ToolKind::Edit && !changes.is_empty() {
-                            "文件操作"
-                        } else {
-                            kind_label(*kind)
-                        };
-                        panel = panel.child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_color(rgb(palette().text))
-                                        .child(format!("{n}  {title}")),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .truncate()
-                                        .child(changes.first().map(file_label).unwrap_or_default()),
-                                )
-                                .child(div().text_color(rgb(color)).child(state)),
-                        );
-                        for other in changes.iter().skip(1) {
-                            panel = panel.child(div().pl_4().truncate().child(file_label(other)));
+                        if errors && *outcome == ToolOutcome::Completed {
+                            continue;
                         }
+                        if !all && shown == PREVIEW {
+                            break;
+                        }
+                        shown += 1;
+                        let (_, title) = crate::report::operation_label(*kind, details);
+                        panel = panel.child(activity::tool_button(
+                            (SharedString::from(format!("trace-tool-{ix}")), n),
+                            n,
+                            title,
+                            state(*outcome),
+                            details,
+                            changes.iter().map(file_label).collect(),
+                        ));
                     }
                 }
                 _ => {
@@ -333,11 +364,13 @@ mod tests {
                 },
                 turnforge::TurnPart::Tool {
                     kind: turnforge::ToolKind::Read,
+                    details: Default::default(),
                     outcome: turnforge::ToolOutcome::Completed,
                     changes: vec![],
                 },
                 turnforge::TurnPart::Tool {
                     kind: turnforge::ToolKind::Edit,
+                    details: Default::default(),
                     outcome: turnforge::ToolOutcome::Completed,
                     changes: vec![turnforge::TurnDiff {
                         path: "src/view/history.rs".into(),
@@ -346,6 +379,14 @@ mod tests {
                 },
                 turnforge::TurnPart::Tool {
                     kind: turnforge::ToolKind::Execute,
+                    details: turnforge::ToolDetails {
+                        operation: Some("cargo test".into()),
+                        duration_ms: Some(1270),
+                        exit_code: Some(101),
+                        output_bytes: Some(455),
+                        reason: Some(turnforge::ToolReason::Failed),
+                        diagnostic: Some("test failed".into()),
+                    },
                     outcome: turnforge::ToolOutcome::Failed,
                     changes: vec![],
                 },
@@ -355,11 +396,15 @@ mod tests {
         parts.items.push(TurnPart::Tool {
             kind: ToolKind::Edit,
             outcome: ToolOutcome::Unconfirmed,
+            details: Default::default(),
             changes: vec![TurnDiff {
                 path: "proposal.rs".into(),
                 change: ChangeKind::Add,
             }],
         });
+        parts
+            .items
+            .extend(std::iter::repeat_n(parts.items[1].clone(), 6));
         h.complete_with_parts(&ticket, "完成", &parts).unwrap();
         drop(h);
         cx.update(|cx| {
@@ -396,6 +441,19 @@ mod tests {
             let files = changed_files(&s.data.timeline["r"]);
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].path, "src/view/history.rs");
+            assert!(w.try_find(("trace-tool-0", 10usize)).is_none());
+            w.click(("all-tools", 0usize), cx);
+            w.render_frame(cx);
+            w.find(("trace-tool-0", 10usize));
+            w.click(("tool-issues", 0usize), cx);
+            w.render_frame(cx);
+            assert!(w.try_find(("trace-tool-0", 1usize)).is_none());
+            w.find(("trace-tool-0", 4usize));
+            w.click(("trace-tool-0", 3usize), cx);
+            w.render_frame(cx);
+            w.find("tool-details");
+            w.click("close-tool-details", cx);
+            w.render_frame(cx);
             w.click(("trace-file-0", 0usize), cx);
         })
         .unwrap();

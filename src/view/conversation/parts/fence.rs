@@ -194,6 +194,10 @@ fn can_restart(language: Option<&str>, piece: &str, next: &str) -> bool {
     let Some(language) = language else {
         return true;
     };
+    // A diagram has a single layout even if the highlighter can restart mid-fence.
+    if language.eq_ignore_ascii_case("mermaid") {
+        return false;
+    }
     if matches!(language, "text" | "txt" | "plaintext") {
         return true;
     }
@@ -257,6 +261,13 @@ mod tests {
         assert!(!can_restart(Some("rust"), "let s = r#\"pending\n"));
         assert!(can_restart(Some("rust"), "/* multi\nline */\n"));
         assert!(!can_restart(Some("python"), "s = \"\"\"pending\n"));
+    }
+
+    #[test]
+    fn long_mermaid_is_one_diagram() {
+        let source = format!("~~~Mermaid\nflowchart TD\n{}~~~\n", "A-->B\n".repeat(36));
+        let parts = AnswerParts::from_source(&source);
+        assert_eq!(parts.page_count(), 1);
     }
 
     #[test]

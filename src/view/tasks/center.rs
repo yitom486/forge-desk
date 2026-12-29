@@ -20,6 +20,7 @@ impl Filter {
 }
 
 struct Row<'a> {
+    activity: Option<Activity>,
     info: &'a Info,
     phase: Phase,
     ended: Option<Instant>,
@@ -35,6 +36,7 @@ impl Tasks {
             .map(|r| Row {
                 info: &r.info,
                 phase: r.observer.snapshot(),
+                activity: Some(*r.activity.borrow()),
                 ended: None,
             })
             .collect();
@@ -45,6 +47,7 @@ impl Tasks {
                 .map(|r| Row {
                     info: &r.info,
                     phase: r.phase,
+                    activity: Some(r.meta.activity),
                     ended: None,
                 }),
         );
@@ -56,6 +59,7 @@ impl Tasks {
                 .map(|r| Row {
                     info: &r.info,
                     phase: r.phase,
+                    activity: None,
                     ended: Some(r.ended),
                 }),
         );
@@ -350,7 +354,13 @@ impl Center {
                             .w(px(103.))
                             .gap_2()
                             .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
-                            .child(div().text_color(rgb(color)).child(phase.label())),
+                            .child(
+                                div().text_color(rgb(color)).child(
+                                    row.activity
+                                        .and_then(|a| a.label(phase))
+                                        .unwrap_or_else(|| phase.label()),
+                                ),
+                            ),
                     )
                     .child(
                         v_flex()

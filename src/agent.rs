@@ -1,7 +1,9 @@
 //! TurnForge owns delivery and receipts. GPUI gets coalesced updates and a single result.
 pub mod acp;
+mod activity;
 pub mod dispatch;
 mod events;
+pub(crate) use activity::Activity;
 mod forms;
 mod native;
 use crate::interaction::{Approval, Controls, Form};
@@ -210,6 +212,7 @@ type Completion = Result<String, String>;
 pub struct Job {
     pub steering: Option<Steering>,
     phases: TurnObserver,
+    pub(crate) activity: tokio::sync::watch::Receiver<Activity>,
     stop: CancelHandle,
     pending: Arc<Mutex<Progress>>,
     cards: Arc<Mutex<VecDeque<forms::Card>>>,
@@ -236,6 +239,11 @@ impl Job {
             cards: Default::default(),
             wake,
         };
+        let (activity_tx, activity) = tokio::sync::watch::channel(Activity::opening(
+            pool.map(|p| p.connection_state(&request.key)),
+        ));
+        let tool_activity = activity_tx.clone();
+        let summary_activity = activity_tx.clone();
         let claim = feed.clone();
         let context = feed.clone();
         let tools = feed.clone();
@@ -256,10 +264,20 @@ impl Job {
                 *latest.lock().unwrap() = Some((id.to_owned(), value.to_owned()));
                 titles.update(|p| p.title = Some(value.to_owned()));
             })
-            .with_summary(move |delta| summary.update(|p| p.summary.push_str(delta)))
+            .with_summary(move |delta| {
+                summary.update(|p| {
+                    p.summary.push_str(delta);
+                    Activity::publish(&summary_activity, Activity::Thinking);
+                })
+            })
             .with_queue_claim(move |input| claim.update(|p| p.claimed = Some(input.into())))
             .with_context(move |used, cap| context.observe(|r| r.context = Some((used, cap))))
-            .with_tool_events(move |event| tools.observe(|r| r.record(event)));
+            .with_tool_events(move |event| {
+                tools.observe(|r| {
+                    r.record(event);
+                    Activity::publish(&tool_activity, Activity::from_report(r));
+                })
+            });
         let present = move |card| forms::present(&interactions, card);
         let agent = if request.ask && request.acp.is_none() {
             agent.with_reviewed_interactions(present)
@@ -283,7 +301,14 @@ impl Job {
         );
         let db = request.db;
         let open_store = move || Harness::open(db);
-        let emit = move |chunk: &str| text.update(|p| p.text.push_str(chunk));
+        let emit = move |chunk: &str| {
+            text.update(|p| {
+                p.text.push_str(chunk);
+                if !chunk.is_empty() {
+                    Activity::publish(&activity_tx, Activity::Replying);
+                }
+            })
+        };
         let worker = match pool {
             Some(pool) => {
                 agent.start_pooled(pool, open_store, request.key, request.id, submission, emit)?
@@ -294,6 +319,7 @@ impl Job {
         let job = Self {
             steering: worker.steering.clone().map(Steering),
             phases: phases.clone(),
+            activity,
             stop: worker.cancellation(),
             pending: feed.pending.clone(),
             cards: feed.cards.clone(),
@@ -362,6 +388,9 @@ impl Job {
             );
         }));
         Ok((job, events))
+    }
+    pub(crate) fn phase(&self) -> Phase {
+        self.phases.snapshot()
     }
     pub(crate) fn observer(&self) -> TurnObserver {
         self.phases.clone()

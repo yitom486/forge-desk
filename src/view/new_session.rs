@@ -500,7 +500,72 @@ impl Desk {
             if chosen {
                 self.persist_catalog(cx);
             }
+            self.prepare_new_codex(cx);
         }
         cx.notify();
+    }
+
+    fn prepare_new_codex(&self, cx: &mut Context<Self>) {
+        let (Some(ws), Some(profile), Some(pool)) = (
+            &self.workspace,
+            self.profile(),
+            cx.try_global::<AgentPool>(),
+        ) else {
+            return;
+        };
+        let Some(program) = profile.program.clone() else {
+            return;
+        };
+        let mut request = Request::for_profile(
+            profile,
+            program,
+            self.db.clone(),
+            ws,
+            &self.selected,
+            String::new(),
+            String::new(),
+        );
+        self.configure_turn(&mut request, cx);
+        let pool = pool.0.clone();
+        let grant = crate::project_env::for_session(cx, &ws.root, &self.selected);
+        // Read trusted project configuration off the UI thread. A fast send,
+        // session switch or prune can win the race before the worker starts.
+        let expected_grant = grant.clone();
+        let work = cx.background_spawn(async move {
+            request.apply_project(grant.as_ref()).ok()?;
+            let agent = request.agent().ok()?.with_history_parts();
+            let agent = if request.ask {
+                agent.with_reviewed_interactions(drop)
+            } else {
+                agent.with_interactions(drop)
+            };
+            Some((request, agent))
+        });
+        cx.spawn(async move |this, cx| {
+            let Some((request, agent)) = work.await else {
+                return;
+            };
+            let _ = this.update(cx, |s, cx| {
+                let Some(ws) = &s.workspace else { return };
+                if s.job.is_some()
+                    || s.data.pending
+                    || s.data.total_turns != 0
+                    || s.data.background.is_some()
+                    || s.has_queued()
+                    || ws.key(&s.selected) != request.key
+                    || !s.native()
+                    || s.agent_write != request.write
+                    || s.agents.ask != request.ask
+                    || s.agents.plan != request.plan
+                    || s.model_selection(cx) != request.selection
+                    || crate::project_env::for_session(cx, &ws.root, &s.selected) != expected_grant
+                {
+                    return;
+                }
+                // Best effort only. A failed setup leaves the normal send path intact.
+                drop(agent.prepare_codex(&pool, request.key));
+            });
+        })
+        .detach();
     }
 }

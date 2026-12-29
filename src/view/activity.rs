@@ -1,6 +1,8 @@
 use super::*;
 use crate::report::{Report, State, Step};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{clipboard::Clipboard, progress::Progress};
+use turnforge::{ToolDetails, ToolReason};
 
 const PAGE: usize = 8;
 
@@ -13,10 +15,16 @@ pub(crate) struct ToolView {
     through: Option<usize>,
 }
 
-fn status(state: State) -> (&'static str, u32) {
+fn status(state: State, details: &ToolDetails) -> (&'static str, u32) {
     match state {
         State::Running => ("进行中", palette().accent),
-        State::Failed => ("失败或拒绝", palette().danger),
+        State::Failed => match details.reason {
+            Some(ToolReason::Declined) => ("已拒绝", palette().accent),
+            Some(ToolReason::Cancelled) => ("已取消", palette().muted),
+            Some(ToolReason::Interrupted) => ("已中断", palette().accent),
+            Some(ToolReason::Failed) => ("失败", palette().danger),
+            _ => ("失败或拒绝", palette().danger),
+        },
         State::Unconfirmed => ("结果未确认", palette().accent),
         State::Done => ("已完成", palette().success),
     }
@@ -67,7 +75,11 @@ impl Page<'_> {
                 let files = step
                     .files
                     .map_or_else(String::new, |n| format!(" · {n} 个文件"));
-                format!("#{number} {} · {}{files}", step.label, status(step.state).0)
+                format!(
+                    "#{number} {} · {}{files}",
+                    step.label,
+                    status(step.state, &step.details).0
+                )
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -166,26 +178,200 @@ fn usage_heading(report: &Report) -> Option<String> {
     }
 }
 
-fn tool_row(number: usize, step: &Step, inline: bool) -> impl IntoElement {
-    let (label, color) = status(step.state);
-    h_flex()
-        .id((if inline { "inline-step" } else { "tool-step" }, number - 1))
-        .test_support()
+pub(super) fn counts<'a>(items: impl Iterator<Item = (State, &'a ToolDetails)>) -> String {
+    let mut totals = [0usize; 7];
+    for (state, details) in items {
+        let index = match state {
+            State::Running => 0,
+            State::Done => continue,
+            State::Unconfirmed => 5,
+            State::Failed => match details.reason {
+                Some(ToolReason::Declined) => 2,
+                Some(ToolReason::Cancelled) => 3,
+                Some(ToolReason::Interrupted) => 4,
+                Some(ToolReason::Failed) => 1,
+                _ => 6,
+            },
+        };
+        totals[index] += 1;
+    }
+    let mut text = String::new();
+    for (n, label) in totals.into_iter().zip([
+        "进行中",
+        "失败",
+        "拒绝",
+        "取消",
+        "中断",
+        "未确认",
+        "原因不详",
+    ]) {
+        if n != 0 {
+            text.push_str(&format!(" · {n} {label}"));
+        }
+    }
+    text
+}
+
+fn duration(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1} s", ms as f64 / 1000.)
+    }
+}
+
+fn description(state: State, details: &ToolDetails) -> Option<&'static str> {
+    match details.reason {
+        Some(ToolReason::MissingCompletion) => return Some("本轮已结束，未收到该调用的完成事件。"),
+        Some(ToolReason::UnknownStatus) => {
+            return Some("已收到结束事件，但智能体未提供可识别的结果。");
+        }
+        Some(ToolReason::Declined) => return Some("执行请求被拒绝。"),
+        Some(ToolReason::Cancelled) => return Some("智能体报告已取消本次调用。"),
+        Some(ToolReason::Interrupted) => return Some("调用中断，请核对已产生的变更。"),
+        _ => {}
+    }
+    match details.diagnostic.as_deref() {
+        Some("permission denied" | "access is denied") => Some("输出提示权限不足。"),
+        Some("command not found") => Some("输出提示找不到命令。"),
+        Some("no such file or directory") => Some("输出提示文件或目录不存在。"),
+        Some("timed out") => Some("输出提示操作超时。"),
+        Some("connection refused") => Some("输出提示连接被拒绝。"),
+        Some("test failed") => Some("输出提示测试失败。"),
+        Some("could not compile") => Some("输出提示编译失败。"),
+        _ if state == State::Unconfirmed => Some("缺少明确结果，不能据此判定成功或失败。"),
+        _ if state == State::Failed
+            && details.exit_code == Some(1)
+            && matches!(
+                details.operation.as_deref(),
+                Some("rg" | "grep" | "git grep")
+            ) =>
+        {
+            Some("搜索工具返回 1，通常表示没有匹配项。")
+        }
+        _ if state == State::Failed && details.reason.is_none() => {
+            Some("旧记录未区分失败、拒绝、取消或中断。")
+        }
+        _ if state == State::Failed => Some("没有可显示的进一步错误信息。"),
+        _ => None,
+    }
+}
+
+pub(super) fn tool_button(
+    id: impl Into<ElementId>,
+    number: usize,
+    title: String,
+    state: State,
+    details: &ToolDetails,
+    files: Vec<String>,
+) -> Button {
+    let (label, color) = status(state, details);
+    let mut lines = vec![title.clone(), format!("状态　{label}")];
+    let elapsed = details.duration_ms.map(duration);
+    if let Some(time) = &elapsed {
+        lines.push(format!("耗时　{time}"));
+    }
+    if let Some(code) = details.exit_code {
+        lines.push(format!("退出码　{code}"));
+    }
+    if let Some(bytes) = details.output_bytes {
+        lines.push(format!("输出　{bytes} 字节"));
+    }
+    if let Some(description) = description(state, details) {
+        lines.push(description.to_owned());
+    }
+    if *details == ToolDetails::default() && state != State::Running {
+        lines.push("此记录没有保留更多调用详情。".into());
+    }
+    let file = files.first().cloned();
+    lines.extend(files);
+    Button::new(id)
+        .small()
+        .ghost()
         .w_full()
         .min_w_0()
         .flex_shrink_0()
-        .gap_2()
-        .child(format!("#{number}"))
+        .tooltip("查看调用详情")
+        .accessibility_label(format!("工具 {number} · {title} · {label}"))
+        .child(
+            div()
+                .text_color(rgb(palette().muted))
+                .child(format!("#{number}")),
+        )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_color(rgb(palette().text))
-                .child(step.label.clone()),
+                .child(if let Some(file) = file {
+                    format!("{title} · {file}")
+                } else {
+                    title
+                }),
         )
-        .when_some(step.files, |el, n| el.child(format!("{n} 个文件")))
+        .when_some(elapsed, |el, elapsed| {
+            el.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(palette().muted))
+                    .child(elapsed),
+            )
+        })
         .child(div().text_color(rgb(color)).child(label))
+        .child(icon(I::ChevronRight, palette().muted, 12.))
+        .on_click(move |_, w, cx| {
+            let summary = lines.join("\n");
+            let lines = lines.clone();
+            w.open_dialog(cx, move |dialog, w, _| {
+                dialog
+                    .title(format!("工具调用 #{number}"))
+                    .w((w.viewport_size().width - px(48.)).min(px(520.)))
+                    .child(
+                        v_flex()
+                            .id("tool-details")
+                            .test_support()
+                            .max_h(w.viewport_size().height * 0.6)
+                            .overflow_y_scroll()
+                            .gap_2()
+                            .children(
+                                lines
+                                    .iter()
+                                    .map(|line| div().flex_shrink_0().child(line.clone())),
+                            ),
+                    )
+                    .footer(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Clipboard::new("copy-tool-details")
+                                    .value(summary.clone())
+                                    .tooltip("复制调用摘要"),
+                            )
+                            .child(
+                                Button::new("close-tool-details")
+                                    .outline()
+                                    .label("关闭")
+                                    .on_click(|_, w, cx| w.close_dialog(cx)),
+                            ),
+                    )
+            });
+        })
+}
+
+fn tool_row(number: usize, step: &Step, inline: bool) -> impl IntoElement {
+    tool_button(
+        (if inline { "inline-step" } else { "tool-step" }, number - 1),
+        number,
+        step.label.clone(),
+        step.state,
+        &step.details,
+        step.files
+            .map(|n| format!("{n} 个文件"))
+            .into_iter()
+            .collect(),
+    )
 }
 
 impl Desk {
@@ -485,16 +671,9 @@ impl Desk {
     pub(super) fn activity(&self, ix: usize, desk: Entity<Self>) -> impl IntoElement {
         let report = &self.report;
         let mut label = format!("工具 {}", report.steps.len() + report.omitted);
-        for (state, name) in [
-            (State::Running, "进行中"),
-            (State::Failed, "失败"),
-            (State::Unconfirmed, "未确认"),
-        ] {
-            let n = report.steps.iter().filter(|s| s.state == state).count();
-            if n > 0 {
-                label.push_str(&format!(" · {n} {name}"));
-            }
-        }
+        label.push_str(&counts(
+            report.steps.iter().map(|step| (step.state, &step.details)),
+        ));
         Button::new("activity")
             .small()
             .ghost()
@@ -518,6 +697,37 @@ impl Desk {
 mod tests {
     use super::{Filter, Report, State, ToolView};
     use turnforge::{UsageScope, UsageSnapshot};
+
+    #[test]
+    fn terminal_statuses_keep_unknown_results_separate() {
+        use turnforge::{ToolDetails, ToolReason::*};
+        let calls = [
+            (State::Failed, Some(Failed), "失败"),
+            (State::Failed, Some(Declined), "已拒绝"),
+            (State::Failed, Some(Cancelled), "已取消"),
+            (State::Failed, Some(Interrupted), "已中断"),
+            (State::Unconfirmed, Some(UnknownStatus), "结果未确认"),
+            (State::Unconfirmed, Some(MissingCompletion), "结果未确认"),
+            (State::Failed, None, "失败或拒绝"),
+        ]
+        .map(|(state, reason, label)| {
+            let details = ToolDetails {
+                reason,
+                ..Default::default()
+            };
+            assert_eq!(super::status(state, &details).0, label);
+            assert!(super::description(state, &details).is_some());
+            (state, details)
+        });
+        assert_eq!(
+            super::counts(calls.iter().map(|(state, details)| (*state, details))),
+            " · 1 失败 · 1 拒绝 · 1 取消 · 1 中断 · 2 未确认 · 1 原因不详"
+        );
+        assert_ne!(
+            super::description(calls[4].0, &calls[4].1),
+            super::description(calls[5].0, &calls[5].1)
+        );
+    }
 
     #[test]
     fn context_is_independent_of_server_totals_and_inclusive_subcounts() {
