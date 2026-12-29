@@ -678,7 +678,29 @@ impl Desk {
                 window.frame_duration_snapshot()
             });
             let frame = ProgressFrame::default();
-            while events.recv().await.is_some() {
+            // A single low-frequency timer per live turn, never per text delta.
+            let executor = cx.background_executor().clone();
+            let tick = || executor.timer(Duration::from_secs(5));
+            let mut timer = tick();
+            loop {
+                tokio::select! {
+                    biased;
+                    event = events.recv() => if event.is_none() { break; },
+                    _ = &mut timer => {
+                        timer = tick();
+                        let (window, target) = cx.update(route);
+                        let _ = window.update(cx, |_, window, cx| {
+                            if window.is_visible() && window.is_window_active() {
+                                let _ = target.update(cx, |desk, cx| {
+                                    if desk.is_current_session(&session_key) {
+                                        desk.refresh_wait_clock(cx);
+                                    }
+                                });
+                            }
+                        });
+                        continue;
+                    }
+                }
                 if !frame.request() {
                     continue;
                 }

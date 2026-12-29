@@ -243,11 +243,11 @@
 | Phase 2 | M2.4 帧内事件时间片预算与滚动期降频 | `forge-desk` | ✅ 已完成 | 接入 `800 µs` `FrameBudget` + 16 KiB UTF-8 分片 `take_progress_bounded` 跨帧续接 + 180 ms 滚动静默期延后磁盘备份/他窗重载；158 项测试全过 |
 | Phase 3 | M3.1 会话热缓存与单窗口运行中自由切会话 | `forge-desk` | ✅ 已完成 | 新增 `session_cache.rs`（12 槽 LRU + 活跃任务 pin + park/unpark 热命中不进入加载态），升级 `Tasks` 序号级多任务追踪与 `turn.rs` 离屏流式/完成回写；165 项测试全过 |
 | Phase 3 | M3.2 历史分页加载与离屏冷压缩 | `turnforge` + `forge-desk` | ✅ 已完成 | `turnforge` 新增 `HistoryPage`/`history_page`（69 项测试+doctests 全过）；`forge-desk` 接入 36 轮热尾分页、触顶零跳变回填与 `cold_pack.rs` 双层 LRU 压缩（168 项测试全过）。M1.1–M3.2 收尾后 175 项测试全过，详见 4.1 |
-| Phase 3 | M3.3 `TrackedGroup` 长连接复用接入 | 三仓 | ✅ 已完成 | 三仓落地 `SessionPool` + `Agent::start_pooled` + `TurnRouter` 动态回调隔离 + `TrackedGroup::with_queue_claim` 与 `forge-desk` 全局 `AgentPool`；`acp-client-rs` 11 项、`turnforge` `desktop` 23 项、`forge-desk` 172 项全过。2026-12-29 增补显式新建 Codex 会话预连接，首发前已建线程、零提问。增补连接池状态和任务活动订阅，详见下方复测 |
+| Phase 3 | M3.3 `TrackedGroup` 长连接复用接入 | 三仓 | ✅ 已完成 | 三仓落地 `SessionPool` + `Agent::start_pooled` + `TurnRouter` 动态回调隔离 + `TrackedGroup::with_queue_claim` 与 `forge-desk` 全局 `AgentPool`；`acp-client-rs` 11 项、`turnforge` `desktop` 23 项、`forge-desk` 172 项全过。2026-12-29 增补显式新建 Codex 会话预连接，首发前已建线程、零提问。增补连接池状态和任务活动订阅，详见下方复测。新增 Codex 重试与路由故障提示，模拟跨会话、跨轮次错误时只计入本轮 2 次重试，实际提交 1 次，失败后保留待核对回执。 |
 | Phase 3 | M3.4 SQLite FTS5 索引与全局 Switcher | `turnforge` + `forge-desk` | ✅ 已完成 | v10 旧库迁移和增量维护、侧栏检索、Ctrl / ⌘ + Shift + P 统一面板。500 会话样本查询 P95 最高 9.37 ms，详见 4.2 |
 | Phase 4 | M4.1 结构化 Turn Parts 与精确 TurnDiff 持久化 | 三仓 | ✅ 已完成 | v11 按轮保存公开摘要、工具状态和可确认的文件变更。已验证重开、分页、缓存恢复与原生窗口跳转，详见 4.3。2026-12-29 增补单次工具详情、终态分类和历史筛选，Linux 295 项测试通过 |
 | Phase 4 | M4.2 终端能力全面升级 | `forge-desk` | ✅ 已完成 | 自适应 PTY、ANSI 真彩色、选区复制、IME 和粘贴确认。Windows 182 项测试通过，详见 4.4 |
-| Phase 4 | M4.3 语义化主题 Token 体系与富内容渲染 | `forge-desk` | ✅ 功能完成 | 三种外观、本机图片预览、外链确认、离线 Mermaid。189 项测试通过，呈现间隔未达标，详见 4.5 和 4.6。2026-12-29 增补 Mermaid 流式预览和长图展开，Linux 292 项测试通过 |
+| Phase 4 | M4.3 语义化主题 Token 体系与富内容渲染 | `forge-desk` | ✅ 功能完成 | 三种外观、本机图片预览、外链确认、离线 Mermaid。189 项测试通过，呈现间隔未达标，详见 4.5 和 4.6。2026-12-29 增补 Mermaid 流式预览和长图展开，Linux 292 项测试通过。多分组样例画布从 2477 × 1842 缩至 1897 × 1610。宽图展开、缩放平移、主题和 PNG/SVG 导出通过回归测试。增补按消息栏自适应排版和五档显示缩放验证，Linux 320 项通过。 |
 | 后续 | 流式帧回调与 Windows 更新 | `forge-desk` | 🟡 本机验收通过 | 195 项测试通过，120 Hz 与线上发布仍待验收，详见 4.6 和第 5 节 |
 
 ### 2026-12-29 · M3.3 与 M4.1 会话和工具状态复测（Linux）
@@ -431,3 +431,17 @@ Release 启用 `frame-profiler`，运行 `forge-desk --measure-scroll <新文件
 - **零中点跳变、低开销深浅主题过渡**：
   - 侧栏底部新增快捷深浅主题切换按钮；180 ms 线性光插值全部 `ThemeColor` 与 `ThemePalette`；过渡中间帧直接原地更新 `Theme.colors` 与 `gpui_base::Theme.tokens`，将 `Theme::change` / `syntax::install_palette` 与 `TextViewStyle` 切换收敛至亮度中点单次提交，消除逐帧 Markdown 重解析；遵循 `cx.reduce_motion()`。
 - **验证**：`cargo fmt --package forge-desk --check`、`cargo tree --locked --invert acp-client`、`cargo clippy --all-targets --features ui-tests,dev-reload,frame-profiler --locked -- -D warnings`、`pwsh .\scripts\test-windows.ps1`（270 项通过，0 失败，0 忽略）与 `cargo build --locked --release` 全部通过；保留零 `unsafe` 编译器门禁（`unsafe_code = "forbid"`）。实机流式回放中 `draw` P50 / P95 / P99 为 `3.17 / 4.70 / 6.59 ms`（99.2% 准时帧），Windows DWM 60/120 Hz 节拍受系统环境影响仍需在目标 120 Hz 物理屏持续跟踪。
+
+
+### Codex 重试提示与 Mermaid 阅读复测（2026-12-29）
+
+- Linux 离线测试通过，ForgeDesk 317 项（含 GPUI 和本机模拟端），TurnForge 149 项，acp-client 203 项。桌面端通过 Clippy 的 `-D warnings` 检查。两份独立构建补丁在对应版本的干净依赖源码上应用成功，涉及本次透传的文件与工作副本一致。
+- 仅在前台当前会话等待首条内容或收到原生重试时刷新用时。网络路由由 Codex 处理，测试没有向真实服务投递用户问题，也没有测得真实服务首字延迟改善。
+- 同一张 17 节点、14 条边的流程图仅调整布局参数，保留分组和连线。宽图测试在 360 px 消息栏内展开，外层宽度保持 360 px。预览默认适应栏宽，展开可横向滚动。缩放复用已解码图片，导出走后台任务。
+
+### Mermaid 自适应复测（2026-12-29）
+
+- GPUI 测试窗口中，同一份横向流程图在 360 逻辑像素宽的消息栏内改用纵向排列，放宽至 1200 后恢复横向。切换「原图」再回到「自适应」可复现相同尺寸。模拟 100%、125%、150%、200%、300% 显示缩放时，窄栏图表的逻辑宽高差均小于 2 像素。未做多台物理显示器实测。
+- 在 320 逻辑像素的栏内横向滚动时序图，外框位置和宽高不变。放宽至 1320 后居中显示。流式图表后紧邻的表格在 360、620、720 三种栏宽下保持在图表下方。
+- 仅对已绘制完成、可用空间不足的流程图按需试算一个备选布局。缓存按源码、主题、布局及栅格密度区分，拖动分隔条不会按每个像素生成新缓存。原图方向可恢复，导出沿用查看器打开时的布局。
+- Linux 本地离线全套测试 320 项通过，0 项失败，0 项忽略，用时 37.52 秒。格式检查和 Clippy 严格检查通过。

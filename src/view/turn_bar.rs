@@ -32,6 +32,17 @@ impl TurnBar {
     }
 }
 
+fn waiting_label(seconds: u64, retry: Option<u32>) -> String {
+    match retry {
+        Some(n) => format!("Codex 正在重试 · 第 {n} 次 · 本轮 {seconds} 秒"),
+        None if seconds >= 30 => {
+            format!("等待首条回复 · 本轮 {seconds} 秒 · 尚未收到内容，可检查网络或代理")
+        }
+        None if seconds >= 5 => format!("等待首条回复 · 本轮 {seconds} 秒"),
+        None => "等待回复".into(),
+    }
+}
+
 impl Desk {
     fn check_current_receipt(&mut self, cx: &mut Context<Self>) {
         let Some(ws) = &self.workspace else { return };
@@ -71,6 +82,33 @@ impl Desk {
         cx.notify();
     }
 
+    fn before_first_content(&self) -> bool {
+        self.partial.is_empty()
+            && self.report.steps.is_empty()
+            && self.reading.live_summary.is_empty()
+    }
+
+    pub(crate) fn refresh_wait_clock(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = &self.job else { return };
+        if self.cancelling
+            || self.agents.approval.is_some()
+            || self.form.is_some()
+            || job.phase() != Phase::Executing
+        {
+            return;
+        }
+        if !self.before_first_content()
+            && !matches!(*job.activity.borrow(), crate::agent::Activity::Retrying(_))
+        {
+            return;
+        }
+        if self.follows_reply() {
+            self.notify_timeline(cx);
+        } else {
+            self.notify_composer(cx);
+        }
+    }
+
     pub(crate) fn progress_label(&self) -> String {
         let live = self.job.is_some() || self.data.background.is_some();
         if !live {
@@ -84,6 +122,11 @@ impl Desk {
             "等待审批".into()
         } else if self.form.is_some() {
             "等待回答".into()
+        } else if let Some(job) = &self.job
+            && job.phase() == Phase::Executing
+            && let crate::agent::Activity::Retrying(n) = *job.activity.borrow()
+        {
+            waiting_label(job.started.elapsed().as_secs(), Some(n))
         } else if let Some((count, name)) = self.report.running_tools() {
             if !self.report.incomplete {
                 format!("{count} 个工具进行中 · {name}")
@@ -96,6 +139,9 @@ impl Desk {
             match *job.activity.borrow() {
                 crate::agent::Activity::Thinking => "正在思考".into(),
                 crate::agent::Activity::Replying => "正在回复".into(),
+                _ if self.before_first_content() => {
+                    waiting_label(job.started.elapsed().as_secs(), None)
+                }
                 activity => activity
                     .label(Phase::Executing)
                     .unwrap_or("等待回复")
@@ -196,6 +242,14 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::{Phase, Snapshot, TurnBar};
+
+    #[test]
+    fn silence_does_not_imply_a_retry() {
+        assert_eq!(super::waiting_label(1, None), "等待回复");
+        assert!(super::waiting_label(30, None).contains("尚未收到"));
+        assert!(!super::waiting_label(60, None).contains("重试"));
+        assert!(super::waiting_label(45, Some(3)).contains("第 3 次"));
+    }
 
     #[test]
     fn restore_requires_confirmed_cancellation_without_other_deliveries() {

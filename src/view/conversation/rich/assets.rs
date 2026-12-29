@@ -10,7 +10,7 @@ use std::{
 #[derive(Hash, Clone, Eq, PartialEq)]
 pub(super) enum Source {
     Local(Arc<PathBuf>, SharedString),
-    Diagram(SharedString, bool),
+    Diagram(Drawing),
     CachedMedia {
         db: Arc<PathBuf>,
         sha256: SharedString,
@@ -19,8 +19,43 @@ pub(super) enum Source {
     },
 }
 
+// Cache by a finite set of layouts and texture densities. Never include the
+// raw column width: dragging a splitter must not enqueue a render per pixel.
+#[derive(Hash, Clone, Copy, Default, Eq, PartialEq, Debug)]
+pub(super) enum Arrangement {
+    #[default]
+    Original,
+    Compact,
+    CrossAxis,
+}
+
+#[derive(Hash, Clone, Eq, PartialEq)]
+pub(super) struct Drawing {
+    pub code: SharedString,
+    pub dark: bool,
+    pub arrangement: Arrangement,
+    pub density: u8,
+}
+
+impl Drawing {
+    pub(super) fn new(code: SharedString, dark: bool, scale_factor: f32) -> Self {
+        Self {
+            code,
+            dark,
+            arrangement: Arrangement::Original,
+            density: if scale_factor > 2. { 3 } else { 2 },
+        }
+    }
+}
+
 struct Preview;
-type Loaded = Result<Arc<RenderImage>, &'static str>;
+#[derive(Clone)]
+pub(super) struct Picture {
+    pub image: Arc<RenderImage>,
+    pub logical_width: f32,
+    pub alternative: Option<Arrangement>,
+}
+type Loaded = Result<Picture, &'static str>;
 impl Asset for Preview {
     type Source = Source;
     type Output = Loaded;
@@ -31,13 +66,20 @@ impl Asset for Preview {
 }
 
 async fn decode(source: Source) -> Loaded {
+    let mut logical_width = None;
+    let mut alternative = None;
     let mut buffer = match source {
         Source::Local(root, path) => {
             picture(&root, &path).map_err(|_| "无法预览，请检查工作区路径、图片格式与大小")?
         }
-        Source::Diagram(code, dark) => std::panic::catch_unwind(|| diagram(&code, dark))
+        Source::Diagram(spec) => std::panic::catch_unwind(|| raster(&spec))
             .ok()
             .and_then(Result::ok)
+            .map(|(image, width, candidate)| {
+                alternative = candidate;
+                logical_width = Some(width);
+                image
+            })
             .ok_or("图表无法渲染，已保留源码")?,
         Source::CachedMedia {
             db,
@@ -49,7 +91,11 @@ async fn decode(source: Source) -> Loaded {
     for pixel in buffer.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Ok(Arc::new(RenderImage::new([Frame::new(buffer)])))
+    Ok(Picture {
+        alternative,
+        logical_width: logical_width.unwrap_or(buffer.width() as f32),
+        image: Arc::new(RenderImage::new([Frame::new(buffer)])),
+    })
 }
 
 fn decode_cached_media(db: &Path, sha256: &str, mime: &str, full: bool) -> Option<RgbaImage> {
@@ -86,11 +132,19 @@ impl Global for Recent {}
 impl Source {
     pub(super) fn invalidate(&self, w: &mut Window, cx: &mut App) {
         if let Some(Ok(image)) = w.get_asset::<Preview>(self, cx) {
-            cx.drop_image(image, Some(w));
+            cx.drop_image(image.image, Some(w));
         }
         cx.remove_asset::<Preview>(self);
     }
-    pub(super) fn fetch(&self, w: &mut Window, cx: &mut App) -> Option<Loaded> {
+    pub(super) fn fetch(
+        &self,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, &'static str>> {
+        self.fetch_sized(w, cx)
+            .map(|result| result.map(|p| p.image))
+    }
+    pub(super) fn fetch_sized(&self, w: &mut Window, cx: &mut App) -> Option<Loaded> {
         // Release both CPU pixels and atlas entries when long histories scroll away.
         let recent = &mut cx.default_global::<Recent>().0;
         if let Some(index) = recent.iter().position(|(old, _)| old == self) {
@@ -362,13 +416,15 @@ fn is_supported_mermaid_header(code: &str) -> bool {
     false
 }
 
-fn diagram(code: &str, dark: bool) -> anyhow::Result<RgbaImage> {
+fn diagram_tree(spec: &Drawing) -> anyhow::Result<(usvg::Tree, Option<Arrangement>)> {
+    let code = spec.code.as_ref();
+    let dark = spec.dark;
     use anyhow::ensure;
     use mermaid_rs_renderer as mermaid;
     ensure!(code.len() <= MAX_DIAGRAM_BYTES && code.lines().count() <= MAX_DIAGRAM_LINES);
     let sanitized = strip_mermaid_directives(code);
     ensure!(!sanitized.contains("%%{") && is_supported_mermaid_header(&sanitized));
-    let graph = mermaid::parse_mermaid(&sanitized)?.graph;
+    let mut graph = mermaid::parse_mermaid(&sanitized)?.graph;
     ensure!(
         graph.nodes.len() <= 96
             && graph.edges.len() <= 160
@@ -413,9 +469,43 @@ fn diagram(code: &str, dark: bool) -> anyhow::Result<RgbaImage> {
     style.git_tag_label_color = hex(colors.text);
     style.git_tag_label_background = hex(colors.sidebar);
     style.git_tag_label_border = hex(colors.border);
-    let layout = mermaid::compute_layout(&graph, style, &options.layout);
+    if matches!(graph.kind, mermaid::ir::DiagramKind::Flowchart)
+        && graph.subgraphs.len() >= 2
+        && graph.nodes.len() >= 8
+    {
+        options.layout.node_spacing = 28.;
+        options.layout.rank_spacing = 30.;
+        options.layout.node_padding_x = 12.;
+        options.layout.node_padding_y = 9.;
+    }
+    let flow = graph.kind == mermaid::ir::DiagramKind::Flowchart;
+    let can_turn = flow && graph.subgraphs.iter().all(|g| g.direction.is_none());
+    if flow && spec.arrangement != Arrangement::Original {
+        options.layout.node_spacing = 22.;
+        options.layout.rank_spacing = 25.;
+        options.layout.node_padding_x = 10.;
+        options.layout.node_padding_y = 7.;
+        if can_turn && spec.arrangement == Arrangement::CrossAxis {
+            use mermaid::ir::Direction::*;
+            graph.direction = match graph.direction {
+                LeftRight => TopDown,
+                TopDown => LeftRight,
+                RightLeft => BottomTop,
+                BottomTop => RightLeft,
+            };
+        }
+    }
+    let mut layout = mermaid::compute_layout(&graph, style, &options.layout);
+    // Override only the rendered group backgrounds, including class-based
+    // fills. Keep semantic border colors and the original Mermaid source.
+    for group in &mut layout.subgraphs {
+        if group.style.fill.is_some() {
+            group.style.fill = None;
+            group.style.text_color = Some(hex(colors.text));
+        }
+    }
     let svg = mermaid::render_svg(&layout, style, &options.layout);
-    // Only rasterize the generated diagram. Never follow SVG image references.
+    // Never follow SVG image references, including during export.
     let opts = usvg::Options {
         fontdb: svg_fonts(),
         image_href_resolver: usvg::ImageHrefResolver {
@@ -425,11 +515,64 @@ fn diagram(code: &str, dark: bool) -> anyhow::Result<RgbaImage> {
         ..Default::default()
     };
     let tree = usvg::Tree::from_str(&svg, &opts)?;
+    let ratio = tree.size().width() / tree.size().height();
+    // Only one extra candidate for a completed flowchart. Keep specialized
+    // diagrams and explicitly directed subgraphs in their authored direction.
+    let alternative = (flow && spec.arrangement == Arrangement::Original).then_some(
+        if can_turn && !(0.65..=1.55).contains(&ratio) {
+            Arrangement::CrossAxis
+        } else {
+            Arrangement::Compact
+        },
+    );
+    Ok((tree, alternative))
+}
+
+// Never write model-supplied XML or raw renderer output. usvg normalizes
+// the drawing, drops scripts/links and converts text to portable paths.
+pub(super) fn export(spec: &Drawing, path: &std::path::Path, format: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    anyhow::ensure!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(format))
+    );
+    let mut tmp = tempfile::NamedTempFile::new_in(
+        path.parent()
+            .ok_or_else(|| anyhow::anyhow!("no directory"))?,
+    )?;
+    match format {
+        "svg" => {
+            let (tree, _) = diagram_tree(spec)?;
+            let svg = tree.to_string(&usvg::WriteOptions::default());
+            tmp.write_all(svg.as_bytes())?;
+        }
+        "png" => {
+            let (image, _, _) = raster(spec)?;
+            image.write_to(&mut tmp, ImageFormat::Png)?;
+        }
+        _ => anyhow::bail!("unknown format"),
+    }
+    tmp.flush()?;
+    tmp.persist_noclobber(path)?;
+    Ok(())
+}
+
+fn raster(spec: &Drawing) -> anyhow::Result<(RgbaImage, f32, Option<Arrangement>)> {
+    use anyhow::ensure;
+    let (tree, alternative) = diagram_tree(spec)?;
+    let colors = theme::for_mode(spec.dark);
     let dims = tree.size();
-    let scale = (1600. / dims.width()).min(1200. / dims.height()).min(2.);
+    // Preserve detail on large charts without an unbounded texture allocation.
+    let scale = (3600. / dims.width())
+        .min(3600. / dims.height())
+        .min((3_500_000. / (dims.width() * dims.height())).sqrt())
+        .min(f32::from(spec.density));
     let width = (dims.width() * scale).ceil() as u32;
     let height = (dims.height() * scale).ceil() as u32;
-    ensure!(width > 0 && height > 0 && width <= 1601 && height <= 1201);
+    ensure!(
+        width > 0 && height > 0 && width <= 3601 && height <= 3601 && width * height <= 3_510_000
+    );
     let mut pixels =
         tiny_skia::Pixmap::new(width, height).ok_or_else(|| anyhow::anyhow!("empty diagram"))?;
     let [_, r, g, b] = colors.background.to_be_bytes();
@@ -440,12 +583,17 @@ fn diagram(code: &str, dark: bool) -> anyhow::Result<RgbaImage> {
         &mut pixels.as_mut(),
     );
     RgbaImage::from_raw(width, height, pixels.take())
+        .map(|image| (image, dims.width(), alternative))
         .ok_or_else(|| anyhow::anyhow!("invalid image"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{diagram, picture};
+    use super::{Drawing, picture};
+    fn diagram(code: &str, dark: bool) -> anyhow::Result<(image::RgbaImage, f32)> {
+        super::raster(&Drawing::new(code.to_owned().into(), dark, 1.))
+            .map(|(image, width, _)| (image, width))
+    }
     #[test]
     fn local_only_and_bounded() {
         let dir = tempfile::tempdir().unwrap();
@@ -506,6 +654,64 @@ mod tests {
         }
     }
     #[test]
+    fn mermaid_reflow_preserves_source_and_exports_the_displayed_direction() {
+        let code = "flowchart LR\nA-->B-->C-->D-->E";
+        let mut spec = Drawing::new(code.into(), true, 1.);
+        let (wide, _, candidate) = super::raster(&spec).unwrap();
+        assert!(wide.width() > wide.height());
+        spec.arrangement = candidate.unwrap();
+        let (tall, _, next) = super::raster(&spec).unwrap();
+        assert!(tall.height() > tall.width());
+        assert!(next.is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.png");
+        super::export(&spec, &file, "png").unwrap();
+        assert_eq!(image::image_dimensions(file).unwrap(), tall.dimensions());
+        assert_eq!(spec.code.as_ref(), code);
+        let seq = Drawing::new("sequenceDiagram\nA->>B: hello".into(), false, 1.);
+        assert!(super::diagram_tree(&seq).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn mermaid_export_writes_static_files_and_never_replaces_existing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = "graph TD\nA[测试]-->B";
+        for format in ["png", "svg"] {
+            let path = dir.path().join(format!("diagram.{format}"));
+            super::export(&Drawing::new(code.into(), true, 1.), &path, format).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            if format == "png" {
+                assert!(image::load_from_memory(&bytes).is_ok());
+            } else {
+                let svg = std::str::from_utf8(&bytes).unwrap();
+                assert!(svg.contains("<svg") && !svg.contains("<script") && !svg.contains("href="));
+            }
+            assert!(
+                super::export(
+                    &Drawing::new("graph TD\nX-->Y".into(), false, 1.),
+                    &path,
+                    format
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn grouped_flowchart_uses_theme_backgrounds_without_rewriting_source() {
+        let src = "flowchart TB\nsubgraph A[Group A]\na-->b-->c-->d\nend\nsubgraph B[Group B]\ne-->f-->g-->h\nend\nA-->B\nstyle A fill:#fff4e5,stroke:#d97706\nstyle B fill:#edf4ff,stroke:#4979ba";
+        let (image, width) = diagram(src, true).unwrap();
+        assert!(width > 0.);
+        assert!(
+            !image
+                .pixels()
+                .any(|p| matches!(p.0, [255, 244, 229, 255] | [237, 244, 255, 255]))
+        );
+        assert!(image.pixels().any(|p| p != image.get_pixel(0, 0)));
+    }
+
+    #[test]
     fn renders_bounded_native_diagrams() {
         for src in [
             "flowchart LR\n A[开始] --> B[结束]",
@@ -519,8 +725,12 @@ mod tests {
             "mindmap\n root((ForgeDesk))\n  GPUI\n  TurnForge",
         ] {
             for dark in [true, false] {
-                let image = diagram(src, dark).unwrap_or_else(|e| panic!("{src}: {e}"));
-                assert!(image.width() <= 1601 && image.height() <= 1201);
+                let (image, _) = diagram(src, dark).unwrap_or_else(|e| panic!("{src}: {e}"));
+                assert!(
+                    image.width() <= 3601
+                        && image.height() <= 3601
+                        && image.width() * image.height() <= 3_510_000
+                );
                 assert!(image.pixels().any(|p| p != image.get_pixel(0, 0)));
             }
         }

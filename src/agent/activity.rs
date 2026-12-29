@@ -10,6 +10,7 @@ pub(crate) enum Activity {
     Preparing,
     Sending,
     Reconnecting,
+    Retrying(u32),
     Thinking,
     Replying,
     Tool(Tool),
@@ -63,6 +64,7 @@ impl Activity {
             (Phase::Connecting, Self::Preparing) => "等待就绪",
             (Phase::Connecting, Self::Sending) => "发送中",
             (Phase::Connecting, Self::Reconnecting) => "重连中",
+            (Phase::Executing, Self::Retrying(_)) => "重试中",
             (Phase::Executing, Self::Thinking) => "思考中",
             (Phase::Executing, Self::Replying) => "回复中",
             (Phase::Executing, Self::Tool(tool)) => match tool {
@@ -109,6 +111,18 @@ mod tests {
         ] {
             assert_eq!(Activity::Tool(Tool::Test).label(phase), None);
         }
+    }
+
+    #[test]
+    fn retry_clears_on_live_data_and_yields_to_interactions() {
+        let retry = Activity::Retrying(2);
+        assert_eq!(retry.label(Phase::Executing), Some("重试中"));
+        assert_eq!(retry.label(Phase::WaitingForApproval), None);
+        assert_eq!(retry.step(Activity::Replying), Activity::Replying);
+        assert_eq!(
+            retry.step(Activity::Tool(Tool::Read)),
+            Activity::Tool(Tool::Read)
+        );
     }
 
     #[test]

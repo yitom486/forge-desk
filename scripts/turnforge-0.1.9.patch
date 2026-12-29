@@ -195,7 +195,14 @@ diff --git a/src/lib.rs b/src/lib.rs
 diff --git a/src/native.rs b/src/native.rs
 --- a/src/native.rs
 +++ b/src/native.rs
-@@ -8,7 +8,7 @@
+@@ -2,13 +2,14 @@
+ mod connection;
+ mod controls;
+ mod history;
++pub use history::DeliveryNotice;
+ pub(crate) mod input;
+ pub(crate) mod interaction;
+ pub(crate) mod metrics;
  mod pool;
  #[cfg(feature = "chord")]
  pub use metrics::{MetricsObserver, ToolTiming, TurnMetrics};
@@ -204,7 +211,7 @@ diff --git a/src/native.rs b/src/native.rs
  #[cfg(feature = "chord")]
  pub(crate) mod progress;
  use crate::{
-@@ -364,6 +364,11 @@
+@@ -364,6 +365,11 @@
          text: String,
          attachments: Vec<crate::Attachment>,
      },
@@ -216,7 +223,7 @@ diff --git a/src/native.rs b/src/native.rs
      /// Run only the expected request ID. Input comes exclusively from the store.
      QueueHead,
  }
-@@ -543,7 +548,9 @@
+@@ -543,7 +549,9 @@
          if !claim.images.is_empty() {
              return Err(ClientError::InvalidBlock.into());
          }
@@ -409,7 +416,29 @@ diff --git a/src/native/controls.rs b/src/native/controls.rs
 diff --git a/src/native/history.rs b/src/native/history.rs
 --- a/src/native/history.rs
 +++ b/src/native/history.rs
-@@ -26,6 +26,7 @@
+@@ -12,11 +12,21 @@
+ const MAX_PATHS: usize = 256;
+
+ type TitleSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
++/// Local delivery feedback, never persisted as text or a tool.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum DeliveryNotice {
++    /// A native retry, not another submission by the host.
++    Retrying,
++    /// Codex could not discover the route for this workspace.
++    RoutingFailed,
++}
++
+ type SummarySink = Arc<dyn Fn(&str) + Send + Sync>;
+
+ #[derive(Clone, Default)]
+ pub(super) struct Capture {
+     data: Arc<Mutex<Record>>,
++    delivery: Option<Arc<dyn Fn(DeliveryNotice) + Send + Sync>>,
+     summary: Option<SummarySink>,
+     title: Option<TitleSink>,
+ }
+@@ -26,6 +36,7 @@
      root: PathBuf,
      parts: TurnParts,
      tools: HashMap<String, usize>,
@@ -417,7 +446,7 @@ diff --git a/src/native/history.rs b/src/native/history.rs
      last_summary: Option<(String, u64)>,
      bytes: usize,
      paths: usize,
-@@ -42,7 +43,7 @@
+@@ -42,9 +53,18 @@
      }
 
      /// Opt in to structured completed history, replacing the native detail handler.
@@ -425,8 +454,19 @@ diff --git a/src/native/history.rs b/src/native/history.rs
 +    /// Only public summaries, bounded tool metadata, outcomes and relative paths are stored.
      pub fn with_history_parts(mut self) -> Self {
          self.callbacks.capture.get_or_insert_default();
++        self
++    }
++
++    /// Receive transient transport notices scoped to the current lease.
++    pub fn with_delivery_notice(
++        mut self,
++        send: impl Fn(DeliveryNotice) + Send + Sync + 'static,
++    ) -> Self {
++        self.callbacks.capture.get_or_insert_default().delivery = Some(Arc::new(send));
          self
-@@ -60,8 +61,8 @@
+     }
+
+@@ -60,8 +80,8 @@
          self.data.lock().unwrap().root = root.to_owned();
          let next = sink.take();
          let data = self.data.clone();
@@ -437,7 +477,7 @@ diff --git a/src/native/history.rs b/src/native/history.rs
              if let Some(next) = &next {
                  next(event);
              }
-@@ -70,6 +71,18 @@
+@@ -70,6 +90,18 @@
 
      pub(super) fn take(&self) -> TurnParts {
          let mut record = std::mem::take(&mut *self.data.lock().unwrap());
@@ -456,7 +496,23 @@ diff --git a/src/native/history.rs b/src/native/history.rs
          if let Some(diff) = record.snapshot {
              record.parts.files = file_headers(&record.root, &diff);
              if record.parts.files.is_none() {
-@@ -300,16 +313,18 @@
+@@ -127,6 +159,15 @@
+
+     pub(super) fn codex(&self, event: codex::TurnDetail<'_>) {
+         match event.detail {
++            codex::Detail::Retrying | codex::Detail::RoutingFailed => {
++                if let Some(send) = &self.delivery {
++                    send(if matches!(event.detail, codex::Detail::Retrying) {
++                        DeliveryNotice::Retrying
++                    } else {
++                        DeliveryNotice::RoutingFailed
++                    });
++                }
++            }
+             codex::Detail::Summary {
+                 item_id,
+                 index,
+@@ -300,16 +341,18 @@
          self.parts.items.push(TurnPart::Tool {
              kind: ToolKind::Other,
              outcome: ToolOutcome::Unconfirmed,
@@ -476,7 +532,7 @@ diff --git a/src/native/history.rs b/src/native/history.rs
              changes,
          } = &mut self.parts.items[ix]
          else {
-@@ -330,13 +345,28 @@
+@@ -330,13 +373,28 @@
                  file.change = ChangeKind::Delete;
              }
          }
@@ -505,10 +561,37 @@ diff --git a/src/native/history.rs b/src/native/history.rs
      }
 
      fn replace<'a>(&mut self, id: &str, files: impl Iterator<Item = (&'a Path, ChangeKind)>) {
-@@ -371,6 +401,65 @@
+@@ -371,6 +429,92 @@
  #[cfg(test)]
  mod tests {
      use super::*;
++    #[test]
++    fn delivery_feedback_is_transient_and_lease_scoped() {
++        let seen = Arc::new(Mutex::new(Vec::new()));
++        let log = seen.clone();
++        let capture = Capture {
++            delivery: Some(Arc::new(move |notice| log.lock().unwrap().push(notice))),
++            ..Default::default()
++        };
++        for detail in [codex::Detail::Retrying, codex::Detail::RoutingFailed] {
++            capture.codex(codex::TurnDetail {
++                thread_id: "thread",
++                turn_id: "turn",
++                detail,
++            });
++        }
++        Capture::default().codex(codex::TurnDetail {
++            thread_id: "other",
++            turn_id: "other",
++            detail: codex::Detail::Retrying,
++        });
++        assert_eq!(
++            *seen.lock().unwrap(),
++            [DeliveryNotice::Retrying, DeliveryNotice::RoutingFailed]
++        );
++        assert!(capture.take().items.is_empty());
++    }
++
 +    #[test]
 +    fn terminal_reasons_and_old_history_are_unambiguous() {
 +        use crate::ToolReason;

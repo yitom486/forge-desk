@@ -258,7 +258,17 @@ jobs:
           ${UPDATE_NOTE}
 
           EOF
-          if [ "$VERSION" = "0.1.6" ]; then
+          if [ "$VERSION" = "0.1.7" ]; then
+            cat >> ../release-notes.md <<'NOTES'
+          ### 本版改进
+
+          - Mermaid 根据消息栏宽度和窗口高度调整布局。窄屏下可自动切换流程图方向，点击「原图」可恢复源码方向。
+          - 图表支持横向滚动、滚轮缩放、拖动平移和双击复位，可按当前布局导出 PNG 或静态 SVG。
+          - 等待首条回复时显示本轮用时。Codex 报告重试时显示累计次数，工作区路由发现失败时提示核对网络和回执。ForgeDesk 不会自动补发请求。
+
+          Linux 0.1.6 用户可在应用内更新。0.1.5 及更早版本请手动安装本版 Debian 包。
+          NOTES
+          elif [ "$VERSION" = "0.1.6" ]; then
             cat >> ../release-notes.md <<'NOTES'
           ### 本版改进
 

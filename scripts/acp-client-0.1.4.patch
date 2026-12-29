@@ -136,7 +136,73 @@ diff --git a/src/adapters/codex/events.rs b/src/adapters/codex/events.rs
  }
 
  /// Changes in native tool execution. Treat progress and output as sensitive.
-@@ -347,3 +466,27 @@
+@@ -243,6 +362,10 @@
+         /// May contain private file content.
+         diff: &'a str,
+     },
++    /// The server is retrying the current turn. Never includes raw error text.
++    Retrying,
++    /// The server reported a workspace routing discovery failure.
++    RoutingFailed,
+     /// Public reasoning summary only.
+     Summary {
+         /// Reasoning item.
+@@ -261,6 +384,45 @@
+     },
+ }
+
++fn delivery_detail<'a>(method: &str, params: &Value) -> Option<Detail<'a>> {
++    let error = match method {
++        "error" if params["willRetry"] == true => return Some(Detail::Retrying),
++        "error" => &params["error"],
++        "turn/completed" if params["turn"]["status"] == "failed" => &params["turn"]["error"],
++        _ => return None,
++    };
++    error["message"]
++        .as_str()?
++        .contains("workspace routing discovery failed")
++        .then_some(Detail::RoutingFailed)
++}
++
++#[cfg(test)]
++#[test]
++fn delivery_notices_expose_only_known_categories() {
++    use serde_json::json;
++    let e = json!({"message":"workspace routing discovery failed: private"});
++    assert!(matches!(
++        delivery_detail("error", &json!({"error":e,"willRetry":true})),
++        Some(Detail::Retrying)
++    ));
++    assert!(matches!(
++        delivery_detail(
++            "turn/completed",
++            &json!({"turn":{"status":"failed","error":e}})
++        ),
++        Some(Detail::RoutingFailed)
++    ));
++    assert!(delivery_detail("error", &json!({"error":{"message":"other"}})).is_none());
++    assert!(
++        delivery_detail(
++            "turn/completed",
++            &json!({"turn":{"status":"completed","error":e}})
++        )
++        .is_none()
++    );
++}
++
+ impl super::Config {
+     /// Observe matched live detail synchronously. Do not log patches or block the reader.
+     pub fn with_turn_details(
+@@ -284,6 +446,8 @@
+         let p = &msg["params"];
+         let detail = if let Some(request_id) = msg.get("id") {
+             Detail::Interaction { method, request_id }
++        } else if let Some(notice) = delivery_detail(method, p) {
++            notice
+         } else {
+             match method {
+                 "item/fileChange/patchUpdated" | "item/started" | "item/completed" => {
+@@ -347,3 +511,27 @@
          }
      }
  }
@@ -164,3 +230,23 @@ diff --git a/src/adapters/codex/events.rs b/src/adapters/codex/events.rs
 +        );
 +    }
 +}
+diff --git a/src/adapters/codex/turn.rs b/src/adapters/codex/turn.rs
+--- a/src/adapters/codex/turn.rs
++++ b/src/adapters/codex/turn.rs
+@@ -215,7 +215,15 @@
+             let method = string(&msg["method"])?;
+             let params = &msg["params"];
+             let matches = params["threadId"] == *thread && params["turnId"] == turn;
+-            if matches {
++            // Terminal notifications carry their ID inside turn, not turnId.
++            // Match the same scope as the retry and settlement branches below.
++            if matches
++                || terminal(&msg, thread, &turn).is_some()
++                || (method == "error"
++                    && params["willRetry"] == true
++                    && params["threadId"] == *thread
++                    && params["turnId"].is_null())
++            {
+                 self.config
+                     .detail(&self.events, thread, &turn, method, &msg);
+             }

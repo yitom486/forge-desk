@@ -212,6 +212,7 @@ type Completion = Result<String, String>;
 pub struct Job {
     pub steering: Option<Steering>,
     phases: TurnObserver,
+    pub(crate) started: std::time::Instant,
     pub(crate) activity: tokio::sync::watch::Receiver<Activity>,
     stop: CancelHandle,
     pending: Arc<Mutex<Progress>>,
@@ -242,6 +243,12 @@ impl Job {
         let (activity_tx, activity) = tokio::sync::watch::channel(Activity::opening(
             pool.map(|p| p.connection_state(&request.key)),
         ));
+        let started = std::time::Instant::now();
+        let retry_activity = activity_tx.clone();
+        let delivery = feed.clone();
+        let retries = std::sync::atomic::AtomicU32::new(0);
+        let routing_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let routing = routing_failed.clone();
         let tool_activity = activity_tx.clone();
         let summary_activity = activity_tx.clone();
         let claim = feed.clone();
@@ -260,6 +267,19 @@ impl Job {
         let agent = request
             .agent()?
             .with_stop_note(note)
+            .with_delivery_notice(move |notice| {
+                use std::sync::atomic::Ordering;
+                match notice {
+                    turnforge::native::DeliveryNotice::Retrying => {
+                        let n = retries.fetch_add(1, Ordering::Relaxed) + 1;
+                        Activity::publish(&retry_activity, Activity::Retrying(n));
+                        delivery.update(|p| p.status = format!("Codex 正在重试 · 第 {n} 次"));
+                    }
+                    turnforge::native::DeliveryNotice::RoutingFailed => {
+                        routing.store(true, Ordering::Relaxed)
+                    }
+                }
+            })
             .with_session_title(move |id, value| {
                 *latest.lock().unwrap() = Some((id.to_owned(), value.to_owned()));
                 titles.update(|p| p.title = Some(value.to_owned()));
@@ -322,6 +342,7 @@ impl Job {
         let job = Self {
             steering: worker.steering.clone().map(Steering),
             phases: phases.clone(),
+            started,
             activity,
             stop: worker.cancellation(),
             pending: feed.pending.clone(),
@@ -385,6 +406,10 @@ impl Job {
                                 ) => return "未发送 · 建立会话超时。".into(),
                                 _ => return format!("未发送 · {}", explain(error)),
                             }
+                        }
+                        if matches!(error, Error::Client(ClientError::TurnFailed))
+                            && routing_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                            return "Codex 工作区路由发现失败，请检查网络、代理和登录状态。重发前请先核对本轮回执。".into();
                         }
                         explain(error)
                     }),

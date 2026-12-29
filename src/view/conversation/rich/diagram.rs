@@ -2,6 +2,7 @@
 //! width, while the bitmap is painted inside it and cannot affect sibling flow.
 use super::*;
 use std::cell::Cell;
+mod viewer;
 
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(300);
 
@@ -44,37 +45,82 @@ impl Phase {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
 enum Layout {
     #[default]
-    Fit,
-    Collapsed,
+    Auto,
+    Original,
     Expanded,
 }
 
-impl Layout {
-    fn measured(self, tall: bool) -> Self {
-        match (self, tall) {
-            (_, false) => Self::Fit,
-            (Self::Expanded, true) => Self::Expanded,
-            (_, true) => Self::Collapsed,
-        }
+// GPUI measures in logical pixels. Use display density only for raster quality.
+// Mermaid's standard 16 px labels stay at least 12 px in reading mode.
+const MIN_SCALE: f32 = 0.75;
+const MAX_SCALE: f32 = 1.125;
+
+#[derive(Clone, Copy)]
+struct Frame {
+    column: Pixels,
+    viewport: Pixels,
+}
+
+impl Frame {
+    fn fit(self, natural: Size<Pixels>) -> f32 {
+        (self.column / natural.width)
+            .min(self.viewport * 0.7 / natural.height)
+            .min(MAX_SCALE)
     }
 
-    fn toggle(self) -> Self {
-        match self {
-            Self::Fit => Self::Fit,
-            Self::Collapsed => Self::Expanded,
-            Self::Expanded => Self::Collapsed,
+    fn prefers(self, original: Size<Pixels>, candidate: Size<Pixels>) -> bool {
+        // Preserve the author's orientation for marginal gains. A candidate
+        // that requires horizontal scrolling must not displace a readable one.
+        let current = self.fit(original);
+        let other = self.fit(candidate);
+        (candidate.width * MIN_SCALE <= self.column || candidate.width <= original.width)
+            && (other > current * 1.1 || (other >= MIN_SCALE && current < MIN_SCALE))
+    }
+
+    fn plan(self, natural: Size<Pixels>, mode: Layout, changed: bool, drafting: bool) -> Plan {
+        let fit = self.fit(natural);
+        let tall = natural.height * MIN_SCALE > self.viewport * 2.;
+        let (scale, toggle) = match mode {
+            _ if drafting => (fit, None),
+            Layout::Original => (fit, Some(("自适应", Layout::Auto))),
+            Layout::Expanded => (fit.max(MIN_SCALE), Some(("收起", Layout::Auto))),
+            Layout::Auto if tall => (fit, Some(("展开", Layout::Expanded))),
+            Layout::Auto if changed || fit < MIN_SCALE => {
+                (fit.max(MIN_SCALE), Some(("原图", Layout::Original)))
+            }
+            Layout::Auto => (fit, None),
+        };
+        Plan {
+            size: size(natural.width * scale, natural.height * scale),
+            toggle,
         }
     }
+}
+
+struct Plan {
+    size: Size<Pixels>,
+    toggle: Option<(&'static str, Layout)>,
+}
+
+fn natural(picture: &assets::Picture) -> Size<Pixels> {
+    let dims = picture.image.size(0);
+    let width = px(picture.logical_width);
+    size(
+        width,
+        width * (dims.height.0 as f32 / dims.width.0.max(1) as f32),
+    )
 }
 
 #[derive(Default)]
 struct Preview {
     layout: Layout,
+    column: Option<Pixels>,
+    scroll: ScrollHandle,
     phase: Phase,
-    last: Option<Arc<RenderImage>>,
+    last: Option<assets::Picture>,
     input: SharedString,
     height: Cell<Option<Pixels>>,
 }
@@ -86,18 +132,24 @@ impl Preview {
         drafting: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<Option<Arc<RenderImage>>, &'static str> {
+    ) -> Result<Option<assets::Picture>, &'static str> {
         let code = &diagram.code;
         // A recycled row or an edit must never display another diagram's draft.
         if !code.starts_with(self.input.as_ref()) {
             self.phase = Phase::Ready;
-            self.layout = Layout::Fit;
+            self.layout = Layout::Auto;
+            self.scroll = ScrollHandle::new();
             self.last = None;
         }
         self.input = code.clone();
         let mut action = self.phase.next(code, drafting);
         if let Action::Fetch(source) = &action {
-            let result = Source::Diagram(source.clone(), theme::dark()).fetch(w, cx);
+            let result = Source::Diagram(assets::Drawing::new(
+                source.clone(),
+                theme::dark(),
+                w.scale_factor(),
+            ))
+            .fetch_sized(w, cx);
             match result {
                 None => self.phase = Phase::Loading(source.clone()),
                 Some(result) => {
@@ -158,9 +210,12 @@ impl Diagram {
         let key = format!("mermaid-{row}-{index}-{}", theme::dark());
         let state = w.use_keyed_state(key, cx, |_, _| Preview::default());
         let result = state.update(cx, |state, cx| state.update_image(self, drafting, w, cx));
-        let limit = w.viewport_size().height * 0.7;
         let layout = state.read(cx).layout;
-        let mut image_ratio = None;
+        let column = state.read(cx).column;
+        let frame = Frame {
+            column: column.unwrap_or(w.viewport_size().width).max(px(1.)),
+            viewport: w.viewport_size().height.max(px(1.)),
+        };
         let mut header = h_flex()
             .w_full()
             .gap_2()
@@ -177,58 +232,99 @@ impl Diagram {
                     .accessibility_label("复制 Mermaid 源码"),
             );
         let body = match result {
-            Ok(Some(image)) => {
-                if layout != Layout::Fit {
+            Ok(Some(mut picture)) => {
+                let settled = !drafting
+                    && matches!(&state.read(cx).phase, Phase::Shown(src) if src==&self.code);
+                let mut spec =
+                    assets::Drawing::new(self.code.clone(), theme::dark(), w.scale_factor());
+                // Keep the original visible until a better layout is ready.
+                // A failed alternate must never replace a successful preview.
+                if settled
+                    && column.is_some()
+                    && layout != Layout::Original
+                    && frame.fit(natural(&picture)) < 0.875
+                    && let Some(arrangement) = picture.alternative
+                    && let Some(Ok(candidate)) = Source::Diagram(assets::Drawing {
+                        arrangement,
+                        ..spec.clone()
+                    })
+                    .fetch_sized(w, cx)
+                    && frame.prefers(natural(&picture), natural(&candidate))
+                {
+                    picture = candidate;
+                    spec.arrangement = arrangement;
+                }
+                let changed = spec.arrangement != assets::Arrangement::Original;
+                let plan = frame.plan(natural(&picture), layout, changed, !settled);
+                let image = picture.image;
+                let wide = plan.size.width > frame.column + px(0.5);
+                let scroll = state.read(cx).scroll.clone();
+                if let Some((label, next)) = plan.toggle {
                     let toggle = state.clone();
                     header = header.child(
                         Button::new(("mermaid-toggle", index))
                             .small()
                             .ghost()
-                            .label(if layout == Layout::Expanded {
-                                "收起"
-                            } else {
-                                "展开"
+                            .label(label)
+                            .tooltip(match next {
+                                Layout::Original => "按源码方向查看整张图",
+                                Layout::Expanded => "按可读字号展开长图",
+                                Layout::Auto => "根据消息栏宽度重新排版",
                             })
                             .on_click(move |_, _, cx| {
                                 toggle.update(cx, |preview, cx| {
-                                    preview.layout = preview.layout.toggle();
+                                    preview.layout = next;
                                     cx.notify();
                                 });
                             }),
                     );
                 }
+                let exportable = settled.then_some(spec);
+                let export_source = exportable.clone();
                 let full = image.clone();
+                let canvas_image = image.clone();
                 header = header.child(
                     Button::new(("expand-media", index))
                         .small()
                         .ghost()
                         .label("放大")
-                        .on_click(move |_, w, cx| enlarge("Mermaid".into(), full.clone(), w, cx)),
+                        .on_click(move |_, w, cx| {
+                            viewer::open(full.clone(), export_source.clone(), w, cx)
+                        }),
                 );
-                let dims = image.size(0);
-                let ratio = dims.width.0 as f32 / dims.height.0.max(1) as f32;
-                image_ratio = Some(ratio);
                 div()
                     .id(("preview-media", index))
                     .test_support()
                     .relative()
                     .w_full()
-                    .aspect_ratio(ratio)
-                    .when(layout != Layout::Expanded, |el| el.max_h(limit))
+                    .min_w_0()
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .cursor_pointer()
+                    .flex()
+                    .when(!wide, |el| el.justify_center())
+                    .when(wide, |el| el.overflow_x_scroll().track_scroll(&scroll))
                     .child(
-                        img(image.clone())
-                            .absolute()
-                            .inset_0()
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
+                        div()
+                            .id(("mermaid-canvas", index))
+                            .cursor_pointer()
+                            .on_click(move |_, w, cx| {
+                                cx.stop_propagation();
+                                viewer::open(image.clone(), exportable.clone(), w, cx);
+                            })
+                            .test_support()
+                            .relative()
+                            .flex_shrink_0()
+                            .w(plan.size.width)
+                            .h(plan.size.height)
+                            .child(
+                                img(canvas_image)
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
                     )
-                    .on_click(move |_, w, cx| {
-                        cx.stop_propagation();
-                        enlarge("Mermaid".into(), image.clone(), w, cx);
-                    })
+                    .when(wide, |el| el.horizontal_scrollbar(&scroll))
                     .into_any_element()
             }
             Ok(None) => div()
@@ -270,20 +366,18 @@ impl Diagram {
                     return;
                 };
                 let height = body.size.height;
-                let next = layout.measured(
-                    image_ratio.is_some_and(|ratio| header.size.width / ratio > limit + px(1.)),
-                );
+                let measured = header.size.width;
                 let changed = state
                     .read(cx)
                     .height
                     .replace(Some(height))
                     .is_some_and(|old| (old - height).abs() >= px(1.));
-                if next != layout {
+                if measured > px(0.) && column.is_none_or(|old| (old - measured).abs() >= px(0.5)) {
                     let state = state.downgrade();
                     cx.defer(move |cx| {
                         let _ = state.update(cx, |preview, cx| {
-                            if preview.layout == layout {
-                                preview.layout = next;
+                            if preview.column == column {
+                                preview.column = Some(measured);
                                 cx.notify();
                             }
                         });
@@ -310,6 +404,35 @@ impl Diagram {
 #[cfg(test)]
 mod tests {
     use super::{Action, Diagram, Phase, SharedString, assets};
+
+    #[test]
+    fn mermaid_plans_preserve_readability_and_bound_very_tall_previews() {
+        use super::{Frame, Layout, px, size};
+        let frame = Frame {
+            column: px(360.),
+            viewport: px(720.),
+        };
+        let big = size(px(1897.), px(1610.));
+        let auto = frame.plan(big, Layout::Auto, false, false);
+        assert_eq!(auto.size.width, big.width * 0.75);
+        assert_eq!(auto.toggle, Some(("原图", Layout::Original)));
+        assert!(frame.plan(big, Layout::Original, false, false).size.width <= frame.column);
+        let tall = size(px(240.), px(3600.));
+        let collapsed = frame.plan(tall, Layout::Auto, false, false);
+        assert!(collapsed.size.height <= px(505.));
+        assert_eq!(collapsed.toggle, Some(("展开", Layout::Expanded)));
+        assert_eq!(
+            frame.plan(tall, Layout::Expanded, false, false).size.height,
+            px(2700.)
+        );
+        let tiny = size(px(120.), px(60.));
+        assert_eq!(
+            frame.plan(tiny, Layout::Auto, false, false).size.width,
+            px(135.)
+        );
+        assert!(!frame.prefers(tall, big));
+        assert!(frame.prefers(big, size(px(300.), px(640.))));
+    }
 
     #[test]
     fn mermaid_fence_requires_a_matching_close() {
@@ -431,6 +554,78 @@ mod ui_tests {
             assert!(table.top() > diagram.bottom(), "{table:?} vs {diagram:?}");
         })
         .unwrap();
+        for width in [360., 620., 720.] {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.1 = width;
+                    cx.notify();
+                })
+            });
+            settle(cx);
+            let resized = preview(cx);
+            assert_eq!(resized.size.width, px(width));
+            cx.update_window(handle.into(), |_, w, _| {
+                let table = w.find("following-table").bounds();
+                assert!(table.top() > resized.bottom(), "{table:?} vs {resized:?}");
+            })
+            .unwrap();
+        }
+        assert_eq!(preview(cx), diagram);
+    }
+
+    #[gpui_kit::test]
+    fn wide_mermaid_reflows_with_column_and_preserves_original_view(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let source = "~~~mermaid\nflowchart LR\nA[Starting point] --> B[Queue] --> C[Dispatch] --> D[Distributed workers] --> E[End]\n~~~";
+        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(source, cx)));
+        let view = cx.update(|cx| cx.new(|_| Sample(state.clone(), 360., false)));
+        let handle = cx.open_window(size(px(1440.), px(850.)), |w, cx| {
+            Root::new(view.clone(), w, cx)
+        });
+        let settle = |cx: &mut TestAppContext| {
+            for _ in 0..6 {
+                cx.run_until_parked();
+                cx.update_window(handle.into(), |_, w, cx| w.render_frame(cx))
+                    .unwrap();
+            }
+        };
+        let resize = |cx: &mut TestAppContext, width: f32, density: f32| {
+            cx.update_window(handle.into(), |_, w, cx| {
+                w.set_scale_factor(density);
+                view.update(cx, |v, cx| {
+                    v.1 = width;
+                    cx.notify();
+                });
+            })
+            .unwrap();
+            settle(cx);
+            cx.update_window(handle.into(), |_, w, _| {
+                let outer = w.find(("preview-media", 0usize)).bounds();
+                let inner = w.find(("mermaid-canvas", 0usize)).bounds();
+                assert_eq!(outer.size.width, px(width));
+                assert!((outer.size.height - inner.size.height).abs() < px(1.));
+                assert!(
+                    (inner.center().x - outer.center().x).abs() < px(1.),
+                    "{inner:?} vs {outer:?}"
+                );
+                inner.size
+            })
+            .unwrap()
+        };
+        let narrow = resize(cx, 360., 1.);
+        assert!(narrow.height > narrow.width, "{narrow:?}");
+        let wide = resize(cx, 1200., 1.);
+        assert!(wide.width > wide.height, "{wide:?}");
+        for density in [1.25, 1.5, 2., 3., 1.] {
+            let next = resize(cx, 360., density);
+            assert!(
+                (next.height - narrow.height).abs() < px(2.)
+                    && (next.width - narrow.width).abs() < px(2.),
+                "{next:?} vs {narrow:?}"
+            );
+        }
         let toggle = |cx: &mut TestAppContext| {
             cx.update_window(handle.into(), |_, w, cx| {
                 w.click(("mermaid-toggle", 0usize), cx)
@@ -439,19 +634,77 @@ mod ui_tests {
             settle(cx);
         };
         toggle(cx);
-        let large = preview(cx);
-        assert!(large.size.height > diagram.size.height, "{large:?}");
+        let original = resize(cx, 360., 1.);
+        assert!(original.width > original.height);
+        toggle(cx);
+        assert_eq!(resize(cx, 360., 1.), narrow);
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.click(("expand-media", 0usize), cx)
+        })
+        .unwrap();
+        settle(cx);
+        for button in ["diagram-plus", "diagram-fit", "close-preview"] {
+            cx.update_window(handle.into(), |_, w, cx| {
+                assert!(w.find("diagram-viewport").bounds().size.width > px(360.));
+                w.click(button, cx);
+            })
+            .unwrap();
+            settle(cx);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn mermaid_sequence_scrolls_inside_a_narrow_column_and_returns_to_fit(cx: &mut TestAppContext) {
+        use gpui_kit::{ScrollDelta, point};
         cx.update(|cx| {
-            view.update(cx, |view, cx| {
-                view.1 = 360.;
+            gpui_kit::init(cx);
+        });
+        let source = "~~~mermaid\nsequenceDiagram\nA->>B: Start\nB->>C: Query\nC->>D: Read\nD->>E: Finish\n~~~";
+        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(source, cx)));
+        let view = cx.update(|cx| cx.new(|_| Sample(state.clone(), 320., false)));
+        let handle = cx.open_window(size(px(1440.), px(800.)), |w, cx| {
+            Root::new(view.clone(), w, cx)
+        });
+        let measure = |cx: &mut TestAppContext| {
+            for _ in 0..6 {
+                cx.run_until_parked();
+                cx.update_window(handle.into(), |_, w, cx| w.render_frame(cx))
+                    .unwrap();
+            }
+            cx.update_window(handle.into(), |_, w, _| {
+                (
+                    w.find(("preview-media", 0usize)).bounds(),
+                    w.find(("mermaid-canvas", 0usize)).bounds(),
+                )
+            })
+            .unwrap()
+        };
+        let (outer, first) = measure(cx);
+        assert_eq!(outer.size.width, px(320.));
+        assert!(first.size.width > outer.size.width, "{first:?}");
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.scroll(
+                ("preview-media", 0usize),
+                ScrollDelta::Pixels(point(px(-120.), px(0.))),
+                cx,
+            )
+        })
+        .unwrap();
+        let (after, moved) = measure(cx);
+        assert_eq!(outer, after);
+        assert!(moved.left() < first.left(), "{first:?} vs {moved:?}");
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.1 = 1320.;
                 cx.notify();
             })
         });
-        settle(cx);
-        let narrow = preview(cx);
-        assert!((large.size.height - narrow.size.height * 2.).abs() < px(3.));
-        toggle(cx);
-        assert_eq!(preview(cx).size.height, diagram.size.height);
+        let (large, fit) = measure(cx);
+        assert!(
+            fit.left() >= large.left() && fit.right() <= large.right(),
+            "{large:?} vs {fit:?}"
+        );
+        assert!((fit.center().x - large.center().x).abs() < px(1.));
     }
 
     #[gpui_kit::test]

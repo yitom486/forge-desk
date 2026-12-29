@@ -152,6 +152,72 @@ fn missing_cli_does_not_leave_a_phantom_receipt() {
     assert!(!ws.load(&db, &topic).unwrap().pending);
 }
 
+// Reproduce native notifications without contacting a service or using credentials.
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_retry_is_scoped_and_routing_failure_does_not_resubmit() {
+    use crate::agent::{Activity, SessionPool};
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempdir().unwrap();
+    let program = tmp.path().join("mock-codex");
+    fs::write(&program,r#"#!/usr/bin/env python3
+import json,sys
+def send(**kwargs):
+    print(json.dumps(kwargs),flush=True)
+for line in sys.stdin:
+    msg=json.loads(line)
+    if "id" not in msg:
+        continue
+    method=msg["method"]
+    if method=="initialize":
+        result={"userAgent":"codex-test"}
+    elif method=="thread/start":
+        result={"thread":{"id":"saved"},"model":"fixture-model","sandbox":{"type":"readOnly"},"approvalPolicy":msg["params"]["approvalPolicy"]}
+    elif method=="turn/start":
+        with open("submissions","a") as f:
+            f.write("1")
+        send(id=msg["id"],result={"turn":{"id":"current"}})
+        for thread,turn in [("saved","other"),("other","current"),("saved","current"),("saved","current")]:
+            send(method="error",params={"threadId":thread,"turnId":turn,"willRetry":True,"error":{"message":"private error"}})
+        send(method="turn/completed",params={"threadId":"saved","turn":{"id":"current","status":"failed","error":{"message":"workspace routing discovery failed: private"}}})
+        continue
+    else:
+        result={"data":[]}
+    send(id=msg["id"], result=result)
+"#).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let ws = Workspace::open(tmp.path()).unwrap();
+    let db = tmp.path().join("db");
+    let profile = crate::profiles::parse("{}")
+        .unwrap()
+        .into_iter()
+        .find(|p| p.native())
+        .unwrap();
+    let topic = profile.topic();
+    let req = Request::for_profile(
+        &profile,
+        program,
+        db.clone(),
+        &ws,
+        &topic,
+        "one".into(),
+        "hello".into(),
+    );
+    let pool = SessionPool::new();
+    let (job, _) = Job::start_pooled(req, &pool).unwrap();
+    wait_for(|| job.done());
+    let last = *job.activity.borrow();
+    let error = job.finish().unwrap_err();
+    assert!(error.contains("路由发现失败"), "{error}");
+    assert!(!error.contains("private"));
+    assert_eq!(last, Activity::Retrying(2));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("submissions")).unwrap(),
+        "1"
+    );
+    assert!(ws.load(&db, &topic).unwrap().pending);
+}
+
 #[test]
 #[ignore = "requires FORGEDESK_TEST_CODEX from scripts/build-test-peer.sh"]
 fn app_server_resume_replay_cancel_and_crash() {
