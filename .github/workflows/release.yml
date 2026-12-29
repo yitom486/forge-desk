@@ -38,6 +38,7 @@ jobs:
         with:
           shared-key: "release-build"
           cache-bin: "false"
+          save-if: "false"
       - name: Read package version and channel
         id: meta
         shell: pwsh
@@ -138,6 +139,9 @@ jobs:
     name: Build Linux .deb Package
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
     steps:
       - uses: actions/checkout@v7
         with:
@@ -150,10 +154,11 @@ jobs:
         with:
           shared-key: "release-build"
           cache-bin: "false"
+          save-if: "false"
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libfontconfig1-dev libvulkan-dev libwayland-dev libasound2-dev libssl-dev
+          sudo apt-get install -y clang lld libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libfontconfig1-dev libvulkan-dev libwayland-dev libasound2-dev libssl-dev
       - name: Build Linux x64 release binary
         run: cargo build --locked --release
       - name: Restore cargo-deb binary

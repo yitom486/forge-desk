@@ -2,9 +2,28 @@ name: ForgeDesk
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "AGENTS.md"
+      - "docs/turnforge-runtime-feedback.md"
+      - "docs/windows-updates.md"
+      - ".gitignore"
+      - ".gitattributes"
   pull_request:
+    paths-ignore:
+      - "README.md"
+      - "AGENTS.md"
+      - "docs/turnforge-runtime-feedback.md"
+      - "docs/windows-updates.md"
+      - ".gitignore"
+      - ".gitattributes"
   workflow_dispatch:
     inputs:
+      include_release:
+        description: "Also run release / Windows compact build check and warm release cache"
+        required: false
+        type: boolean
+        default: true
       include_macos:
         description: "Also run macOS arm64 verification and release build"
         required: false
@@ -18,9 +37,76 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
+env:
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+
 jobs:
+  plan:
+    name: Plan CI Scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_verify: ${{ steps.scope.outputs.run_verify }}
+      run_release: ${{ steps.scope.outputs.run_release }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine required build jobs
+        id: scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "run_verify=true" >> "$GITHUB_OUTPUT"
+            echo "run_release=${{ inputs.include_release }}" >> "$GITHUB_OUTPUT"
+            echo "Manual dispatch -> run_verify=true, run_release=${{ inputs.include_release }}"
+            exit 0
+          fi
+
+          CHANGED=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_REF="${{ github.base_ref }}"
+            git fetch --no-tags --depth=1 origin "$BASE_REF" || true
+            CHANGED=$(git diff --name-only "origin/${BASE_REF}...HEAD" || true)
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              CHANGED=$(git diff --name-only "$BEFORE" "${{ github.sha }}" || true)
+            else
+              CHANGED="Cargo.toml"
+            fi
+          fi
+
+          echo "Changed files:"
+          echo "${CHANGED:-<fallback: all>}"
+
+          RUN_VERIFY=false
+          RUN_RELEASE=false
+          if [ -z "$CHANGED" ]; then
+            RUN_VERIFY=true
+            if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+              RUN_RELEASE=true
+            fi
+          else
+            if echo "$CHANGED" | grep -qE '^(src/|tests/|assets/|build\.rs$|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|scripts/build-test-peer\.sh$|docs/opencode-alignment-plan\.md$|\.github/workflows/forge-desk\.yml$)'; then
+              RUN_VERIFY=true
+            fi
+            if [ "${{ github.ref }}" = "refs/heads/main" ] && echo "$CHANGED" | grep -qE '^(Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|build\.rs$|assets/|packaging/|\.github/workflows/forge-desk\.yml$|\.github/workflows/release\.yml$)'; then
+              RUN_RELEASE=true
+            fi
+          fi
+
+          echo "run_verify=${RUN_VERIFY}" >> "$GITHUB_OUTPUT"
+          echo "run_release=${RUN_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Planned scope -> run_verify=${RUN_VERIFY}, run_release=${RUN_RELEASE}"
+
   verify:
     name: ForgeDesk Verify / ${{ matrix.os }}
+    needs: [plan]
+    if: needs.plan.outputs.run_verify == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -46,7 +132,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libfontconfig1-dev libvulkan-dev libwayland-dev libasound2-dev libssl-dev
+          sudo apt-get install -y clang lld libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libfontconfig1-dev libvulkan-dev libwayland-dev libasound2-dev libssl-dev
       - name: Record published runtime versions
         run: cargo tree --locked --invert acp-client
       - run: cargo clippy --all-targets --features ui-tests,dev-reload --locked -- -D warnings
@@ -98,6 +184,8 @@ jobs:
 
   release-build:
     name: ForgeDesk Release Check / ${{ matrix.os }}
+    needs: [plan]
+    if: needs.plan.outputs.run_release == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -120,7 +208,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libfontconfig1-dev libvulkan-dev libwayland-dev libasound2-dev libssl-dev
+          sudo apt-get install -y clang lld libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libfontconfig1-dev libvulkan-dev libwayland-dev libasound2-dev libssl-dev
       - name: Build release binary (Windows compact)
         if: runner.os == 'Windows'
         run: cargo build --profile compact --locked
