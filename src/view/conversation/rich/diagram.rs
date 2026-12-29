@@ -54,7 +54,7 @@ enum Layout {
 }
 
 // GPUI measures in logical pixels. Use display density only for raster quality.
-// Mermaid's standard 16 px labels stay at least 12 px in reading mode.
+// Aim for 12 px labels in reading mode at Mermaid’s standard 16 px.
 const MIN_SCALE: f32 = 0.75;
 const MAX_SCALE: f32 = 1.125;
 
@@ -80,6 +80,31 @@ impl Frame {
             && (other > current * 1.1 || (other >= MIN_SCALE && current < MIN_SCALE))
     }
 
+    fn prefers_candidate(
+        self,
+        original: Size<Pixels>,
+        new: Size<Pixels>,
+        mode: assets::Arrangement,
+    ) -> bool {
+        use assets::Arrangement::*;
+        self.prefers(original, new)
+            || (matches!(mode, Grouped | GroupedNarrow)
+                && new.width <= original.width
+                && new.height <= original.height)
+    }
+
+    fn alternative(self, picture: &assets::Picture) -> Option<assets::Arrangement> {
+        use assets::Arrangement::*;
+        match picture.alternative? {
+            // Group spacing matters even on screens where the whole sparse
+            // canvas would fit. Only cache two discrete column classes.
+            Grouped if self.column < px(512.) => Some(GroupedNarrow),
+            Grouped => Some(Grouped),
+            other if self.fit(natural(picture)) < 0.875 => Some(other),
+            _ => None,
+        }
+    }
+
     fn plan(self, natural: Size<Pixels>, mode: Layout, changed: bool, drafting: bool) -> Plan {
         let fit = self.fit(natural);
         let tall = natural.height * MIN_SCALE > self.viewport * 2.;
@@ -89,7 +114,15 @@ impl Frame {
             Layout::Expanded => (fit.max(MIN_SCALE), Some(("收起", Layout::Auto))),
             Layout::Auto if tall => (fit, Some(("展开", Layout::Expanded))),
             Layout::Auto if changed || fit < MIN_SCALE => {
-                (fit.max(MIN_SCALE), Some(("原图", Layout::Original)))
+                // Avoid a horizontal scrollbar for a near fit. Give up at
+                // most one logical pixel of label size on a reflowed chart.
+                let width_fit = self.column / natural.width;
+                let min = if changed && width_fit >= MIN_SCALE - 1. / 16. {
+                    width_fit.min(MIN_SCALE)
+                } else {
+                    MIN_SCALE
+                };
+                (fit.max(min), Some(("原图", Layout::Original)))
             }
             Layout::Auto => (fit, None),
         };
@@ -242,14 +275,13 @@ impl Diagram {
                 if settled
                     && column.is_some()
                     && layout != Layout::Original
-                    && frame.fit(natural(&picture)) < 0.875
-                    && let Some(arrangement) = picture.alternative
+                    && let Some(arrangement) = frame.alternative(&picture)
                     && let Some(Ok(candidate)) = Source::Diagram(assets::Drawing {
                         arrangement,
                         ..spec.clone()
                     })
                     .fetch_sized(w, cx)
-                    && frame.prefers(natural(&picture), natural(&candidate))
+                    && frame.prefers_candidate(natural(&picture), natural(&candidate), arrangement)
                 {
                     picture = candidate;
                     spec.arrangement = arrangement;
@@ -571,6 +603,44 @@ mod ui_tests {
             .unwrap();
         }
         assert_eq!(preview(cx), diagram);
+    }
+
+    #[gpui_kit::test]
+    fn mermaid_grouped_layout_selects_by_column_without_user_input(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+        });
+        let source = format!("~~~mermaid\n{}\n~~~", super::assets::SAMPLE);
+        let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown(&source, cx)));
+        let view = cx.update(|cx| cx.new(|_| Sample(state, 800., false)));
+        let handle = cx.open_window(size(px(1152.), px(760.)), |w, cx| {
+            Root::new(view.clone(), w, cx)
+        });
+        for width in [800., 360., 800.] {
+            cx.update(|cx| {
+                view.update(cx, |v, cx| {
+                    v.1 = width;
+                    cx.notify();
+                })
+            });
+            for _ in 0..6 {
+                cx.run_until_parked();
+                cx.update_window(handle.into(), |_, w, cx| w.render_frame(cx))
+                    .unwrap();
+            }
+            cx.update_window(handle.into(), |_, w, _| {
+                let frame = w.find(("preview-media", 0usize)).bounds();
+                let chart = w.find(("mermaid-canvas", 0usize)).bounds();
+                assert_eq!(frame.size.width, px(width));
+                assert!(
+                    chart.size.width <= px(width + 0.5)
+                        && chart.size.width > px(width.min(460.) * 0.75),
+                    "{chart:?}"
+                );
+                assert!(chart.size.height > chart.size.width, "{chart:?}");
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]

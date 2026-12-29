@@ -1,5 +1,8 @@
 //! Bounded previews. These loaders run on GPUI's background executor.
+mod groups;
 use super::*;
+#[cfg(all(test, feature = "ui-tests"))]
+pub(super) use groups::SAMPLE;
 use image::{DynamicImage, Frame, ImageFormat, ImageReader, RgbaImage};
 use resvg::{tiny_skia, usvg};
 use std::{
@@ -27,6 +30,8 @@ pub(super) enum Arrangement {
     Original,
     Compact,
     CrossAxis,
+    Grouped,
+    GroupedNarrow,
 }
 
 #[derive(Hash, Clone, Eq, PartialEq)]
@@ -416,6 +421,33 @@ fn is_supported_mermaid_header(code: &str) -> bool {
     false
 }
 
+fn flow_layout(
+    graph: mermaid_rs_renderer::Graph,
+    theme: &mermaid_rs_renderer::Theme,
+    config: &mut mermaid_rs_renderer::LayoutConfig,
+    arrangement: Arrangement,
+) -> anyhow::Result<mermaid_rs_renderer::Layout> {
+    use Arrangement::*;
+    let spacing = match arrangement {
+        Original if graph.subgraphs.len() < 2 || graph.nodes.len() < 8 => None,
+        Original => Some((28., 30., 12., 9.)),
+        GroupedNarrow => Some((16., 16., 9., 6.)),
+        _ => Some((22., 25., 10., 7.)),
+    };
+    if let Some((node, rank, x, y)) = spacing {
+        config.node_spacing = node;
+        config.rank_spacing = rank;
+        config.node_padding_x = x;
+        config.node_padding_y = y;
+    }
+    match arrangement {
+        Grouped | GroupedNarrow => {
+            groups::compute(graph, theme, config, arrangement == GroupedNarrow)
+        }
+        _ => Ok(mermaid_rs_renderer::compute_layout(&graph, theme, config)),
+    }
+}
+
 fn diagram_tree(spec: &Drawing) -> anyhow::Result<(usvg::Tree, Option<Arrangement>)> {
     let code = spec.code.as_ref();
     let dark = spec.dark;
@@ -469,33 +501,22 @@ fn diagram_tree(spec: &Drawing) -> anyhow::Result<(usvg::Tree, Option<Arrangemen
     style.git_tag_label_color = hex(colors.text);
     style.git_tag_label_background = hex(colors.sidebar);
     style.git_tag_label_border = hex(colors.border);
-    if matches!(graph.kind, mermaid::ir::DiagramKind::Flowchart)
-        && graph.subgraphs.len() >= 2
-        && graph.nodes.len() >= 8
-    {
-        options.layout.node_spacing = 28.;
-        options.layout.rank_spacing = 30.;
-        options.layout.node_padding_x = 12.;
-        options.layout.node_padding_y = 9.;
-    }
     let flow = graph.kind == mermaid::ir::DiagramKind::Flowchart;
     let can_turn = flow && graph.subgraphs.iter().all(|g| g.direction.is_none());
-    if flow && spec.arrangement != Arrangement::Original {
-        options.layout.node_spacing = 22.;
-        options.layout.rank_spacing = 25.;
-        options.layout.node_padding_x = 10.;
-        options.layout.node_padding_y = 7.;
-        if can_turn && spec.arrangement == Arrangement::CrossAxis {
-            use mermaid::ir::Direction::*;
-            graph.direction = match graph.direction {
-                LeftRight => TopDown,
-                TopDown => LeftRight,
-                RightLeft => BottomTop,
-                BottomTop => RightLeft,
-            };
-        }
+    if can_turn && spec.arrangement == Arrangement::CrossAxis {
+        use mermaid::ir::Direction::*;
+        graph.direction = match graph.direction {
+            LeftRight => TopDown,
+            TopDown => LeftRight,
+            RightLeft => BottomTop,
+            BottomTop => RightLeft,
+        };
     }
-    let mut layout = mermaid::compute_layout(&graph, style, &options.layout);
+    let mut layout = if flow {
+        flow_layout(graph, style, &mut options.layout, spec.arrangement)?
+    } else {
+        mermaid::compute_layout(&graph, style, &options.layout)
+    };
     // Override only the rendered group backgrounds, including class-based
     // fills. Keep semantic border colors and the original Mermaid source.
     for group in &mut layout.subgraphs {
@@ -518,13 +539,15 @@ fn diagram_tree(spec: &Drawing) -> anyhow::Result<(usvg::Tree, Option<Arrangemen
     let ratio = tree.size().width() / tree.size().height();
     // Only one extra candidate for a completed flowchart. Keep specialized
     // diagrams and explicitly directed subgraphs in their authored direction.
-    let alternative = (flow && spec.arrangement == Arrangement::Original).then_some(
-        if can_turn && !(0.65..=1.55).contains(&ratio) {
+    let alternative = (flow && spec.arrangement == Arrangement::Original).then(|| {
+        if groups::scattered(&layout) {
+            Arrangement::Grouped
+        } else if can_turn && !(0.65..=1.55).contains(&ratio) {
             Arrangement::CrossAxis
         } else {
             Arrangement::Compact
-        },
-    );
+        }
+    });
     Ok((tree, alternative))
 }
 
