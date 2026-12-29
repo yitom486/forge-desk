@@ -519,7 +519,7 @@ mod tests {
         drop(desk);
         cx.run_until_parked();
         let (_tx, rx) = tokio::sync::mpsc::channel(1);
-        cx.update(|cx| crate::instance::serve(db.clone(), None, None, rx, cx));
+        cx.update(|cx| crate::instance::serve(db.clone(), None, None, None, rx, cx));
         cx.run_until_parked();
         cx.update(|cx| {
             let restored: Vec<_> = windows::<Desk>(cx).collect();

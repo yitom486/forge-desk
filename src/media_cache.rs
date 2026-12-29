@@ -170,17 +170,14 @@ pub(crate) fn store_raw_bytes(
     let target = file_path(db, sha256, mime).context("无效的媒体类型或摘要")?;
     let dir = cache_dir(db);
     ensure_dir(&dir)?;
-    if target
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
-    {
+    if load_verified_bytes(db, sha256, mime).is_some() {
         return Ok(target);
     }
     let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
     tmp.write_all(bytes)?;
     tmp.flush()?;
     tmp.persist(&target).map_err(|e| e.error)?;
-    let _ = evict_if_needed(&dir, MAX_CACHE_BYTES, pinned);
+    let _ = evict_if_needed(db, MAX_CACHE_BYTES, pinned);
     Ok(target)
 }
 
@@ -219,7 +216,8 @@ pub(crate) fn load_attachment(
     Attachment::from_cached(name, bytes)
 }
 
-fn evict_if_needed(dir: &Path, limit: u64, pinned: &HashSet<String>) -> Result<()> {
+fn evict_if_needed(db: &Path, limit: u64, pinned: &HashSet<String>) -> Result<()> {
+    let dir = cache_dir(db);
     let mut entries: Vec<(PathBuf, u64, SystemTime, String)> = Vec::new();
     let mut total = 0u64;
     for entry in fs::read_dir(dir)? {
@@ -247,12 +245,13 @@ fn evict_if_needed(dir: &Path, limit: u64, pinned: &HashSet<String>) -> Result<(
     if total <= limit {
         return Ok(());
     }
+    let queued = crate::view::persisted_pinned_hashes(db);
     entries.sort_by_key(|(_, _, modified, _)| *modified);
     for (path, len, _, sha) in entries {
         if total <= limit {
             break;
         }
-        if pinned.contains(&sha) {
+        if pinned.contains(&sha) || queued.contains(&sha) {
             continue;
         }
         if fs::remove_file(&path).is_ok() {
@@ -353,7 +352,7 @@ mod tests {
         // Eviction respects pinned hashes.
         let mut pinned = HashSet::new();
         pinned.insert(sha1.clone());
-        evict_if_needed(&cache_dir(&db), 1, &pinned).unwrap();
+        evict_if_needed(&db, 1, &pinned).unwrap();
         assert!(load_verified_bytes(&db, &sha1, "image/png").is_some());
         assert!(load_verified_bytes(&db, &sha2, "image/png").is_none());
     }

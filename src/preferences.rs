@@ -49,6 +49,8 @@ pub struct Preferences {
     pub layout: Vec<Placement>,
     pub recent: Vec<PathBuf>,
     #[serde(skip)]
+    pub unavailable: std::collections::HashSet<PathBuf>,
+    #[serde(skip)]
     pub error: Option<String>,
     #[serde(skip)]
     read_failed: bool,
@@ -66,7 +68,12 @@ impl Preferences {
                 Ok(prefs) => prefs,
                 Err(_) => return Self::unreadable(),
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Self::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Self {
+                    remember: true,
+                    ..Default::default()
+                };
+            }
             Err(_) => return Self::unreadable(),
         };
         let paths = std::mem::take(&mut prefs.recent);
@@ -77,6 +84,46 @@ impl Preferences {
         }
         prefs
     }
+    /// Run before opening GPUI. Existing opt-outs and deliberately emptied lists
+    /// stay empty until the user chooses to recover them.
+    pub(crate) fn startup(db: &Path, ledger: &turnforge::Harness<turnforge::SqliteStore>) -> Self {
+        let mut prefs = Self::load(db);
+        if prefs.remember && prefs.recent.is_empty() && !db.with_file_name("desktop.json").exists()
+        {
+            match Self::history_roots(ledger) {
+                Ok(roots) => prefs.recent = roots,
+                Err(_) => prefs.error = Some("无法读取历史项目，请稍后在设置中重试。".into()),
+            }
+        }
+        prefs.unavailable = Self::missing(&prefs.recent);
+        prefs
+    }
+
+    pub(crate) fn history_roots(
+        ledger: &turnforge::Harness<turnforge::SqliteStore>,
+    ) -> anyhow::Result<Vec<PathBuf>> {
+        Ok(ledger
+            .recent_workspaces("local", turnforge::Channel::Topic, 8)?
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .collect())
+    }
+
+    pub(crate) fn missing(paths: &[PathBuf]) -> std::collections::HashSet<PathBuf> {
+        paths
+            .iter()
+            .filter(|p| !p.is_dir() || p.canonicalize().as_ref().ok() != Some(*p))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn startup_root(&self) -> Option<&PathBuf> {
+        self.recent
+            .iter()
+            .find(|p| self.remember && !self.unavailable.contains(*p))
+    }
+
     fn unreadable() -> Self {
         Self {
             read_failed: true,
@@ -90,6 +137,7 @@ impl Preferences {
         self.recent.truncate(8);
     }
     pub fn opened(&mut self, root: &Path, db: &Path) {
+        self.unavailable.remove(root);
         if self.recent.first().is_some_and(|p| p == root) {
             return;
         }
@@ -171,10 +219,12 @@ mod tests {
     }
 
     #[test]
-    fn recent_projects_are_bounded_and_persistence_is_opt_in() {
+    fn recent_projects_are_bounded_and_respect_opt_out() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sessions.sqlite");
         let mut prefs = Preferences::load(&db);
+        assert!(prefs.remember);
+        prefs.remember = false;
         for i in 0..12 {
             prefs.opened(&dir.path().join(i.to_string()), &db);
         }
@@ -195,6 +245,36 @@ mod tests {
         prefs.save(&db);
         assert!(Preferences::load(&db).recent.is_empty());
         assert!(!db.exists());
+    }
+
+    #[test]
+    fn startup_recovers_local_history_skips_missing_projects_and_honors_saved_choices() {
+        use turnforge::{Channel, Harness, Key};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = root.join("sessions.sqlite");
+        let mut ledger = Harness::open(&db).unwrap();
+        let missing = root.join("moved");
+        for (path, principal, id) in [
+            (&root, "local", "a"),
+            (&root, "local", "b"),
+            (&missing, "local", "c"),
+            (&root.join("foreign"), "other", "d"),
+        ] {
+            let key = Key::new(path.to_str().unwrap(), principal, Channel::Topic, id);
+            ledger.enqueue(&key, "agent", id, "question").unwrap();
+        }
+        let mut prefs = Preferences::startup(&db, &ledger);
+        assert_eq!(prefs.recent, [missing.clone(), root.clone()]);
+        assert!(prefs.unavailable.contains(&missing));
+        assert_eq!(prefs.startup_root(), Some(&root));
+        prefs.recent.clear();
+        prefs.save(&db);
+        assert!(Preferences::startup(&db, &ledger).recent.is_empty());
+        prefs.remember = false;
+        prefs.save(&db);
+        assert!(Preferences::startup(&db, &ledger).startup_root().is_none());
+        assert_eq!(Preferences::history_roots(&ledger).unwrap().len(), 2);
     }
 
     #[test]

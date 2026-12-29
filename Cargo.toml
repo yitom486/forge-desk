@@ -1,6 +1,6 @@
 [package]
 name = "forge-desk"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 publish = false
 repository = "https://github.com/yitom486/forge-desk"
@@ -49,7 +49,7 @@ vt100 = "=0.18.1"
 tempfile = "3"
 dunce = "=1.0.5"
 
-[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+[target.'cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))'.dependencies]
 hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 ring = "0.17"

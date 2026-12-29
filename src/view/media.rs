@@ -143,7 +143,7 @@ impl Desk {
                     .small()
                     .outline()
                     .h(px(36.))
-                    .disabled(self.picking)
+                    .disabled(self.picking || self.queue.editor_pending())
                     .when_some(item.preview.clone(), |b, image| {
                         b.child(img(image).size(px(26.)).object_fit(ObjectFit::Contain))
                     })
@@ -153,6 +153,7 @@ impl Desk {
                     .accessibility_label(label)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if !s.picking
+                            && !s.queue.editor_pending()
                             && let Some(media) = s.attachment.as_mut()
                             && ix < media.0.len()
                         {

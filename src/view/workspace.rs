@@ -1,6 +1,49 @@
 use super::*;
 
 impl Desk {
+    pub(super) fn recover_workspaces(&mut self, remember: bool, cx: &mut Context<Self>) {
+        let db = self.db.clone();
+        let task = cx.background_spawn(async move {
+            let ledger = turnforge::Harness::open(&db)?;
+            let roots = Preferences::history_roots(&ledger)?;
+            let missing = Preferences::missing(&roots);
+            Ok::<_, anyhow::Error>((roots, missing))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok((roots, missing)) if !roots.is_empty() => {
+                        s.update_preferences(cx, |p| {
+                            p.remember |= remember;
+                            for root in roots {
+                                if !p.recent.contains(&root) && p.recent.len() < 8 {
+                                    p.recent.push(root.clone());
+                                }
+                                if missing.contains(&root) {
+                                    p.unavailable.insert(root);
+                                } else {
+                                    p.unavailable.remove(&root);
+                                }
+                            }
+                        });
+                        s.refresh_workspace_summaries(cx);
+                        s.notice=Some(if cx.global::<Preferences>().remember {
+                            "已从会话历史找回最近项目，点击左侧项目即可打开。"
+                        } else {
+                            "已找回项目。要在下次启动时恢复，请在设置中开启「记住最近 8 个项目」。"
+                        }.into());
+                    }
+                    Ok(_) => s.notice = Some("本机还没有可恢复的工作区记录。".into()),
+                    Err(e) => s.notice = Some(format!("无法读取历史工作区 · {e}")),
+                }
+                s.notify_sidebar(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn update_preferences(
         &self,
         cx: &mut Context<Self>,
@@ -128,6 +171,13 @@ impl Desk {
                             .flex_1()
                             .gap_1()
                             .child(div().truncate().child(label))
+                            .when(prefs.unavailable.contains(root), |el| {
+                                el.child(
+                                    div()
+                                        .text_color(rgb(palette().accent))
+                                        .child("目录不可用 · 已保留会话"),
+                                )
+                            })
                             .child(
                                 div()
                                     .truncate()
@@ -191,6 +241,15 @@ impl Desk {
             );
         }
         panel = panel
+            .when(prefs.recent.len() < 8, |el| {
+                el.child(
+                    Button::new("restore-recent")
+                        .small()
+                        .ghost()
+                        .label("从会话历史找回工作区")
+                        .on_click(cx.listener(|s, _, _, cx| s.recover_workspaces(false, cx))),
+                )
+            })
             .child(list)
             .when_some(self.workspace.as_ref(), |el, ws| {
                 el.child(self.window_group(ws, cx))
@@ -329,12 +388,13 @@ impl Desk {
                 ),
             );
         }
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(desk_updates)]
         if let Some(state) = cx.try_global::<updates::State>() {
             let (status, action) = state.label();
             panel = panel.child(
                 h_flex()
                     .gap_2()
+                    .flex_wrap()
                     .child(format!("ForgeDesk {}", env!("CARGO_PKG_VERSION")))
                     .child(
                         div()
@@ -370,6 +430,15 @@ impl Desk {
                                     })
                                 })),
                         )
+                    })
+                    .when_some(state.version(), |row, version| {
+                        let url=format!("{}/releases/tag/v{}",env!("CARGO_PKG_REPOSITORY"),version);
+                        row.child(Button::new("release-notes").small().ghost().label("更新日志").on_click(move |_,_,cx|cx.open_url(&url)))
+                    })
+                    .when_some(state.schedule_button().filter(|(a,_)|*a==updates::Action::Schedule),|row,(action,label)|{
+                        row.child(Button::new("schedule-update").small().outline().label(label)
+                            .tooltip("本次运行内，所有任务、队列和编辑结束后尝试更新。Linux 仍需系统授权。")
+                            .on_click(move |_,_,cx|updates::run(action,cx)))
                     })
                     .when_some(action, |row, (action, label)| {
                         row.child(

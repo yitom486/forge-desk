@@ -1,7 +1,8 @@
-"""Build a signed Windows x64 feed locally. No upload, no key generation."""
+"""Build a signed Windows or Debian x64 feed locally. No upload, no key generation."""
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -39,9 +40,32 @@ def compress(folder, exe, base=None):
         return obj
 
 
+def debian_binary(path, version):
+    def field(name):
+        return subprocess.check_output(["dpkg-deb", "-f", path, name], text=True).strip()
+    if field("Package") != "forge-desk" or field("Architecture") != "amd64":
+        raise ValueError("Expected ForgeDesk amd64 package")
+    deb_version = field("Version")
+    upstream = version.replace("-", "~", 1)
+    if deb_version not in {upstream, upstream + "-1", version, version + "-1"}:
+        raise ValueError("Debian package and release versions differ")
+    with tempfile.TemporaryDirectory() as work:
+        subprocess.run(["dpkg-deb", "-x", path, work], check=True)
+        binary = Path(work) / "usr/bin/forge-desk"
+        if binary.is_symlink() or not os.access(binary, os.X_OK):
+            raise ValueError("Expected an executable in /usr/bin")
+        with binary.open("rb") as f:
+            header = f.read(20)
+        if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+            raise ValueError("Expected an x86-64 ELF binary")
+        return describe(binary)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exe", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--exe", type=Path)
+    source.add_argument("--deb", type=Path)
     parser.add_argument("--base", type=Path)
     parser.add_argument("--key", type=Path, required=True, help="External Ed25519 PEM key")
     parser.add_argument("--out", type=Path, required=True, help="New output root")
@@ -58,12 +82,27 @@ def main():
     if len(public) != 44 or public[:12] != bytes.fromhex("302a300506032b6570032100"):
         raise ValueError("Expected an Ed25519 signing key")
     print("Ed25519 public key", public[-32:].hex())
-    exe = args.exe.resolve()
-    info = executable(exe)
+    expected = os.getenv("PUBLIC_KEY_HEX")
+    if expected and public[-32:].hex() != expected.strip().lower():
+        raise ValueError("Signing key does not match the embedded public key")
     output.mkdir(parents=True, exist_ok=False)
-    release = dict(product="forge-desk", version=version, target="windows-x64",
+    if args.deb:
+        if args.base:
+            raise ValueError("Debian packages only support full updates")
+        target = "linux-x64"
+        exe = args.deb.resolve()
+        full = describe(exe)
+        info = debian_binary(exe, version)
+        if describe(exe) != full:
+            raise ValueError("Package changed during signing")
+    else:
+        target = "windows-x64"
+        exe = args.exe.resolve()
+        info = executable(exe)
+        full = compress(output, exe)
+    release = dict(product="forge-desk", version=version, target=target,
                    channel=channel, schema=11, expires=int(time.time()) + 30 * 86400,
-                   exe=info, full=compress(output, exe))
+                   exe=info, full=full)
     if args.base:
         original = args.base.resolve()
         previous = executable(original)
@@ -72,11 +111,11 @@ def main():
         patch = compress(output, exe, original)
         if patch["size"] < release["full"]["size"]:
             release["delta"] = dict(base=previous["sha256"], patch=patch)
-    if executable(exe) != info or (args.base and executable(original) != previous):
+    if (args.exe and executable(exe) != info) or (args.base and executable(original) != previous):
         raise ValueError("Executable changed during packaging")
-    data = output / "windows-x64.json"
+    data = output / f"{target}.json"
     data.write_bytes(json.dumps(release, separators=(",", ":")).encode())
-    signature = output / "windows-x64.sig"
+    signature = output / f"{target}.sig"
     subprocess.run(["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(args.key.resolve()),
                     "-in", str(data), "-out", str(signature)], check=True)
     with tempfile.TemporaryDirectory() as work:

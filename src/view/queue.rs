@@ -1,3 +1,4 @@
+mod editor;
 use super::*;
 use crate::{
     attachment::Attachments,
@@ -32,43 +33,49 @@ struct PersistedLocalQueues {
     entries: BTreeMap<String, Vec<LocalQueued>>,
 }
 
-fn read_persisted_queues(db: &Path) -> PersistedLocalQueues {
+fn read_persisted_queues(db: &Path) -> anyhow::Result<PersistedLocalQueues> {
     match std::fs::read(local_queue_path(db)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => PersistedLocalQueues::default(),
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(PersistedLocalQueues::default()),
+        Err(e) => Err(e.into()),
     }
 }
 
-fn write_persisted_queues(db: &Path, store: &PersistedLocalQueues) {
+fn write_persisted_queues(db: &Path, store: &PersistedLocalQueues) -> anyhow::Result<()> {
     let path = local_queue_path(db);
     if store.entries.is_empty() {
-        let _ = std::fs::remove_file(path);
-        return;
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
     }
-    let parent = db.parent().unwrap_or(Path::new("."));
-    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent)
-        && serde_json::to_writer(&mut tmp, store).is_ok()
-        && tmp.flush().is_ok()
-    {
-        let _ = tmp.persist(path);
-    }
+    let mut tmp = tempfile::NamedTempFile::new_in(db.parent().unwrap_or(Path::new(".")))?;
+    serde_json::to_writer(&mut tmp, store)?;
+    tmp.flush()?;
+    tmp.persist(path)?;
+    Ok(())
 }
 
-pub(crate) fn save_local_queue(db: &Path, root: &Path, topic: &str, items: &[LocalQueued]) {
+pub(crate) fn save_local_queue(
+    db: &Path,
+    root: &Path,
+    topic: &str,
+    items: &[LocalQueued],
+) -> anyhow::Result<()> {
     let _guard = local_queue_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = read_persisted_queues(db);
+    let mut store = read_persisted_queues(db)?;
     let k = local_queue_key(root, topic);
     if items.is_empty() {
         store.entries.remove(&k);
     } else {
         store.entries.insert(k, items.to_vec());
     }
-    write_persisted_queues(db, &store);
+    write_persisted_queues(db, &store)
 }
 
 pub(crate) fn load_local_queue(db: &Path, root: &Path, topic: &str) -> Vec<LocalQueued> {
     let _guard = local_queue_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let store = read_persisted_queues(db);
+    let store = read_persisted_queues(db).unwrap_or_default();
     store
         .entries
         .get(&local_queue_key(root, topic))
@@ -77,9 +84,23 @@ pub(crate) fn load_local_queue(db: &Path, root: &Path, topic: &str) -> Vec<Local
 }
 
 pub(crate) fn persisted_pinned_hashes(db: &Path) -> HashSet<String> {
-    let _guard = local_queue_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let store = read_persisted_queues(db);
     let mut out = HashSet::new();
+    if db.is_file()
+        && let Ok(tails) = turnforge::Harness::open(db).and_then(|ledger| {
+            ledger.queued_receipt_tails("local", turnforge::Channel::Topic, "media-")
+        })
+    {
+        for tail in tails {
+            out.extend(
+                media_cache::parse_question_attachments(&tail)
+                    .1
+                    .into_iter()
+                    .map(|item| item.sha256),
+            );
+        }
+    }
+    let _guard = local_queue_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let store = read_persisted_queues(db).unwrap_or_default();
     for items in store.entries.values() {
         for item in items {
             for media in &item.attachments {
@@ -150,6 +171,8 @@ impl PendingInterrupt {
 /// window-local editing state live in `local` and `texts` until dispatched.
 #[derive(Default)]
 pub(crate) struct Queue {
+    editor: editor::Editor,
+    last_write: Option<tokio::sync::oneshot::Receiver<()>>,
     pub editing: bool,
     pub reload_after: Option<bool>,
     pub paused: bool,
@@ -207,14 +230,20 @@ impl Queue {
 }
 
 impl Desk {
-    fn persist_local_queue(&self, cx: &Context<Self>) {
+    fn persist_local_queue(&mut self, cx: &Context<Self>) {
         let Some(ws) = &self.workspace else { return };
         let db = self.db.clone();
         let root = ws.root.clone();
         let topic = self.selected.clone();
         let items = self.queue.local.clone();
+        let (done, wait) = tokio::sync::oneshot::channel();
+        let previous = self.queue.last_write.replace(wait);
         cx.background_spawn(async move {
-            save_local_queue(&db, &root, &topic, &items);
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            let _ = save_local_queue(&db, &root, &topic, &items);
+            let _ = done.send(());
         })
         .detach();
     }
@@ -265,9 +294,14 @@ impl Desk {
             for item in &media_refs {
                 pinned.insert(item.sha256.clone());
             }
+            let (done, wait) = tokio::sync::oneshot::channel();
+            let previous = self.queue.last_write.replace(wait);
             cx.background_spawn(async move {
-                pinned.extend(persisted_pinned_hashes(&db));
+                if let Some(previous) = previous {
+                    let _ = previous.await;
+                }
                 media_cache::store_batch(&db, &batch, &pinned);
+                let _ = done.send(());
             })
             .detach();
         }
@@ -299,6 +333,9 @@ impl Desk {
             && add.is_none()
         {
             self.remove_sqlite_queued(id, w, cx);
+            return;
+        }
+        if self.queue.editing {
             return;
         }
         let Some(input) = add else {
@@ -427,74 +464,6 @@ impl Desk {
             });
         })
         .detach();
-        cx.notify();
-    }
-
-    fn edit_sqlite_queued(&mut self, id: String, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = self.queue.texts.get(&id).cloned() else {
-            return;
-        };
-        if self.queue.editing || self.loading || self.cancelling {
-            return;
-        }
-        let Some(ws) = &self.workspace else {
-            return;
-        };
-        let key = ws.key(&self.selected);
-        let db = self.db.clone();
-        let request = id.clone();
-        self.queue.editing = true;
-        let task = cx.background_spawn(async move {
-            turnforge::Harness::open(db)?.cancel_queued(&key, &request)?;
-            Ok::<_, anyhow::Error>(())
-        });
-        cx.spawn_in(w, async move |this, cx| {
-            let result = task.await;
-            let _ = this.update_in(cx, |s, w, cx| {
-                s.queue.editing = false;
-                match result {
-                    Ok(()) => {
-                        s.data.queued.retain(|v| v != &id);
-                        s.queue.titles.remove(&id);
-                        s.queue.texts.remove(&id);
-                        s.queue.authorized.remove(&id);
-                        s.input.update(cx, |i, cx| {
-                            i.set_value(text.clone(), w, cx);
-                            i.focus(w, cx);
-                        });
-                        s.save_text(text, cx);
-                    }
-                    Err(e) => {
-                        s.notice = Some(format!("拉回编辑失败 · {e}"));
-                    }
-                }
-                if let Some(completed) = s.queue.reload_after.take() {
-                    s.reload(completed, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn edit_local_queued(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.queue.local.len() || self.queue.editing || self.loading {
-            return;
-        }
-        let item = self.queue.local.remove(index);
-        self.persist_local_queue(cx);
-        let text = item.text;
-        self.input.update(cx, |i, cx| {
-            i.set_value(text.clone(), w, cx);
-            i.focus(w, cx);
-        });
-        self.save_text(text, cx);
-        if item.attachments.is_empty() {
-            cx.notify();
-            return;
-        }
-        self.restore_cached_attachments(item.attachments, cx);
         cx.notify();
     }
 
@@ -819,7 +788,7 @@ impl Desk {
     }
 
     pub(crate) fn stop_and_edit_active(&mut self, cx: &mut Context<Self>) {
-        if self.job.is_none() || self.cancelling {
+        if self.job.is_none() || self.cancelling || self.queue.editing {
             return;
         }
         let (body, attachments) = media_cache::parse_question_attachments(&self.question);
@@ -1025,6 +994,10 @@ impl Desk {
                 self.queue.paused = true;
                 return;
             }
+            if id.starts_with("media-") {
+                self.dispatch_cached(editor::Target::Sql(id), cx);
+                return;
+            }
             let title = self
                 .queue
                 .titles
@@ -1046,53 +1019,7 @@ impl Desk {
             self.queue.paused = true;
             return;
         }
-        let item = self.queue.local.remove(0);
-        self.persist_local_queue(cx);
-        if item.attachments.is_empty() {
-            self.launch_with_attachments(item.text, None, None, cx);
-            if self.job.is_none() {
-                self.queue.paused = true;
-            }
-            return;
-        }
-        let db = self.db.clone();
-        let key = self.current_session_key();
-        let media_items = item.attachments.clone();
-        let text = item.text.clone();
-        self.queue.editing = true;
-        let load = cx.background_spawn(async move { load_batch_from_cache(&db, &media_items) });
-        cx.spawn(async move |this, cx| {
-            let loaded = load.await;
-            let _ = this.update(cx, |s, cx| {
-                s.queue.editing = false;
-                if s.current_session_key() != key {
-                    return;
-                }
-                match loaded {
-                    Ok(batch) => {
-                        if !s.data.pending && s.job.is_none() && s.data.queued.is_empty() {
-                            s.launch_with_attachments(text, None, Some(batch), cx);
-                            if s.job.is_none() {
-                                s.queue.paused = true;
-                            }
-                        } else {
-                            s.queue.local.insert(0, item);
-                            s.persist_local_queue(cx);
-                            s.queue.paused = true;
-                        }
-                    }
-                    Err(e) => {
-                        s.queue.local.insert(0, item);
-                        s.persist_local_queue(cx);
-                        s.queue.paused = true;
-                        s.notice = Some(format!("排队附件缓存已失效，已暂停队列 · {e}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        self.dispatch_cached(editor::Target::Local(0), cx);
     }
 
     pub(super) fn queue_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1114,7 +1041,7 @@ impl Desk {
         } else {
             format!("队列 {total} · {first_title}")
         };
-        let disabled = self.queue.editing || self.loading || self.cancelling;
+        let disabled = self.queue.editing || self.loading || self.cancelling || self.picking;
         let expanded = self.queue.expanded;
         let busy = self.job.is_some();
         let sql_len = self.data.queued.len();
@@ -1225,7 +1152,7 @@ impl Desk {
                                     .child(format!("#{}", ix + 1)),
                             )
                             .child(div().flex_1().min_w_0().truncate().child(title))
-                            .when(known, |row| {
+                            .map(|row| {
                                 row.child(
                                     Button::new(("queue-edit-sql", ix))
                                         .small()
@@ -1504,23 +1431,165 @@ mod tests {
             w.render_frame(cx);
             assert_eq!(desk.read(cx).queue.local[0].text, "第二条文字");
             assert_eq!(desk.read(cx).queue.local[1].text, "第一条带图");
-            // Edit the media item pulls text back into composer and removes it from queue.
+            desk.update(cx, |s, cx| {
+                s.input.update(cx, |i, cx| i.set_value("未发送草稿", w, cx));
+                s.attachment = Some(batch.clone());
+            });
             w.click("queue-edit-local-1", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
             w.render_frame(cx);
-            assert_eq!(desk.read(cx).total_queued(), 1);
-            assert_eq!(desk.read(cx).input.read(cx).value().as_ref(), "第一条带图");
-            // Delete the remaining item.
+            let s = desk.read(cx);
+            assert_eq!(s.total_queued(), 2);
+            assert_eq!(s.input.read(cx).value().as_ref(), "第一条带图");
+            assert_eq!(
+                s.attachment.as_ref().unwrap().0[0].snapshot.info().sha256,
+                sha
+            );
+            desk.update(cx, |s, cx| {
+                s.input.update(cx, |i, cx| i.set_value("不要保存", w, cx));
+                s.attachment = None;
+            });
+            w.click("cancel-queue-edit", cx);
+            w.render_frame(cx);
+            let s = desk.read(cx);
+            assert_eq!(s.input.read(cx).value().as_ref(), "未发送草稿");
+            assert_eq!(
+                s.attachment.as_ref().unwrap().0[0].snapshot.info().sha256,
+                sha
+            );
+            assert_eq!(s.queue.local[1].text, "第一条带图");
+            assert!(s.queue.paused);
             w.click("queue-del-local-0", cx);
             w.render_frame(cx);
+            assert_eq!(desk.read(cx).total_queued(), 1);
+            w.click("queue-edit-local-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                s.input.update(cx, |i, cx| i.set_value("修改后", w, cx));
+            });
+            w.render_frame(cx);
+            w.click("save-queue-edit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            let s = desk.read(cx);
+            assert_eq!(s.queue.local[0].text, "修改后");
+            assert_eq!(
+                super::load_local_queue(&db, &s.workspace.as_ref().unwrap().root, &s.selected)[0]
+                    .text,
+                "修改后"
+            );
+            w.render_frame(cx);
+            w.click("queue-del-local-0", cx);
             assert!(!desk.read(cx).has_queued());
         })
         .unwrap();
         cx.run_until_parked();
-        // Attachment restored asynchronously from CAS.
+    }
+
+    #[gpui_kit::test]
+    fn restored_text_queue_accepts_picture_and_preserves_fifo_and_draft(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("sessions.sqlite");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Library::load(&db));
+            cx.set_global(Preferences::load(&db));
+            cx.set_global(Tasks::default());
+        });
+        let mut desk = None;
+        let handle = cx.open_window(size(px(1100.), px(720.)), |w, cx| {
+            let view = cx.new(|cx| Desk::new(db.clone(), Some(tmp.path().to_owned()), w, cx));
+            desk = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        let desk = desk.unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                let key = s.workspace.as_ref().unwrap().key(&s.selected);
+                let mut h = turnforge::Harness::open(&db).unwrap();
+                h.enqueue(&key, "agent", "a", "原问题").unwrap();
+                h.enqueue(&key, "agent", "b", "下一个问题").unwrap();
+                s.data.queued = vec!["a".into(), "b".into()];
+                s.input.update(cx, |i, cx| i.set_value("另一个草稿", w, cx));
+                s.edit_sqlite_queued("a".into(), w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                assert_eq!(s.input.read(cx).value().as_ref(), "原问题");
+                assert!(s.queue.paused && s.queue.editing);
+                s.input.update(cx, |i, cx| i.set_value("看看这张图", w, cx));
+                s.import(crate::view::media::Import::Picture(sample_png()), w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                assert!(s.attachment.is_some());
+                s.send(w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
         cx.update(|cx| {
             let s = desk.read(cx);
-            let restored = s.attachment.as_ref().expect("attachment restored from CAS");
-            assert_eq!(restored.0[0].snapshot.info().sha256, sha);
+            assert!(s.queue.paused && !s.queue.editing);
+            assert!(s.attachment.is_none());
+            assert_eq!(s.input.read(cx).value().as_ref(), "另一个草稿");
+            assert_eq!(s.total_queued(), 2);
+            assert_eq!(s.data.queued[1], "b");
+            let key = s.workspace.as_ref().unwrap().key(&s.selected);
+            let id = &s.data.queued[0];
+            let (text, media) = super::editor::load_sql(&db, &key, id).unwrap();
+            assert_eq!(text, "看看这张图");
+            let media = media.unwrap();
+            assert_eq!(media.0.len(), 1);
+            assert!(
+                super::persisted_pinned_hashes(&db).contains(&media.0[0].snapshot.info().sha256)
+            );
+            let mut h = turnforge::Harness::open(&db).unwrap();
+            assert!(h.claim_expected(&key, "agent", "a").unwrap().is_none());
+            assert!(h.claim_expected(&key, "agent", "b").unwrap().is_none());
+            let image = &media.0[0];
+            let path =
+                media_cache::file_path(&db, &image.snapshot.info().sha256, image.mime).unwrap();
+            std::fs::remove_file(path).unwrap();
+            desk.update(cx, |s, cx| {
+                s.queue.paused = false;
+                s.queue.authorize_all(&s.data.queued);
+                s.next(cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let s = desk.read(cx);
+            assert!(s.queue.paused && !s.queue.editing && s.job.is_none());
+            assert!(s.notice.as_deref().unwrap().contains("已暂停队列"));
+            assert_eq!(s.total_queued(), 2);
+            assert_eq!(s.data.queued[1], "b");
+            assert_eq!(s.input.read(cx).value().as_ref(), "另一个草稿");
+            let key = s.workspace.as_ref().unwrap().key(&s.selected);
+            let mut h = turnforge::Harness::open(&db).unwrap();
+            assert!(h.claim_expected(&key, "agent", "b").unwrap().is_none());
+            assert!(
+                h.claim_expected(&key, "agent", &s.data.queued[0])
+                    .unwrap()
+                    .is_some()
+            );
         });
     }
 
@@ -1635,6 +1704,16 @@ mod tests {
     }
 
     #[test]
+    fn local_save_preserves_unreadable_queue_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.sqlite");
+        let path = super::local_queue_path(&db);
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(super::save_local_queue(&db, dir.path(), "topic", &[]).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+    }
+
+    #[test]
     fn local_media_queue_persists_across_restarts_and_pins_hashes() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("sessions.sqlite");
@@ -1649,13 +1728,13 @@ mod tests {
             }],
             authorized: true,
         }];
-        super::save_local_queue(&db, &root, "topic-1", &items);
+        super::save_local_queue(&db, &root, "topic-1", &items).unwrap();
         let restored = super::load_local_queue(&db, &root, "topic-1");
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].text, "带图排队项");
         assert!(!restored[0].authorized, "restored queue items start paused");
         assert!(super::persisted_pinned_hashes(&db).contains(&"a".repeat(64)));
-        super::save_local_queue(&db, &root, "topic-1", &[]);
+        super::save_local_queue(&db, &root, "topic-1", &[]).unwrap();
         assert!(super::load_local_queue(&db, &root, "topic-1").is_empty());
     }
 }

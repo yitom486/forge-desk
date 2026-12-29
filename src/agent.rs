@@ -230,7 +230,7 @@ impl Job {
         if request.cwd.as_os_str() != std::path::Path::new(request.key.parts()[0]).as_os_str() {
             return Err(turnforge::Error::RuntimeMismatch.into());
         }
-        if next && request.attachment.is_some() {
+        if next && request.attachment.is_some() != request.id.starts_with("media-") {
             return Err(Error::QueueChanged);
         }
         let (wake, events) = mpsc::channel(1);
@@ -284,13 +284,16 @@ impl Job {
         } else {
             agent.with_interactions(present)
         };
-        let submission = if next {
-            Submission::QueueHead
-        } else if let Some(media) = request.attachment {
-            Submission::Attachments {
-                text: request.input,
-                attachments: media.0.into_iter().map(|item| item.snapshot).collect(),
+        let submission = if let Some(media) = request.attachment {
+            let text = request.input;
+            let attachments = media.0.into_iter().map(|item| item.snapshot).collect();
+            if next {
+                Submission::QueuedAttachments { text, attachments }
+            } else {
+                Submission::Attachments { text, attachments }
             }
+        } else if next {
+            Submission::QueueHead
         } else {
             Submission::Text(request.input)
         };

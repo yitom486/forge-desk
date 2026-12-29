@@ -118,6 +118,7 @@ pub(super) fn serve(
     db: PathBuf,
     path: Option<PathBuf>,
     resume: Option<String>,
+    fallback: Option<String>,
     mut requests: Requests,
     cx: &mut App,
 ) {
@@ -128,15 +129,8 @@ pub(super) fn serve(
     };
     let mut opening = Vec::new();
     if layout.is_empty() {
-        let path = path.or_else(|| {
-            let prefs = cx.global::<crate::Preferences>();
-            prefs
-                .remember
-                .then(|| prefs.recent.first().cloned())
-                .flatten()
-                .filter(|p| p.is_dir())
-        });
-        opening.push(open_desk(db.clone(), path, resume, None, cx));
+        let path = path.or_else(|| cx.global::<crate::Preferences>().startup_root().cloned());
+        opening.push(open_desk(db.clone(), path, resume.or(fallback), None, cx));
     } else {
         // The last focused window is stored first and should open on top.
         while let Some((root, topic, bounds)) = layout.pop() {
@@ -147,6 +141,8 @@ pub(super) fn serve(
         for job in opening {
             job.await?;
         }
+        #[cfg(all(desk_updates, windows))]
+        crate::updates::install::signal_ready();
         while let Some(root) = requests.recv().await {
             let opening = cx.update(|cx| {
                 if activate(root.as_deref(), cx) {
@@ -241,6 +237,88 @@ mod tests {
 
     #[cfg(feature = "ui-tests")]
     #[gpui_kit::test]
+    fn welcome_recovers_legacy_opt_out_only_on_click(cx: &mut gpui_kit::TestAppContext) {
+        use crate::{Library, Preferences, view};
+        use gpui_kit::{AppContext, test::TestWindowExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let db = root.join("sessions.sqlite");
+        let mut ledger = turnforge::Harness::open(&db).unwrap();
+        let topic = crate::store::fresh_id();
+        let key = crate::store::Workspace::open(&root).unwrap().key(&topic);
+        ledger
+            .enqueue(&key, "agent", "queued", "do not send")
+            .unwrap();
+        let mut p = Preferences::load(&db);
+        p.remember = false;
+        p.save(&db);
+        let prefs = Preferences::startup(&db, &ledger);
+        assert!(prefs.recent.is_empty());
+        let (_tx, rx) = tokio::sync::mpsc::channel(8);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Library::load(&db));
+            cx.set_global(prefs);
+            cx.set_global(view::Tasks::default());
+            super::serve(db.clone(), None, None, None, rx, cx);
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|cx| view::windows::<crate::Desk>(cx).next().unwrap().0);
+        cx.update_window(handle, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("recover-workspaces", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            Preferences::startup(&db, &ledger).startup_root(),
+            Some(&root)
+        );
+        assert!(ledger.queued_text(&key, "queued").unwrap().is_some());
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
+    fn recovered_startup_shows_previous_topic_without_dispatch(cx: &mut gpui_kit::TestAppContext) {
+        use crate::{Desk, Library, Preferences, view};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let db = root.join("sessions.sqlite");
+        let mut ledger = turnforge::Harness::open(&db).unwrap();
+        let topic = crate::store::fresh_id();
+        let key = crate::store::Workspace::open(&root).unwrap().key(&topic);
+        ledger
+            .enqueue(&key, "agent", "queued", "do not send")
+            .unwrap();
+        let prefs = Preferences::startup(&db, &ledger);
+        let positions = view::Positions::load(&db);
+        let library = Library::load(&db);
+        let fallback = crate::startup_topic(&db, &prefs, &positions, &library);
+        assert_eq!(fallback, Some(topic.clone()));
+        let (_tx, rx) = tokio::sync::mpsc::channel(8);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(library);
+            cx.set_global(positions);
+            cx.set_global(prefs);
+            cx.set_global(view::Tasks::default());
+            super::serve(db, None, None, fallback, rx, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let (_, desk) = view::windows::<Desk>(cx).next().unwrap();
+            let s = desk.read(cx);
+            assert_eq!(s.workspace.as_ref().unwrap().root, root);
+            assert_eq!(s.selected, topic);
+            assert_eq!(s.data.queued, ["queued"]);
+            assert!(s.job.is_none());
+            assert!(!s.agent_write);
+        });
+        assert!(ledger.queued_text(&key, "queued").unwrap().is_some());
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
     fn launches_reuse_desks_and_keep_the_open_conversation(cx: &mut gpui_kit::TestAppContext) {
         use crate::{Desk, Library, Preferences, view};
         let tmp = tempfile::tempdir().unwrap();
@@ -254,7 +332,7 @@ mod tests {
             cx.set_global(Library::load(&db));
             cx.set_global(Preferences::load(&db));
             cx.set_global(view::Tasks::default());
-            super::serve(db, Some(first.clone()), None, rx, cx);
+            super::serve(db, Some(first.clone()), None, None, rx, cx);
         });
         cx.run_until_parked();
         let (original, topic) = cx.update(|cx| {

@@ -544,7 +544,7 @@ impl SessionCache {
         })
     }
 
-    #[cfg(any(feature = "dev-reload", all(windows, target_arch = "x86_64")))]
+    #[cfg(any(feature = "dev-reload", desk_updates))]
     pub(crate) fn any_busy(&self) -> bool {
         self.entries.values().any(ParkedSession::is_pinned)
     }

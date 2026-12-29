@@ -1,10 +1,14 @@
 //! Automatic silent check & download -> user-confirmed restart. Only the last
 //! short rename/launch transaction runs on the UI thread after a fresh idle check.
 mod feed;
-mod install;
+#[cfg(any(windows, test))]
+pub(crate) mod install;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
 use crate::{Preferences, restart};
 use gpui_kit::*;
-use std::{process::Command, time::Duration};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(3);
 const RECHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
@@ -16,12 +20,18 @@ pub(crate) enum State {
     Checking,
     Current,
     Available(Box<feed::Release>),
-    Downloading,
+    Downloading(String),
     Ready {
         staged: feed::Staged,
-        blocked: bool,
+        blocked: Option<String>,
+        schedule: Option<Uuid>,
     },
     Verifying,
+    #[cfg(target_os = "linux")]
+    Installed {
+        version: String,
+        reason: &'static str,
+    },
     Failed(String),
     Disabled,
 }
@@ -32,14 +42,56 @@ pub(crate) enum Action {
     Check,
     Download,
     Restart,
+    Schedule,
+    CancelSchedule,
 }
 
 impl State {
-    pub(crate) fn ready_version(&self) -> Option<(&str, bool)> {
+    pub(crate) fn version(&self) -> Option<&str> {
         match self {
-            Self::Ready { staged, blocked } => Some((&staged.version, *blocked)),
+            Self::Ready { staged, .. } => Some(&staged.version),
+            Self::Available(release) => Some(&release.version),
+            #[cfg(target_os = "linux")]
+            Self::Installed { version: v, .. } => Some(v),
             _ => None,
         }
+    }
+
+    pub(crate) fn schedule_button(&self) -> Option<(Action, &'static str)> {
+        match self {
+            Self::Ready { schedule: None, .. } => Some((Action::Schedule, "空闲后更新")),
+            Self::Ready {
+                schedule: Some(_), ..
+            } => Some((Action::CancelSchedule, "取消预约")),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sidebar(&self) -> Option<(String, Option<Action>, String)> {
+        let (status, action) = self.label();
+        let title = match self {
+            Self::Ready {
+                schedule: Some(_), ..
+            } => "已预约 · 取消更新预约".into(),
+            Self::Ready {
+                staged, blocked, ..
+            } => format!(
+                "{} {}",
+                if blocked.is_some() {
+                    "待更新"
+                } else {
+                    "更新至"
+                },
+                staged.version
+            ),
+            Self::Downloading(_) | Self::Verifying => status.clone(),
+            Self::Available(r) => format!("下载 {}", r.version),
+            #[cfg(target_os = "linux")]
+            Self::Installed { version: v, .. } => format!("重启至 {v}"),
+            Self::Failed(_) => "更新失败 · 重试".into(),
+            _ => return None,
+        };
+        Some((title, action.map(|a| a.0), status))
     }
 
     pub(crate) fn label(&self) -> (String, Option<(Action, &'static str)>) {
@@ -61,46 +113,49 @@ impl State {
                 format!("发现新版本 {}", release.version),
                 Some((Action::Download, "下载更新")),
             ),
-            Self::Downloading => ("正在下载并校验…".into(), None),
-            Self::Ready { staged, blocked } => (
-                if *blocked {
-                    "请保存编辑、结束任务并关闭其他窗口".into()
+            Self::Downloading(progress) => (progress.clone(), None),
+            Self::Ready {
+                staged,
+                blocked,
+                schedule,
+            } => {
+                let scheduled = schedule.is_some();
+                let label = if scheduled {
+                    "已预约更新"
+                } else if staged.incremental {
+                    "增量已就绪"
                 } else {
-                    format!(
-                        "{} 已就绪 · {}",
-                        staged.version,
-                        if staged.incremental {
-                            "增量更新"
-                        } else {
-                            "完整更新"
-                        }
-                    )
-                },
-                Some((Action::Restart, "重启并更新")),
+                    "完整包已就绪"
+                };
+                let mut status = format!("{} · {label}", staged.version);
+                if let Some(reason) = blocked {
+                    status.push_str(" · ");
+                    status.push_str(reason);
+                }
+                (
+                    status,
+                    Some(if scheduled {
+                        (Action::CancelSchedule, "取消预约")
+                    } else {
+                        (Action::Restart, "重启并更新")
+                    }),
+                )
+            }
+            Self::Verifying => (
+                if cfg!(windows) {
+                    "正在核对程序文件…"
+                } else {
+                    "正在校验安装包，请在系统中授权安装…"
+                }
+                .into(),
+                None,
             ),
-            Self::Verifying => ("正在核对程序文件…".into(), None),
+            #[cfg(target_os = "linux")]
+            Self::Installed { version: v, reason } => (
+                format!("{v} 已安装 · {reason}"),
+                Some((Action::Restart, "重启应用")),
+            ),
             Self::Failed(reason) => (reason.clone(), check),
-        }
-    }
-}
-
-fn cleanup_previous_backups() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let Some(dir) = exe.parent() else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(text) = name.to_str() else {
-            continue;
-        };
-        if text.starts_with("forge-desk.previous-") && text.ends_with(".exe") {
-            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -111,8 +166,7 @@ pub(crate) fn init(cx: &mut App, watching: bool) {
         return;
     }
     cx.set_global(State::Idle);
-    cx.background_spawn(async { cleanup_previous_backups() })
-        .detach();
+
     cx.spawn(async |cx| {
         cx.background_executor().timer(STARTUP_CHECK_DELAY).await;
         loop {
@@ -123,7 +177,7 @@ pub(crate) fn init(cx: &mut App, watching: bool) {
                         State::Idle | State::Current | State::Failed(_)
                     )
                 {
-                    check_and_stage(cx, true);
+                    check_and_stage(cx);
                 }
             });
             cx.background_executor().timer(RECHECK_INTERVAL).await;
@@ -132,138 +186,266 @@ pub(crate) fn init(cx: &mut App, watching: bool) {
     .detach();
 }
 
-fn check_and_stage(cx: &mut App, silent: bool) {
+fn check_and_stage(cx: &mut App) {
     cx.set_global(State::Checking);
-    cx.spawn(async move |cx| {
+    cx.spawn(async |cx| {
         let found = cx.background_spawn(async { feed::check() }).await;
-        match found {
-            Ok(Some(release)) => {
-                let auto_download =
-                    cx.update(|cx| !cx.global::<Preferences>().disable_auto_updates);
-                if auto_download {
-                    cx.update(|cx| cx.set_global(State::Downloading));
-                    let staged = cx
-                        .background_spawn(async move { feed::download(release) })
-                        .await;
-                    let next = match staged {
-                        Ok(staged) => State::Ready {
-                            staged,
-                            blocked: false,
-                        },
-                        Err(_) if silent => State::Idle,
-                        Err(e) => State::Failed(e.to_string()),
-                    };
-                    cx.update(|cx| cx.set_global(next));
-                } else {
-                    cx.update(|cx| cx.set_global(State::Available(Box::new(release))));
-                }
+        cx.update(|cx| match found {
+            Ok(Some(release)) if !cx.global::<Preferences>().disable_auto_updates => {
+                download(release, cx)
             }
-            Ok(None) => {
-                cx.update(|cx| cx.set_global(State::Current));
+            Ok(Some(release)) => cx.set_global(State::Available(Box::new(release))),
+            Ok(None) => cx.set_global(State::Current),
+            Err(e) => cx.set_global(State::Failed(e.to_string())),
+        });
+    })
+    .detach();
+}
+
+fn progress_label(n: u64, total: u64, attempt: u8, delta: bool, time: Duration) -> String {
+    let kind = if delta { "增量" } else { "完整包" };
+    let mut text = format!("{kind} {}%", 100 * n / total.max(1));
+    if attempt > 1 {
+        text.push_str(&format!(" · 第 {attempt} 次尝试"));
+    }
+    if n >= total {
+        text.push_str(" · 校验中");
+    } else if n > 0 && time.as_millis() >= 200 {
+        let speed = n as f64 / time.as_secs_f64();
+        let eta = ((total - n) as f64 / speed).ceil() as u64;
+        text.push_str(&format!(" · {:.1} MiB/s · 约 {eta}s", speed / 1048576.));
+    }
+    text
+}
+
+fn download(release: feed::Release, cx: &mut App) {
+    cx.set_global(State::Downloading(format!("正在下载 {}…", release.version)));
+    let (send, mut events) = tokio::sync::watch::channel(String::new());
+    let task = cx.background_spawn(async move {
+        let mut start = Instant::now();
+        let mut last = start;
+        feed::download(release, |n, total, attempt, delta| {
+            if n == 0 {
+                start = Instant::now();
             }
-            Err(_) if silent => {
-                cx.update(|cx| cx.set_global(State::Idle));
+            if n == 0 || n == total || last.elapsed() >= Duration::from_millis(350) {
+                last = Instant::now();
+                send.send_replace(progress_label(n, total, attempt, delta, start.elapsed()));
             }
-            Err(e) => {
-                cx.update(|cx| cx.set_global(State::Failed(e.to_string())));
-            }
+        })
+    });
+    cx.spawn(async move |cx| {
+        while events.changed().await.is_ok() {
+            let text = events.borrow_and_update().clone();
+            cx.update(|cx| cx.set_global(State::Downloading(text)));
         }
+        let result = task.await;
+        cx.update(|cx| {
+            cx.set_global(match result {
+                Ok(staged) => State::Ready {
+                    staged,
+                    blocked: None,
+                    schedule: None,
+                },
+                Err(e) => State::Failed(e.to_string()),
+            })
+        });
     })
     .detach();
 }
 
 pub(crate) fn run(action: Action, cx: &mut App) {
-    // The settings callback is linked even when init disables updates.
-    // Keep the download and install code unreachable in builds without a feed.
     if !feed::CONFIGURED {
         return;
     }
     let state = cx.global::<State>();
-    if state.label().1.map(|a| a.0) != Some(action) {
+    if state.label().1.map(|a| a.0) != Some(action)
+        && state.schedule_button().map(|a| a.0) != Some(action)
+    {
         return;
     }
     match action {
-        Action::Check => check_and_stage(cx, false),
+        Action::Check => check_and_stage(cx),
         Action::Download => {
-            let State::Available(release) = state else {
-                return;
-            };
-            let release = release.clone();
-            cx.set_global(State::Downloading);
-            cx.spawn(async move |cx| {
-                let next = match cx
-                    .background_spawn(async move { feed::download(*release) })
-                    .await
-                {
-                    Ok(staged) => State::Ready {
-                        staged,
-                        blocked: false,
-                    },
-                    Err(e) => State::Failed(e.to_string()),
-                };
-                cx.update(|cx| cx.set_global(next));
-            })
-            .detach();
+            if let State::Available(release) = state {
+                download(*release.clone(), cx);
+            }
         }
-        Action::Restart => {
-            // Release the current window/entity borrow before inspecting all windows.
-            cx.defer(|cx| {
-                if !matches!(cx.global::<State>(), State::Ready { .. }) {
-                    return;
+        Action::Restart => cx.defer(|cx| {
+            try_restart(None, cx);
+        }),
+        Action::CancelSchedule | Action::Schedule => {
+            let id = (action == Action::Schedule).then(Uuid::new_v4);
+            cx.update_global::<State, _>(|state, _| {
+                if let State::Ready {
+                    schedule, blocked, ..
+                } = state
+                {
+                    *schedule = id;
+                    *blocked = None;
                 }
-                if restart::idle(cx, true).is_none() {
-                    cx.update_global::<State, _>(|s, _| {
-                        if let State::Ready { blocked, .. } = s {
-                            *blocked = true;
-                        }
-                    });
-                    return;
-                }
-                let State::Ready { staged, .. } =
-                    cx.update_global::<State, _>(|s, _| std::mem::replace(s, State::Verifying))
-                else {
-                    return;
-                };
+            });
+            if let Some(token) = id {
                 cx.spawn(async move |cx| {
-                    let prepared = cx
-                        .background_spawn(async move {
-                            let exe = std::env::current_exe()?;
-                            install::prepare(staged, &exe).map(|p| (exe, p))
-                        })
-                        .await;
-                    cx.update(|cx| {
-                        let result = prepared.and_then(|(exe, prepared)| {
-                            let resume = restart::idle(cx, true)
-                                .ok_or_else(|| anyhow::anyhow!("窗口状态已更改，已取消重启"))?;
-                            prepared.install(&exe, |path| {
-                                let mut cmd = Command::new(path);
-                                cmd.arg("--after-update");
-                                if let Some((root, topic)) = resume.0 {
-                                    cmd.arg(root).arg(topic);
-                                }
-                                cmd.spawn().map(|_| ())
-                            })
-                        });
-                        match result {
-                            Ok(()) => cx.quit(),
-                            Err(e) => cx.set_global(State::Failed(e.to_string())),
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(3)).await;
+                        if !cx.update(|cx| try_restart(Some(token), cx)) {
+                            break;
                         }
-                    });
+                    }
                 })
                 .detach();
-            });
+            }
         }
     }
+}
+
+// Return true only while the exact same user-requested schedule is waiting.
+fn try_restart(token: Option<Uuid>, cx: &mut App) -> bool {
+    match cx.global::<State>() {
+        State::Ready { schedule, .. } if *schedule == token => {}
+        #[cfg(target_os = "linux")]
+        State::Installed { .. } if token.is_none() => {
+            match restart::check(cx, true) {
+                Ok(resume) => match linux::restart(resume) {
+                    Ok(()) => cx.quit(),
+                    Err(e) => cx.set_global(State::Failed(e.to_string())),
+                },
+                Err(reason) => cx.set_global(State::Installed {
+                    version: cx.global::<State>().version().unwrap().to_owned(),
+                    reason,
+                }),
+            }
+            return false;
+        }
+        _ => return false,
+    }
+    if let Err(reason) = restart::check(cx, true) {
+        if matches!(cx.global::<State>(),State::Ready{blocked,..} if blocked.as_deref()!=Some(reason))
+        {
+            cx.update_global::<State, _>(|s, _| {
+                if let State::Ready { blocked, .. } = s {
+                    *blocked = Some(reason.to_owned());
+                }
+            });
+        }
+        return token.is_some();
+    }
+    let State::Ready { staged, .. } =
+        cx.update_global::<State, _>(|s, _| std::mem::replace(s, State::Verifying))
+    else {
+        return false;
+    };
+    cx.spawn(async move |cx| {
+        #[cfg(target_os = "linux")]
+        {
+            let (result, staged) = cx
+                .background_spawn(async move { (linux::install(&staged), staged) })
+                .await;
+            cx.update(|cx| match result {
+                Err(e) => cx.set_global(State::Failed(e.to_string())),
+                Ok(linux::Outcome::Cancelled) => cx.set_global(State::Ready {
+                    staged,
+                    blocked: Some("已取消授权，可重新安装".into()),
+                    schedule: None,
+                }),
+                Ok(linux::Outcome::Installed) => match restart::check(cx, true) {
+                    Ok(resume) => match linux::restart(resume) {
+                        Ok(()) => cx.quit(),
+                        Err(e) => cx.set_global(State::Failed(e.to_string())),
+                    },
+                    Err(reason) => cx.set_global(State::Installed {
+                        version: staged.version,
+                        reason,
+                    }),
+                },
+            });
+        }
+        #[cfg(windows)]
+        {
+            let prepared = cx
+                .background_spawn(async move {
+                    let exe = std::env::current_exe()?;
+                    install::prepare(staged, &exe).map(|p| (exe, p))
+                })
+                .await;
+            cx.update(|cx| {
+                let result = prepared.and_then(|(exe, prepared)| {
+                    let resume = restart::check(cx, true).map_err(anyhow::Error::msg)?;
+                    prepared.launch(&exe, resume)
+                });
+                match result {
+                    Ok(()) => cx.quit(),
+                    Err(e) => cx.set_global(State::Failed(e.to_string())),
+                }
+            });
+        }
+    })
+    .detach();
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Action, State};
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
+    fn scheduled_restart_stays_blocked_and_cancellation_invalidates_timer(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::BorrowAppContext;
+        let token = uuid::Uuid::new_v4();
+        cx.update(|cx| {
+            let staged = super::feed::Staged {
+                version: "99.0.0".into(),
+                incremental: false,
+                path: tempfile::NamedTempFile::new().unwrap().into_temp_path(),
+                base: String::new(),
+                expected: String::new(),
+                expires: u64::MAX,
+                #[cfg(target_os = "linux")]
+                proof: Vec::new(),
+            };
+            cx.set_global(State::Ready {
+                staged,
+                blocked: None,
+                schedule: Some(token),
+            });
+            assert!(super::try_restart(Some(token), cx));
+            assert_eq!(
+                cx.global::<State>().label().1.unwrap().0,
+                Action::CancelSchedule
+            );
+            assert!(matches!(
+                cx.global::<State>(),
+                State::Ready {
+                    blocked: Some(_),
+                    ..
+                }
+            ));
+            cx.update_global::<State, _>(|state, _| {
+                if let State::Ready { schedule, .. } = state {
+                    *schedule = None;
+                }
+            });
+            assert!(!super::try_restart(Some(token), cx));
+            assert_eq!(cx.global::<State>().label().1.unwrap().0, Action::Restart);
+        });
+    }
+
+    #[test]
+    fn progress_includes_stage_and_estimate() {
+        use std::time::Duration;
+        let label = super::progress_label(1048576, 4194304, 2, false, Duration::from_secs(1));
+        assert!(label.contains("25%") && label.contains("1.0 MiB/s") && label.contains("约 3s"));
+        assert!(super::progress_label(32, 32, 1, true, Duration::ZERO).contains("校验中"));
+    }
+
     #[test]
     fn busy_or_disabled_states_decline_repeated_actions() {
         for state in [
             State::Checking,
-            State::Downloading,
+            State::Downloading(String::new()),
             State::Verifying,
             State::Disabled,
         ] {

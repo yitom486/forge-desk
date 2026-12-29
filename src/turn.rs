@@ -443,6 +443,10 @@ impl Desk {
     }
 
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.queue.in_editor() {
+            self.save_queue_edit(window, cx);
+            return;
+        }
         if self.agents.draft_options.loading() {
             return;
         }
@@ -574,7 +578,7 @@ impl Desk {
             launch.auto = self.auto_once(cx);
             launch.selection = self.agents.choices.clone();
         }
-        if queued.is_none() {
+        if queued.is_none() || attachment.is_some() {
             request.attachment = attachment;
             if let Some(media) = &request.attachment {
                 cx.update_default_global::<crate::media_cache::Thumbnails, _>(|thumbs, _| {

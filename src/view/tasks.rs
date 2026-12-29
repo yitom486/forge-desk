@@ -234,7 +234,7 @@ impl Tasks {
         self.remote.sort_by_key(|r| r.meta.id);
     }
 
-    #[cfg(any(feature = "dev-reload", all(windows, target_arch = "x86_64")))]
+    #[cfg(any(feature = "dev-reload", desk_updates))]
     pub(crate) fn any_running(&self) -> bool {
         !self.running.is_empty()
     }

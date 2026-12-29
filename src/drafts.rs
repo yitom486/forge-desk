@@ -14,7 +14,7 @@ pub struct Row<'a> {
 }
 
 impl Drafts {
-    #[cfg(any(feature = "dev-reload", all(windows, target_arch = "x86_64")))]
+    #[cfg(any(feature = "dev-reload", desk_updates))]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

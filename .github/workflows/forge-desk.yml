@@ -45,6 +45,7 @@ jobs:
     outputs:
       run_verify: ${{ steps.scope.outputs.run_verify }}
       run_release: ${{ steps.scope.outputs.run_release }}
+      run_feed: ${{ steps.scope.outputs.run_feed }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,6 +58,7 @@ jobs:
           set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "run_verify=true" >> "$GITHUB_OUTPUT"
+            echo "run_feed=true" >> "$GITHUB_OUTPUT"
             echo "run_release=${{ inputs.include_release }}" >> "$GITHUB_OUTPUT"
             echo "Manual dispatch -> run_verify=true, run_release=${{ inputs.include_release }}"
             exit 0
@@ -95,6 +97,10 @@ jobs:
             fi
           fi
 
+          if [ -z "$CHANGED" ] || grep -qE '^(src/(updates(/|\.rs$)|restart\.rs$)|scripts/(test|build)-update\.py$|\.github/workflows/(release|forge-desk)\.yml$)' <<< "$CHANGED"; then
+            RUN_VERIFY=true
+            echo "run_feed=true" >> "$GITHUB_OUTPUT"
+          fi
           echo "run_verify=${RUN_VERIFY}" >> "$GITHUB_OUTPUT"
           echo "run_release=${RUN_RELEASE}" >> "$GITHUB_OUTPUT"
           echo "Planned scope -> run_verify=${RUN_VERIFY}, run_release=${RUN_RELEASE}"
@@ -153,6 +159,10 @@ jobs:
         env:
           FORGEDESK_TEST_CODEX: ${{ github.workspace }}/target/test-peer/bin/codex-test-server${{ runner.os == 'Windows' && '.exe' || '' }}
         run: cargo test --locked --features ui-tests,dev-reload -- --include-ignored --test-threads=1
+      - name: Verify signed Debian feed via loopback HTTPS
+        if: runner.os == 'Linux' && needs.plan.outputs.run_feed == 'true'
+        timeout-minutes: 5
+        run: python3 scripts/test-update.py --linux-fixture
       - name: Test the desktop adapter without model credentials (macOS with hang sampler)
         if: runner.os == 'macOS'
         timeout-minutes: 10

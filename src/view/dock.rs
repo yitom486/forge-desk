@@ -47,7 +47,7 @@ pub(crate) struct Dock {
 }
 
 impl Dock {
-    #[cfg(any(feature = "dev-reload", all(windows, target_arch = "x86_64")))]
+    #[cfg(any(feature = "dev-reload", desk_updates))]
     pub(crate) fn any_running(&self, cx: &App) -> bool {
         self.terminals.values().any(|t| t.running(cx))
     }

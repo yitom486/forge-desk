@@ -23,14 +23,14 @@ use preferences::Preferences;
 mod profiles;
 mod project_env;
 mod report;
-#[cfg(any(feature = "dev-reload", all(windows, target_arch = "x86_64")))]
+#[cfg(any(feature = "dev-reload", desk_updates))]
 mod restart;
 mod shell;
 mod store;
 #[cfg(test)]
 mod tests;
 mod turn;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(desk_updates)]
 mod updates;
 mod view;
 mod worker;
@@ -204,7 +204,7 @@ impl Desk {
             cx.notify();
         })
         .detach();
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(desk_updates)]
         cx.observe_global::<updates::State>(|s, cx| {
             s.notify_sidebar(cx);
             cx.notify();
@@ -280,7 +280,7 @@ impl Desk {
                     && s.transcript_visible()
                     && !w.has_active_dialog(cx)
                 {
-                    if secondary && s.job.is_some() {
+                    if secondary && s.job.is_some() && !s.queue.in_editor() {
                         if s.profile().is_some_and(|p| p.steer)
                             && s.job.as_ref().is_some_and(|j| j.steering.is_some())
                         {
@@ -823,6 +823,9 @@ impl Desk {
     }
 
     fn save_text(&mut self, text: String, cx: &mut App) {
+        if self.queue.in_editor() {
+            return;
+        }
         let Some(ws) = &self.workspace else { return };
         let Some(drafts) = &cx.global::<Library>().drafts else {
             return;
@@ -1484,6 +1487,16 @@ impl Desk {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(all(desk_updates, target_os = "linux"))]
+    if let Some(arg) = std::env::args_os().nth(1) {
+        if arg == "--install-signed-deb" {
+            return updates::linux::install_signed_deb();
+        }
+        if arg == "--update-health" {
+            print!("{}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+    }
     #[cfg(feature = "frame-profiler")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--measure-scroll")) {
         return scroll_bench::run();
@@ -1515,7 +1528,35 @@ fn main() -> anyhow::Result<()> {
     } else {
         instance::Launch::Normal
     };
-    run_desktop(db, path, resume, launch, watching)
+    run_desktop(db, path, resume, launch, watching)?;
+    #[cfg(all(desk_updates, windows))]
+    updates::install::finish_handoff()?;
+    Ok(())
+}
+
+fn startup_topic(
+    db: &Path,
+    prefs: &Preferences,
+    positions: &view::Positions,
+    library: &Library,
+) -> Option<String> {
+    prefs.startup_root().and_then(|root| {
+        let summaries = store::load_workspace_summaries(db, std::slice::from_ref(root));
+        let sessions = &summaries.get(root)?.sessions;
+        let visible = |id: &String| !library.archived(root, id);
+        positions
+            .last_topic(root)
+            .filter(|id| {
+                visible(id)
+                    && (sessions.iter().any(|(t, _)| t == *id)
+                        || library
+                            .labels(root)
+                            .and_then(|l| l.get(*id))
+                            .is_some_and(|l| l.created))
+            })
+            .or_else(|| sessions.iter().map(|(id, _)| id).find(|id| visible(id)))
+            .cloned()
+    })
 }
 
 fn run_desktop(
@@ -1525,18 +1566,26 @@ fn run_desktop(
     launch: instance::Launch,
     watching: bool,
 ) -> anyhow::Result<()> {
-    #[cfg(not(any(feature = "dev-reload", all(windows, target_arch = "x86_64"))))]
+    #[cfg(not(any(feature = "dev-reload", desk_updates)))]
     let _ = watching;
     let Some((_host, requests)) = instance::claim(&db, path.as_deref(), launch)? else {
         return Ok(());
     };
-    turnforge::Harness::open(&db)?;
+    let prefs = Preferences::startup(&db, &turnforge::Harness::open(&db)?);
+    let positions = view::Positions::load(&db);
+    let library = Library::load(&db);
+    let fallback = if path.is_none() && resume.is_none() {
+        startup_topic(&db, &prefs, &positions, &library)
+    } else {
+        None
+    };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             cx.set_app_identity("TurnForge.ForgeDesk", "ForgeDesk");
             gpui_kit::init(cx);
-            cx.set_global(Preferences::load(&db));
+            cx.set_global(prefs);
+            cx.set_global(positions);
             view::theme::install(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -1553,14 +1602,14 @@ fn run_desktop(
                 }
             })
             .detach();
-            cx.set_global(Library::load(&db));
+            cx.set_global(library);
             cx.set_global(background_host::BackgroundHost::default());
             cx.set_global(view::Tasks::default());
             view::Tasks::watch_detached(db.clone(), cx);
             cx.set_global(AgentPool::default());
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(desk_updates)]
             updates::init(cx, watching);
-            instance::serve(db, path, resume, requests, cx);
+            instance::serve(db, path, resume, fallback, requests, cx);
             #[cfg(feature = "dev-reload")]
             if watching {
                 dev::watch(cx);

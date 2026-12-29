@@ -33,6 +33,81 @@ diff --git a/src/adapters/sqlite/ledger.rs b/src/adapters/sqlite/ledger.rs
      }
 
      fn turn_parts(
+@@ -517,6 +531,74 @@
+ }
+
+ impl SqliteStore {
++    pub(crate) fn recent_workspaces(
++        &self,
++        principal: &str,
++        channel: Channel,
++        limit: u8,
++    ) -> Result<Vec<String>> {
++        let mut stmt = self.0.prepare(
++            "SELECT s.workspace FROM sessions s JOIN turns t ON t.session=s.id
++             WHERE s.principal=? AND s.channel=? AND t.phase IN ('done','queued','opening','sent')
++             GROUP BY s.workspace ORDER BY MAX(t.seq) DESC LIMIT ?",
++        )?;
++        Ok(stmt
++            .query_map(params![principal, channel.name(), limit], |row| row.get(0))?
++            .collect::<rusqlite::Result<_>>()?)
++    }
++
++    pub(crate) fn queued_receipt_tails(
++        &self,
++        principal: &str,
++        channel: Channel,
++        prefix: &str,
++    ) -> Result<Vec<String>> {
++        let mut stmt=self.0.prepare(
++            "SELECT substr(t.input,-1024) FROM turns t JOIN sessions s ON t.session=s.id
++             WHERE s.principal=?1 AND s.channel=?2 AND t.phase='queued' AND substr(t.request,1,length(?3))=?3")?;
++        Ok(stmt
++            .query_map(params![principal, channel.name(), prefix], |row| row.get(0))?
++            .collect::<rusqlite::Result<_>>()?)
++    }
++
++    pub(crate) fn queued_text(&self, key: &Key, request: &str) -> Result<Option<String>> {
++        let [workspace, principal, channel, name] = key.parts();
++        Ok(self
++            .0
++            .query_row(
++                "SELECT t.input FROM turns t JOIN sessions s ON t.session=s.id
++             WHERE s.workspace=? AND s.principal=? AND s.channel=? AND s.name=?
++             AND t.request=? AND t.phase='queued' AND t.images='[]'",
++                params![workspace, principal, channel, name, request],
++                |r| r.get(0),
++            )
++            .optional()?)
++    }
++
++    pub(crate) fn replace_queued_text(
++        &mut self,
++        key: &Key,
++        request: &str,
++        replacement: &str,
++        input: &str,
++    ) -> Result<()> {
++        let [workspace, principal, channel, name] = key.parts();
++        changed(self.0.execute(
++            "UPDATE turns SET request=?,input=? WHERE session=(
++             SELECT id FROM sessions WHERE workspace=? AND principal=? AND channel=? AND name=?)
++             AND request=? AND phase='queued' AND images='[]'",
++            params![
++                replacement,
++                input,
++                workspace,
++                principal,
++                channel,
++                name,
++                request
++            ],
++        )?)
++    }
++
+     fn claim_head(
+         &mut self,
+         key: &Key,
 diff --git a/src/application/mod.rs b/src/application/mod.rs
 --- a/src/application/mod.rs
 +++ b/src/application/mod.rs
@@ -50,6 +125,59 @@ diff --git a/src/application/mod.rs b/src/application/mod.rs
      /// Get structured history for the requested page. Legacy receipts have no entry.
      pub fn turn_parts(
          &self,
+@@ -301,6 +308,52 @@
+
+ #[cfg(feature = "sqlite")]
+ impl Harness<crate::SqliteStore> {
++    /// Most recently active workspace identities, without reading messages.
++    pub fn recent_workspaces(
++        &self,
++        principal: &str,
++        channel: Channel,
++        limit: u8,
++    ) -> Result<Vec<String>> {
++        validate(&[principal])?;
++        self.store.recent_workspaces(principal, channel, limit)
++    }
++
++    /// Receipt tails for callers retaining local payloads while a queue is pending.
++    pub fn queued_receipt_tails(
++        &self,
++        principal: &str,
++        channel: Channel,
++        prefix: &str,
++    ) -> Result<Vec<String>> {
++        validate(&[principal, prefix])?;
++        self.store.queued_receipt_tails(principal, channel, prefix)
++    }
++
++    /// Only a still-queued text request may be reopened by the desktop editor.
++    pub fn queued_text(&self, key: &Key, request: &str) -> Result<Option<String>> {
++        validate(&key.parts())?;
++        validate(&[request])?;
++        self.store.queued_text(key, request)
++    }
++
++    /// Keep FIFO position but rotate the request id to invalidate stale claims.
++    pub fn replace_queued_text(
++        &mut self,
++        key: &Key,
++        request: &str,
++        replacement: &str,
++        input: &str,
++    ) -> Result<()> {
++        validate(&key.parts())?;
++        validate(&[request, replacement])?;
++        if input.trim().is_empty() || request == replacement {
++            return Err(Error::Invalid);
++        }
++        self.store
++            .replace_queued_text(key, request, replacement, input)
++    }
++
+     #[cfg(feature = "native")]
+     pub(crate) fn idle_thread(&self, key: &Key, profile: &str) -> Result<String> {
+         self.store.idle_thread(key, profile)
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
@@ -76,6 +204,29 @@ diff --git a/src/native.rs b/src/native.rs
  #[cfg(feature = "chord")]
  pub(crate) mod progress;
  use crate::{
+@@ -364,6 +364,11 @@
+         text: String,
+         attachments: Vec<crate::Attachment>,
+     },
++    /// Supply verified local payloads for the expected queued receipt.
++    QueuedAttachments {
++        text: String,
++        attachments: Vec<crate::Attachment>,
++    },
+     /// Run only the expected request ID. Input comes exclusively from the store.
+     QueueHead,
+ }
+@@ -543,7 +548,9 @@
+         if !claim.images.is_empty() {
+             return Err(ClientError::InvalidBlock.into());
+         }
+-        if self.shared.media.is_none() {
++        if let Some(media) = &self.shared.media {
++            media.verify_receipt(&claim.input)?;
++        } else {
+             input::check_text(&claim.input)?;
+         }
+         if let Some(claimed) = &self.claim {
 diff --git a/src/native/connection.rs b/src/native/connection.rs
 --- a/src/native/connection.rs
 +++ b/src/native/connection.rs
@@ -420,6 +571,45 @@ diff --git a/src/native/history.rs b/src/native/history.rs
      #[test]
      fn paths_require_a_complete_in_scope_snapshot_and_last_update_wins() {
          let root = std::env::current_dir().unwrap();
+diff --git a/src/native/input.rs b/src/native/input.rs
+--- a/src/native/input.rs
++++ b/src/native/input.rs
+@@ -14,11 +14,13 @@
+ pub(crate) fn prepare(
+     submission: Submission,
+ ) -> Result<(Option<String>, Option<Media>), ClientError> {
++    let queued = matches!(submission, Submission::QueuedAttachments { .. });
+     let (mut text, attachments) = match submission {
+         Submission::QueueHead => return Ok((None, None)),
+         Submission::Text(text) => return Ok((Some(text), None)),
+         Submission::Media { text, attachment } => (text, vec![attachment]),
+-        Submission::Attachments { text, attachments } => (text, attachments),
++        Submission::Attachments { text, attachments }
++        | Submission::QueuedAttachments { text, attachments } => (text, attachments),
+     };
+     if text.trim().is_empty() {
+         return Err(ClientError::EmptyPrompt);
+@@ -62,7 +64,7 @@
+     check_budget(&blocks)?;
+     text.push_str(&marker);
+     Ok((
+-        Some(text),
++        (!queued).then_some(text),
+         Some(Media {
+             image,
+             audio,
+@@ -115,6 +117,11 @@
+         }
+         Ok(())
+     }
++    pub(super) fn verify_receipt(&self, receipt: &str) -> Result<(), ClientError> {
++        let blocks = self.take(receipt)?;
++        self.blocks.set(Some(blocks));
++        Ok(())
++    }
+     pub fn take(&self, receipt: &str) -> Result<Vec<ContentBlock>, ClientError> {
+         let blocks = self.blocks.take().ok_or(ClientError::InvalidBlock)?;
+         let Some(ContentBlock::Text(text)) = blocks.first() else {
 diff --git a/src/native/pool.rs b/src/native/pool.rs
 --- a/src/native/pool.rs
 +++ b/src/native/pool.rs

@@ -12,7 +12,7 @@ pub(crate) mod syntax;
 pub(crate) use agents::{Agents, Panel};
 pub(crate) use form::FormView;
 mod queue;
-pub(crate) use queue::{CachedMediaItem, Queue};
+pub(crate) use queue::{CachedMediaItem, Queue, persisted_pinned_hashes};
 mod mentions;
 pub(crate) use mentions::Mentions;
 mod panes;

@@ -7,16 +7,19 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
     io::{Read, Write},
-    path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
 
+#[cfg(any(windows, test))]
+use std::path::Path;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MANIFEST_LIMIT: u64 = 32 * 1024;
+#[cfg(windows)]
 const TARGET: &str = "windows-x64";
+#[cfg(target_os = "linux")]
+const TARGET: &str = "linux-x64";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub(super) fn channel() -> &'static str {
@@ -76,6 +79,9 @@ pub(crate) struct Release {
     exe: Object,
     full: Object,
     delta: Option<Delta>,
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    proof: Vec<u8>,
 }
 
 fn verify(data: &[u8], sig: &[u8], key: &[u8], current: &str) -> Result<Option<Release>> {
@@ -103,8 +109,17 @@ fn verify(data: &[u8], sig: &[u8], key: &[u8], current: &str) -> Result<Option<R
     release.exe.validate()?;
     release.full.validate()?;
     if let Some(delta) = &release.delta {
+        ensure!(
+            delta.base.len() == 64 && delta.base.bytes().all(|b| b.is_ascii_hexdigit()),
+            "增量基准无效"
+        );
         delta.patch.validate()?;
     }
+    #[cfg(target_os = "linux")]
+    let release = Release {
+        proof: [&(data.len() as u32).to_le_bytes()[..], data, sig].concat(),
+        ..release
+    };
     Ok(Some(release))
 }
 
@@ -193,34 +208,80 @@ impl Feed {
     }
 
     fn get(&self, name: &str, max: u64) -> Result<Vec<u8>> {
-        let response = self
-            .client
-            .get(self.root.join(name)?)
-            .send()
-            .context("无法连接更新源")?;
-        ensure!(
-            response.status() == reqwest::StatusCode::OK,
-            "更新源返回 {}",
-            response.status()
-        );
-        ensure!(
-            response.content_length().is_none_or(|n| n <= max),
-            "下载文件过大"
-        );
-        let mut bytes = Vec::new();
-        response
-            .take(max + 1)
-            .read_to_end(&mut bytes)
-            .context("下载中断")?;
-        ensure!(bytes.len() as u64 <= max, "下载文件超过限制");
-        Ok(bytes)
+        self.transfer(name, max, |_, _| {})
     }
+
+    fn transfer(&self, name: &str, max: u64, mut progress: impl FnMut(u64, u8)) -> Result<Vec<u8>> {
+        retry(|attempt| {
+            progress(0, attempt);
+            let response = self
+                .client
+                .get(self.root.join(name)?)
+                .send()
+                .context("无法连接更新源")?;
+            let status = response.status();
+            if status.is_server_error() || status.as_u16() == 429 || status.as_u16() == 408 {
+                return Err(Temporary(format!("更新源返回 {status}")).into());
+            }
+            ensure!(
+                response.status() == reqwest::StatusCode::OK,
+                "更新源返回 {}",
+                response.status()
+            );
+            ensure!(
+                response.content_length().is_none_or(|n| n <= max),
+                "下载文件过大"
+            );
+            let mut read = response.take(max + 1);
+            let mut bytes = Vec::new();
+            let mut buf = [0; 64 * 1024];
+            loop {
+                let n = read
+                    .read(&mut buf)
+                    .map_err(|_| Temporary("下载中断".into()))?;
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                ensure!(bytes.len() as u64 <= max, "下载文件超过限制");
+                progress(bytes.len() as u64, attempt);
+            }
+            Ok(bytes)
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Temporary(String);
+impl std::fmt::Display for Temporary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Temporary {}
+
+fn retry<T>(mut request: impl FnMut(u8) -> Result<T>) -> Result<T> {
+    for attempt in 1..=3 {
+        match request(attempt) {
+            Err(e)
+                if attempt < 3
+                    && (e.is::<Temporary>()
+                        || e.downcast_ref::<reqwest::Error>()
+                            .is_some_and(|err| err.is_timeout() || err.is_connect())) =>
+            {
+                #[cfg(not(test))]
+                std::thread::sleep(Duration::from_secs(u64::from(attempt)));
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
 }
 
 pub(super) fn check() -> Result<Option<Release>> {
     let feed = Feed::open()?;
-    let data = feed.get("windows-x64.json", MANIFEST_LIMIT)?;
-    let sig = feed.get("windows-x64.sig", 64)?;
+    let data = feed.get(&format!("{TARGET}.json"), MANIFEST_LIMIT)?;
+    let sig = feed.get(&format!("{TARGET}.sig"), 64)?;
     verify(&data, &sig, &feed.key, VERSION)
 }
 
@@ -228,18 +289,77 @@ pub(crate) struct Staged {
     pub(super) version: String,
     pub(super) incremental: bool,
     pub(super) path: tempfile::TempPath,
+    #[cfg(any(windows, test))]
     pub(super) base: String,
+    #[cfg(target_os = "linux")]
+    pub(super) proof: Vec<u8>,
     pub(super) expected: String,
     pub(super) expires: u64,
 }
 
-pub(super) fn download(release: Release) -> Result<Staged> {
+pub(super) fn download(
+    release: Release,
+    mut progress: impl FnMut(u64, u64, u8, bool),
+) -> Result<Staged> {
     let feed = Feed::open()?;
-    stage(&release, &std::env::current_exe()?, |object| {
-        feed.get(&format!("{}.zst", object.sha256), object.size)
+    #[cfg(windows)]
+    return stage(&release, &std::env::current_exe()?, |object| {
+        feed.transfer(&format!("{}.zst", object.sha256), object.size, |n, i| {
+            progress(n, object.size, i, object.sha256 != release.full.sha256)
+        })
+    });
+    #[cfg(target_os = "linux")]
+    {
+        let name = format!("forge-desk_{}_amd64.deb", release.version);
+        let bytes = feed.transfer(&name, release.full.size, |n, i| {
+            progress(n, release.full.size, i, false)
+        })?;
+        stage_deb(release, &bytes)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn stage_deb(release: Release, bytes: &[u8]) -> Result<Staged> {
+    release.full.check(bytes)?;
+    ensure!(bytes.starts_with(b"!<arch>\n"), "更新包格式无效");
+    let mut file = tempfile::Builder::new()
+        .prefix("forgedesk-")
+        .suffix(".deb")
+        .tempfile()?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    Ok(Staged {
+        version: release.version,
+        incremental: false,
+        path: file.into_temp_path(),
+        #[cfg(test)]
+        base: String::new(),
+        proof: release.proof,
+        expected: release.exe.sha256,
+        expires: release.expires,
     })
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn receive_deb(mut input: impl Read, mut file: impl Write, key: &[u8]) -> Result<()> {
+    let mut length = [0; 4];
+    input.read_exact(&mut length)?;
+    let size = u32::from_le_bytes(length);
+    ensure!(u64::from(size) <= MANIFEST_LIMIT, "发布信息过大");
+    let mut data = vec![0; size as usize];
+    input.read_exact(&mut data)?;
+    let mut sig = [0; 64];
+    input.read_exact(&mut sig)?;
+    let release = verify(&data, &sig, key, VERSION)?.context("安装版本必须高于当前版本")?;
+    let mut payload = vec![0; release.full.size as usize];
+    input.read_exact(&mut payload)?;
+    release.full.check(&payload)?;
+    ensure!(payload.starts_with(b"!<arch>\n"), "更新包格式无效");
+    file.write_all(&payload)?;
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
 fn stage(
     release: &Release,
     exe: &Path,
@@ -250,7 +370,7 @@ fn stage(
         "发布信息已过期"
     );
     let mut original = Vec::new();
-    File::open(exe)?
+    std::fs::File::open(exe)?
         .take(MAX_BYTES + 1)
         .read_to_end(&mut original)?;
     ensure!(original.len() as u64 <= MAX_BYTES, "当前程序过大");
@@ -259,11 +379,27 @@ fn stage(
         .delta
         .as_ref()
         .filter(|d| d.base == base && d.patch.size < release.full.size);
-    let object = delta.map_or(&release.full, |d| &d.patch);
+    if let Some(delta) = delta
+        && let Ok(staged) = restore(release, exe, &base, Some(&original), &delta.patch, &mut get)
+    {
+        return Ok(staged);
+    }
+    restore(release, exe, &base, None, &release.full, &mut get)
+}
+
+#[cfg(any(windows, test))]
+fn restore(
+    release: &Release,
+    exe: &Path,
+    base: &str,
+    delta: Option<&[u8]>,
+    object: &Object,
+    get: &mut impl FnMut(&Object) -> Result<Vec<u8>>,
+) -> Result<Staged> {
     let bytes = get(object)?;
     object.check(&bytes)?;
-    let mut decoder = if delta.is_some() {
-        zstd::stream::read::Decoder::with_ref_prefix(&bytes[..], &original)?
+    let mut decoder = if let Some(original) = delta {
+        zstd::stream::read::Decoder::with_ref_prefix(&bytes[..], original)?
     } else {
         zstd::stream::read::Decoder::with_buffer(&bytes[..])?
     };
@@ -296,7 +432,9 @@ fn stage(
         path: file.into_temp_path(),
         version: release.version.clone(),
         incremental: delta.is_some(),
-        base,
+        base: base.to_owned(),
+        #[cfg(target_os = "linux")]
+        proof: Vec::new(),
         expected: release.exe.sha256.clone(),
         expires: release.expires,
     })

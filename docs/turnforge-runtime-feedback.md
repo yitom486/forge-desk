@@ -43,7 +43,10 @@ ForgeDesk 通过 TurnForge 的 `Agent::start_pooled` 复用会话连接，无连
 - `Agent::probe` 只握手。显式创建内置 ACP 会话或手动加载自定义配置时，`Agent::prepare_acp` 在连接池内打开未绑定会话，读取 `AcpControls`，不发送提示、不认领队列、不写入执行回执。首个前台请求仅在同一会话、配置指纹匹配且连接存活时复用。历史会话继续严格核对绑定的原生 ID。独立后台进程不共享连接池。
 - 新话题带 `~tf~` 标记，使用 `Scope::Account`。新内置 ACP 由 `Agent::builtin_acp` 接收目录 ID，自定义 ACP 走 `Agent::acp`。保留旧配置名和已安装的 Gemini、Claude ACP 兼容路径。不会自动将 Claude ACP 会话转给原生 Claude。
 - 可在 [agents.json](../README.md#自定义-acp-和-mcp) 的 `accounts` 中为每个配置填写稳定的账号与存储标识。默认假定每个 CLI 使用一个本机账号和存储。标识不能验证登录归属，用户切换账号时需更新配置并新建会话。旧库没有账户证明。
-- 只保留 Harness 的显式队列。入队和执行通过同一工厂取得 `Agent::profile`。指定队首由 TurnForge 核对。拒答、达到上限、无正文和异常会暂停后续队列。不自动换入口重发。
+- 启动时通过 SQLite `recent_workspaces` 按本地 topic 最新轮次找回项目，排除其他主体。保留已有的记忆偏好和主动清空的列表。旧配置可从欢迎页显式恢复。自动恢复跳过不可用目录和归档会话，不恢复本轮写入授权。
+- 桌面队列先执行 Harness 的 FIFO，再处理排在其后的本地附件任务。`queued_text` 只读取仍在排队的普通记录，`replace_queued_text` 按会话、旧请求 ID 和排队状态更新并更换请求 ID，保留原序号。旧请求不能再认领新内容。已开始执行或已结束的任务不可编辑。
+- 文字任务补图后，SQLite 仅保存文字和附件回执。带媒体的请求 ID 记录正文 UTF-8 字节数，普通正文中的回执样式不会触发读取图片。`Submission::QueuedAttachments` 在发送时核对队首、文字和全部附件回执。编辑本地附件队列使用临时文件替换，取消不会移除原任务。编辑后需手动继续。
+- 入队和执行通过同一工厂取得 `Agent::profile`。指定队首由 TurnForge 核对。拒答、达到上限、无正文和异常会暂停后续队列。不自动换入口重发。
 
 ## P1 · 按工具事件定位文件
 

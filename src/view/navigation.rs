@@ -255,7 +255,10 @@ impl Desk {
                     .gap_1()
                     .children(projects.into_iter().enumerate().map(|(i, path)| {
                         let active = ws.is_some_and(|ws| ws.root == path);
-                        let title = workspace_label(&path);
+                        let mut title = workspace_label(&path);
+                        if cx.global::<Preferences>().unavailable.contains(&path) {
+                            title.push_str(" · 目录不可用");
+                        }
                         let full = dunce::simplified(&path).display().to_string();
                         let target = path.clone();
                         let toggle_path = path.clone();
@@ -412,68 +415,44 @@ impl Desk {
                             })
                     })),
             )
-            .when_some(
+            .map(|sidebar| {
+                #[cfg(desk_updates)]
+                if let Some((title, action, tooltip)) = cx
+                    .try_global::<crate::updates::State>()
+                    .and_then(|state| state.sidebar())
                 {
-                    #[cfg(all(windows, target_arch = "x86_64"))]
-                    {
-                        cx.try_global::<crate::updates::State>()
-                            .and_then(|state| state.ready_version())
-                            .map(|(version, blocked)| (version.to_owned(), blocked))
-                    }
-                    #[cfg(not(all(windows, target_arch = "x86_64")))]
-                    {
-                        Option::<(String, bool)>::None
-                    }
-                },
-                |sidebar, (version, blocked)| {
-                    #[cfg(all(windows, target_arch = "x86_64"))]
-                    {
-                        let label = if blocked {
-                            format!("待更新 {version} · 请先完成当前任务")
-                        } else {
-                            format!("重启更新至 {version}")
-                        };
-                        let tooltip = if blocked {
-                            "请保存编辑、结束运行中任务并关闭其他窗口后点击重试"
-                        } else {
-                            "新版本已在后台下载并校验完成，点击立即重启更新"
-                        };
-                        sidebar.child(
-                            div()
-                                .flex_shrink_0()
-                                .border_t_1()
-                                .border_color(rgb(palette().border))
-                                .px_3()
-                                .py_1()
-                                .child(
-                                    Button::new("sidebar-update-ready")
-                                        .small()
-                                        .outline()
-                                        .w_full()
-                                        .icon(icon(I::ArrowUp, palette().accent, 14.))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(12.))
-                                                .text_color(rgb(palette().accent))
-                                                .child(label),
-                                        )
-                                        .tooltip(tooltip)
-                                        .on_click(|_, _, cx| {
-                                            crate::updates::run(crate::updates::Action::Restart, cx)
-                                        }),
-                                ),
-                        )
-                    }
-                    #[cfg(not(all(windows, target_arch = "x86_64")))]
-                    {
-                        let _ = (version, blocked);
-                        sidebar
-                    }
-                },
-            )
+                    return sidebar.child(
+                        div()
+                            .flex_shrink_0()
+                            .border_t_1()
+                            .border_color(rgb(palette().border))
+                            .px_3()
+                            .py_1()
+                            .child(
+                                Button::new("sidebar-update-ready")
+                                    .small()
+                                    .outline()
+                                    .w_full()
+                                    .icon(icon(I::ArrowUp, palette().accent, 14.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(palette().accent))
+                                            .child(title),
+                                    )
+                                    .tooltip(tooltip)
+                                    .disabled(action.is_none())
+                                    .when_some(action, |b, action| {
+                                        b.on_click(move |_, _, cx| crate::updates::run(action, cx))
+                                    }),
+                            ),
+                    );
+                }
+                sidebar
+            })
             .child(
                 h_flex()
                     .flex_shrink_0()
@@ -1033,6 +1012,17 @@ impl Desk {
                         .tooltip("打开受信任的本地目录")
                         .disabled(self.picking)
                         .on_click(cx.listener(|s, _, w, cx| s.choose(w, cx))),
+                )
+                .child(
+                    Button::new("recover-workspaces")
+                        .ghost()
+                        .label(if cx.global::<Preferences>().remember {
+                            "从会话历史找回工作区"
+                        } else {
+                            "找回并记住历史工作区"
+                        })
+                        .tooltip("从本机会话找回最近 8 个项目，启动时打开上次项目")
+                        .on_click(cx.listener(|s, _, _, cx| s.recover_workspaces(true, cx))),
                 )
             })
     }

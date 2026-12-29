@@ -22,6 +22,7 @@ impl Desk {
     /// Drafting stays unlocked during active turns, approvals, queue edits and cancellation.
     pub(super) fn composer_blocked(&self) -> bool {
         self.workspace.is_none()
+            || self.queue.editor_pending()
             || self.picking
             || self.data.pending
             || self.loading
@@ -58,6 +59,7 @@ impl Desk {
         let draft_blocked = self.composer_blocked();
         let blocked = self.submit_blocked();
         let has_queued = self.has_queued();
+        let editing = self.queue.in_editor();
         let can_steer = self.profile().is_some_and(|p| p.steer)
             && self.job.as_ref().is_some_and(|j| j.steering.is_some());
         let owner = cx.weak_entity();
@@ -76,7 +78,12 @@ impl Desk {
             .when_some(self.attachment.as_ref(), |el, m| {
                 el.child(self.attachment_row(m, cx))
             })
-            .when(has_queued, |el| el.child(self.queue_bar(cx)))
+             .when(editing, |el| el.child(h_flex().w_full().gap_2()
+                .child(div().flex_1().text_size(px(12.)).child(self.queue.editor_label()))
+                .child(Button::new("cancel-queue-edit").small().outline().label("撤销编辑")
+                    .disabled(self.picking || self.queue.editor_pending())
+                    .on_click(cx.listener(|s,_,w,cx|s.cancel_queue_edit(w,cx))))))
+            .when(has_queued && !editing, |el| el.child(self.queue_bar(cx)))
             .when(self.queue.interrupt.is_send(), |el| {
                 el.child(
                     h_flex()
@@ -275,7 +282,11 @@ impl Desk {
                                         .on_click(cx.listener(|s, _, w, cx| s.send_background(w, cx))),
                                 )
                             })
-                            .when(!busy, |el| {
+                            .when(editing, |el| el.child(Button::new("save-queue-edit").small().primary()
+                                .label("保存修改").tooltip("Enter 保存至原位置，队列仍暂停")
+                                .disabled(draft_blocked)
+                                .on_click(cx.listener(|s,_,w,cx|s.save_queue_edit(w,cx)))))
+                            .when(!busy && !editing, |el| {
                                 el.child(
                                     Button::new("send")
                                         .tooltip(if setup.is_some() {
@@ -301,7 +312,7 @@ impl Desk {
                                         .on_click(cx.listener(|s, _, w, cx| s.send(w, cx))),
                                 )
                             })
-                            .when(can_steer, |el| {
+                            .when(can_steer && !editing, |el| {
                                 el.child(
                                     Button::new("steer")
                                         .outline()
@@ -312,7 +323,7 @@ impl Desk {
                                         .on_click(cx.listener(|s, _, w, cx| s.steer(w, cx))),
                                 )
                             })
-                            .when(busy && !can_steer, |el| {
+                            .when(busy && !can_steer && !editing, |el| {
                                 el.child(
                                     Button::new("interrupt-send")
                                         .outline()
@@ -325,7 +336,7 @@ impl Desk {
                                         })),
                                 )
                             })
-                            .when(busy, |el| {
+                            .when(busy && !editing, |el| {
                                 el.child(
                                     Button::new("enqueue")
                                         .small()
