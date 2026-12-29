@@ -62,6 +62,8 @@ impl Desk {
         let lib = cx.global::<Library>();
         let prefs = cx.global::<Preferences>();
         let mut panel = v_flex()
+            .id("workspace-preferences")
+            .overflow_y_scroll()
             .w_full()
             .max_w(px(790.))
             .flex_1()
@@ -115,7 +117,7 @@ impl Desk {
             .id("recent")
             .overflow_y_scroll()
             .flex_1()
-            .min_h_0()
+            .min_h(px(56.))
             .gap_2();
         if prefs.recent.is_empty() {
             list = list.child(
@@ -391,24 +393,74 @@ impl Desk {
         #[cfg(desk_updates)]
         if let Some(state) = cx.try_global::<updates::State>() {
             let (status, action) = state.label();
-            panel = panel.child(
-                h_flex()
+            let mut message = status.clone();
+            let mut color = match state {
+                updates::State::Failed(_) => palette().danger,
+                updates::State::Ready {
+                    blocked: Some(_), ..
+                } => palette().accent,
+                _ => palette().muted,
+            };
+            use crate::restart::{self, Receipt};
+            let ready = matches!(state, updates::State::Ready { .. });
+            let receipt = if ready && self.job.is_none() && self.data.background.is_none() {
+                restart::receipt(self)
+            } else {
+                Receipt::None
+            };
+            let target = if ready && !matches!(receipt, Receipt::Blocked(_)) {
+                self.sessions.blocking_receipt().cloned()
+            } else {
+                None
+            };
+            let hint = match (&receipt, &target) {
+                (Receipt::Blocked(reason), _) => Some(*reason),
+                (_, Some(_)) => Some("请核对其他会话的回执"),
+                (Receipt::Preserved, _) => Some("更新后仍可核对回执，不会重发"),
+                _ => None,
+            };
+            if target.is_some() || matches!(receipt, Receipt::Blocked(_)) {
+                color = palette().accent;
+            }
+            if let Some(hint) = hint
+                && !message.contains(hint)
+            {
+                message.push_str(" · ");
+                message.push_str(hint);
+            }
+            let summary = div()
+                .id("update-status")
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .text_size(px(12.))
+                .text_color(rgb(color))
+                .child(message);
+            let controls = h_flex()
+                    .w_full()
                     .gap_2()
                     .flex_wrap()
                     .child(format!("ForgeDesk {}", env!("CARGO_PKG_VERSION")))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(rgb(if matches!(state, updates::State::Failed(_)) {
-                                palette().danger
-                            } else {
-                                palette().muted
-                            }))
-                            .child(status.clone()),
-                    )
+                    .child(div().flex_1())
+                    .when(hint.is_some(), |row| {
+                        row.child(
+                            Button::new("update-review-receipt")
+                                .small()
+                                .outline()
+                                .label("去核对")
+                                .disabled(target.is_some() && (self.nav_blocked() || self.attachment.is_some()))
+                                .tooltip("打开对应会话查看回执，不会重发请求")
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    if let Some(key) = &target {
+                                        if s.attachment.is_none() && s.sessions.get(key).is_some() {
+                                            s.focus_session(&key.0, key.1.clone(), w, cx);
+                                        }
+                                    } else {
+                                        s.dismiss_escape_layer(state::EscapeLayer::WorkspacePanel, w, cx)
+                                    }
+                                })),
+                        )
+                    })
                     .when(!matches!(state, updates::State::Disabled), |row| {
                         let auto_enabled = !prefs.disable_auto_updates;
                         row.child(
@@ -432,14 +484,22 @@ impl Desk {
                         )
                     })
                     .when_some(state.version(), |row, version| {
-                        let url=format!("{}/releases/tag/v{}",env!("CARGO_PKG_REPOSITORY"),version);
-                        row.child(Button::new("release-notes").small().ghost().label("更新日志").on_click(move |_,_,cx|cx.open_url(&url)))
+                        let url = format!("{}/releases/tag/v{}",env!("CARGO_PKG_REPOSITORY"), version);
+                        row.child(
+                            Button::new("release-notes").small().ghost().label("更新日志")
+                                .on_click(move |_, _, cx| cx.open_url(&url))
+                        )
                     })
-                    .when_some(state.schedule_button().filter(|(a,_)|*a==updates::Action::Schedule),|row,(action,label)|{
-                        row.child(Button::new("schedule-update").small().outline().label(label)
-                            .tooltip("本次运行内，所有任务、队列和编辑结束后尝试更新。Linux 仍需系统授权。")
-                            .on_click(move |_,_,cx|updates::run(action,cx)))
-                    })
+                    .when_some(
+                        state.schedule_button().filter(|(a, _)| *a == updates::Action::Schedule),
+                        |row, (action, label)| {
+                            row.child(
+                                Button::new("schedule-update").small().outline().label(label)
+                                    .tooltip("本次运行内，所有任务、队列和编辑结束后尝试更新。Linux 仍需系统授权。")
+                                    .on_click(move |_, w, cx| updates::run(action, w, cx))
+                            )
+                        },
+                    )
                     .when_some(action, |row, (action, label)| {
                         row.child(
                             Button::new("update-action")
@@ -447,10 +507,26 @@ impl Desk {
                                 .outline()
                                 .label(label)
                                 .tooltip(status)
-                                .on_click(move |_, _, cx| updates::run(action, cx)),
+                                .on_click(move |_, w, cx| updates::run(action, w, cx)),
                         )
-                    }),
-            );
+                    });
+            return v_flex()
+                .w_full()
+                .max_w(px(790.))
+                .flex_1()
+                .min_h_0()
+                .child(panel)
+                .child(
+                    v_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px_6()
+                        .pb_3()
+                        .gap_1()
+                        .child(summary)
+                        .child(controls),
+                )
+                .into_any_element();
         }
         panel.into_any_element()
     }

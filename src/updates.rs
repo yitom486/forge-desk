@@ -129,7 +129,11 @@ impl State {
                 };
                 let mut status = format!("{} · {label}", staged.version);
                 if let Some(reason) = blocked {
-                    status.push_str(" · ");
+                    status.push_str(if scheduled {
+                        " · "
+                    } else {
+                        " · 上次未重启，"
+                    });
                     status.push_str(reason);
                 }
                 (
@@ -254,7 +258,7 @@ fn download(release: feed::Release, cx: &mut App) {
     .detach();
 }
 
-pub(crate) fn run(action: Action, cx: &mut App) {
+pub(crate) fn run(action: Action, window: &Window, cx: &mut App) {
     if !feed::CONFIGURED {
         return;
     }
@@ -271,9 +275,13 @@ pub(crate) fn run(action: Action, cx: &mut App) {
                 download(*release.clone(), cx);
             }
         }
-        Action::Restart => cx.defer(|cx| {
-            try_restart(None, cx);
-        }),
+        Action::Restart => {
+            let window = window.window_handle();
+            cx.defer(move |cx| {
+                try_restart(None, cx);
+                show_restart_blocker(window, cx);
+            });
+        }
         Action::CancelSchedule | Action::Schedule => {
             let id = (action == Action::Schedule).then(Uuid::new_v4);
             cx.update_global::<State, _>(|state, _| {
@@ -298,6 +306,33 @@ pub(crate) fn run(action: Action, cx: &mut App) {
             }
         }
     }
+}
+
+// Manual clicks always get feedback, even when the reason hasn't changed.
+// Scheduled probes only update the persistent status.
+fn show_restart_blocker(window: AnyWindowHandle, cx: &mut App) {
+    use gpui_kit::component::{
+        WindowExt as _,
+        notification::{Notification, NotificationDelivery},
+    };
+    let reason = match cx.global::<State>() {
+        State::Ready {
+            blocked: Some(reason),
+            ..
+        } => reason.clone(),
+        #[cfg(target_os = "linux")]
+        State::Installed { reason, .. } => reason.to_string(),
+        _ => return,
+    };
+    let _ = window.update(cx, |_, w, cx| {
+        w.push_notification(
+            Notification::warning(reason)
+                .title("暂时无法重启")
+                .delivery(NotificationDelivery::InApp)
+                .id::<State>(),
+            cx,
+        );
+    });
 }
 
 // Return true only while the exact same user-requested schedule is waiting.
@@ -389,6 +424,186 @@ fn try_restart(token: Option<Uuid>, cx: &mut App) -> bool {
 mod tests {
     use super::{Action, State};
     #[cfg(feature = "ui-tests")]
+    fn test_package() -> super::feed::Staged {
+        super::feed::Staged {
+            version: "99.0.0".into(),
+            incremental: false,
+            path: tempfile::NamedTempFile::new().unwrap().into_temp_path(),
+            base: String::new(),
+            expected: String::new(),
+            expires: u64::MAX,
+            #[cfg(target_os = "linux")]
+            proof: Vec::new(),
+        }
+    }
+
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
+    fn restart_keeps_sent_receipt_and_review_never_redispatches(cx: &mut gpui_kit::TestAppContext) {
+        use crate::{
+            Desk, Library, Preferences, Workspace, restart,
+            view::{PendingAction, Tasks},
+        };
+        use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+        use turnforge::{Harness, Start};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sessions.sqlite");
+        let ws = Workspace::open(dir.path()).unwrap();
+        let key = ws.key("stuck");
+        {
+            let mut ledger = Harness::open(&db).unwrap();
+            let Start::Ready { ticket, .. } = ledger
+                .begin(&key, "codex-app-server", "req", "why")
+                .unwrap()
+            else {
+                panic!()
+            };
+            ledger.bind(&ticket, "thread").unwrap();
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Library::load(&db));
+            cx.set_global(Preferences::load(&db));
+            cx.set_global(Tasks::default());
+            cx.set_global(State::Ready {
+                staged: test_package(),
+                blocked: None,
+                schedule: None,
+            });
+        });
+        let mut desk = None;
+        let handle = cx.open_window(size(px(880.), px(630.)), |w, cx| {
+            let view = cx.new(|cx| Desk::new(db.clone(), Some(ws.root.clone()), w, cx));
+            desk = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        let desk = desk.unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| s.select("stuck".into(), w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let expected = restart::Resume(Some((ws.root.clone(), "stuck".into())));
+            assert_eq!(restart::check(cx, true), Ok(expected));
+            assert!(restart::check(cx, false).is_err());
+            desk.update(cx, |s, cx| {
+                s.workspace_panel = true;
+                s.report_id = "req".into();
+                s.question = "why".into();
+                cx.notify();
+            });
+            assert!(restart::check(cx, true).is_ok());
+            desk.update(cx, |s, _| s.pending_action = PendingAction::Resolving);
+            assert!(restart::check(cx, true).is_err());
+            desk.update(cx, |s, _| {
+                s.pending_action = PendingAction::ConfirmAbandon("req".into())
+            });
+            assert!(restart::check(cx, true).is_err());
+            desk.update(cx, |s, _| {
+                s.pending_action = PendingAction::Idle;
+                s.data.pending_info.as_mut().unwrap().dispatched = false;
+            });
+            assert!(restart::check(cx, true).is_err());
+            desk.update(cx, |s, _| {
+                s.data.pending_info.as_mut().unwrap().dispatched = true;
+                s.report_id = "other".into();
+            });
+            assert!(restart::check(cx, true).is_err());
+            desk.update(cx, |s, _| {
+                s.report_id = "req".into();
+                s.partial = "not yet saved".into();
+            });
+            assert!(!super::try_restart(None, cx));
+            assert!(cx.global::<State>().label().0.contains("未保存的回复"));
+            for _ in 0..2 {
+                super::show_restart_blocker(handle.into(), cx);
+                cx.update_window(handle.into(), |_, w, cx| {
+                    use gpui_kit::component::WindowExt as _;
+                    assert_eq!(w.notifications(cx).len(), 1);
+                    w.clear_notifications(cx);
+                })
+                .unwrap();
+            }
+        });
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let status = w.find("update-status").bounds();
+            for id in ["update-review-receipt", "update-action", "schedule-update"] {
+                let node = w.find(id);
+                assert!(
+                    node.visible()
+                        && node.bounds().top() >= status.bottom()
+                        && node.bounds().bottom() <= px(630.)
+                        && node.bounds().right() <= px(880.),
+                    "{id} {:?} {status:?}",
+                    node.bounds()
+                );
+            }
+            w.click("update-review-receipt", cx);
+            w.render_frame(cx);
+            assert!(w.find("refresh-receipt").visible());
+            assert!(!desk.read(cx).workspace_panel);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| s.select("idle".into(), w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(restart::check(cx, true).unwrap_err().contains("其他会话"));
+        });
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("preferences", cx);
+            w.render_frame(cx);
+            w.click("update-review-receipt", cx);
+            w.render_frame(cx);
+            assert_eq!(desk.read(cx).selected, "stuck");
+            assert!(w.find("refresh-receipt").visible());
+        })
+        .unwrap();
+        crate::checkpoint::save(
+            &db,
+            &ws.root,
+            "stuck",
+            crate::checkpoint::LiveCheckpoint {
+                request_id: "req".into(),
+                partial: "not yet saved".into(),
+                ..Default::default()
+            },
+        );
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.click("refresh-receipt", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for topic in ["idle", "stuck"] {
+            cx.update_window(handle.into(), |_, w, cx| {
+                desk.update(cx, |s, cx| s.select(topic.into(), w, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| {
+                assert_eq!(desk.read(cx).selected, topic);
+                assert!(restart::check(cx, true).is_ok());
+            });
+        }
+        cx.update(|cx| assert!(desk.read(cx).recovered_checkpoint.is_some()));
+        let reopened = ws.load(&db, "stuck").unwrap();
+        assert!(reopened.pending);
+        assert_eq!(reopened.pending_info.unwrap().request, "req");
+        assert!(reopened.queued.is_empty() && reopened.turns.is_empty());
+        assert_eq!(
+            Harness::open(&db).unwrap().status(&key, "req").unwrap(),
+            Some(turnforge::State::Sent)
+        );
+    }
+
+    #[cfg(feature = "ui-tests")]
     #[gpui_kit::test]
     fn scheduled_restart_stays_blocked_and_cancellation_invalidates_timer(
         cx: &mut gpui_kit::TestAppContext,
@@ -396,18 +611,8 @@ mod tests {
         use gpui_kit::BorrowAppContext;
         let token = uuid::Uuid::new_v4();
         cx.update(|cx| {
-            let staged = super::feed::Staged {
-                version: "99.0.0".into(),
-                incremental: false,
-                path: tempfile::NamedTempFile::new().unwrap().into_temp_path(),
-                base: String::new(),
-                expected: String::new(),
-                expires: u64::MAX,
-                #[cfg(target_os = "linux")]
-                proof: Vec::new(),
-            };
             cx.set_global(State::Ready {
-                staged,
+                staged: test_package(),
                 blocked: None,
                 schedule: Some(token),
             });

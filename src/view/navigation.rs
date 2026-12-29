@@ -446,7 +446,9 @@ impl Desk {
                                     .tooltip(tooltip)
                                     .disabled(action.is_none())
                                     .when_some(action, |b, action| {
-                                        b.on_click(move |_, _, cx| crate::updates::run(action, cx))
+                                        b.on_click(move |_, w, cx| {
+                                            crate::updates::run(action, w, cx)
+                                        })
                                     }),
                             ),
                     );

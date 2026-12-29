@@ -922,6 +922,7 @@ impl Desk {
             cancelling: std::mem::take(&mut self.cancelling),
             question: std::mem::take(&mut self.question),
             partial: std::mem::take(&mut self.partial),
+            recovered_checkpoint: self.recovered_checkpoint.take(),
             status: std::mem::take(&mut self.status),
             turn_bar: std::mem::take(&mut self.turn_bar),
             report: std::mem::take(&mut self.report),
@@ -1074,6 +1075,7 @@ impl Desk {
             self.cancelling = parked.cancelling;
             self.question = parked.question;
             self.partial = parked.partial;
+            self.recovered_checkpoint = parked.recovered_checkpoint;
             self.status = parked.status;
             self.turn_bar = parked.turn_bar;
             self.report = parked.report;
@@ -1416,6 +1418,8 @@ impl Desk {
                     }
                     Err(e) => {
                         s.notice = Some(format!("无法读取记录 · {e}"));
+                        // A failed refresh cannot certify a previous receipt for restart or resolution.
+                        s.data.pending_info = None;
                         s.data.pending = true;
                     }
                 }

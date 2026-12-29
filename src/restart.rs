@@ -10,6 +10,62 @@ pub(crate) fn idle(cx: &mut App, from_preferences: bool) -> Option<Resume> {
     check(cx, from_preferences).ok()
 }
 
+/// A persisted receipt outlives the desktop. Keep the send lock in the ledger;
+/// never turn an update into a retry, completion or abandonment.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Receipt {
+    None,
+    Preserved,
+    Blocked(&'static str),
+}
+
+pub(crate) fn receipt(s: &Desk) -> Receipt {
+    match s.pending_action {
+        view::PendingAction::Idle => {}
+        view::PendingAction::Resolving => return Receipt::Blocked("正在处理回执，请稍候"),
+        _ => return Receipt::Blocked("请返回对话，完成或取消回执确认"),
+    }
+    saved_receipt(
+        &s.data,
+        &s.question,
+        &s.report_id,
+        &s.partial,
+        s.recovered_checkpoint.as_ref(),
+    )
+}
+
+pub(crate) fn saved_receipt(
+    data: &Snapshot,
+    question: &str,
+    report_id: &str,
+    partial: &str,
+    checkpoint: Option<&checkpoint::LiveCheckpoint>,
+) -> Receipt {
+    if data.background.is_some() {
+        return Receipt::Blocked("请等待当前会话的后台任务结束");
+    }
+    if !data.pending {
+        return Receipt::None;
+    }
+    let Some(info) = &data.pending_info else {
+        return Receipt::Blocked("无法确认会话状态，请返回对话刷新回执");
+    };
+    if !info.dispatched {
+        return Receipt::Blocked("有未发送的请求，请返回对话核对回执");
+    }
+    if !question.is_empty() && report_id != info.request {
+        return Receipt::Blocked("当前提问与回执不一致，请返回对话刷新回执");
+    }
+    if !partial.is_empty()
+        && !checkpoint.is_some_and(|cp| {
+            cp.request_id == info.request && report_id == info.request && cp.partial == partial
+        })
+    {
+        return Receipt::Blocked("有未保存的回复，请返回对话核对回执");
+    }
+    Receipt::Preserved
+}
+
 /// The same checks run before installation and again just before restarting.
 pub(crate) fn check(cx: &mut App, from_preferences: bool) -> Result<Resume, &'static str> {
     if cx.windows().len() != 1 {
@@ -31,15 +87,26 @@ pub(crate) fn check(cx: &mut App, from_preferences: bool) -> Result<Resume, &'st
     }
     let s = desk.read(cx);
     let library = cx.global::<Library>();
-    if s.form.is_some() || s.agents.approval.is_some() || s.data.pending {
-        return Err("请先处理待回答、审批或待核对的任务");
+    if s.form.is_some() {
+        return Err("请先回答或关闭当前提问");
+    }
+    if s.agents.approval.is_some() {
+        return Err("请先处理当前审批");
+    }
+    match receipt(s) {
+        Receipt::Blocked(reason) => return Err(reason),
+        Receipt::Preserved if !from_preferences => return Err("请先核对回执"),
+        Receipt::None if !s.question.is_empty() => return Err("等待会话任务结束"),
+        _ => {}
+    }
+    if s.sessions.blocking_receipt().is_some() {
+        return Err("其他会话有未确认的请求或未保存的回复，请先切回核对");
     }
     if s.job.is_some()
         || s.sessions.any_busy()
         || s.cancelling
         || s.reading.finish_after_drain.is_some()
         || !matches!(s.handoff, Handoff::Idle)
-        || !s.question.is_empty()
     {
         return Err("等待会话任务结束");
     }

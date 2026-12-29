@@ -34,6 +34,7 @@ pub(crate) struct ParkedSession {
     pub(crate) cancelling: bool,
     pub(crate) question: String,
     pub(crate) partial: String,
+    pub(crate) recovered_checkpoint: Option<crate::checkpoint::LiveCheckpoint>,
     pub(crate) status: String,
     pub(crate) turn_bar: TurnBar,
     pub(crate) report: report::Report,
@@ -158,6 +159,7 @@ impl ParkedSession {
                 .finish_stream(&data.turns, &self.report_id, &self.partial, &self.reply);
             self.question = String::new();
             self.partial = String::new();
+            self.recovered_checkpoint = None;
             self.reading.reset_drip_after_reload();
             self.reply = cx.new(|cx| TextViewState::markdown("", cx));
         }
@@ -545,6 +547,28 @@ impl SessionCache {
     }
 
     #[cfg(any(feature = "dev-reload", desk_updates))]
+    pub(crate) fn blocking_receipt(&self) -> Option<&SessionKey> {
+        use crate::restart::{Receipt, saved_receipt};
+        self.entries.iter().find_map(|(key, s)| {
+            if s.job.is_some() || s.data.background.is_some() || s.pending_completed_reload {
+                return None;
+            }
+            let blocked = match saved_receipt(
+                &s.data,
+                &s.question,
+                &s.report_id,
+                &s.partial,
+                s.recovered_checkpoint.as_ref(),
+            ) {
+                Receipt::Blocked(_) => true,
+                Receipt::None => s.dirty_db && !s.partial.is_empty(),
+                Receipt::Preserved => false,
+            };
+            blocked.then_some(key)
+        })
+    }
+
+    #[cfg(any(feature = "dev-reload", desk_updates))]
     pub(crate) fn any_busy(&self) -> bool {
         self.entries.values().any(ParkedSession::is_pinned)
     }
@@ -606,6 +630,7 @@ mod tests {
             cancelling: false,
             question: String::new(),
             partial: String::new(),
+            recovered_checkpoint: None,
             status: String::new(),
             turn_bar: TurnBar::default(),
             report: report::Report::default(),
