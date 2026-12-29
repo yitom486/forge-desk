@@ -288,7 +288,7 @@ fn panels_share_the_workspace_without_changing_the_session(cx: &mut TestAppConte
     });
     step(cx, |desk, w, cx| {
         assert!(w.find("file-preview").visible());
-        assert!(!desk.read(cx).write && !desk.read(cx).agent_write);
+        assert!(!desk.read(cx).write && !desk.read(cx).agents.access.writes());
         w.click("tree-back", cx);
         w.click("close-panel", cx);
     });

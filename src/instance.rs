@@ -312,7 +312,7 @@ mod tests {
             assert_eq!(s.selected, topic);
             assert_eq!(s.data.queued, ["queued"]);
             assert!(s.job.is_none());
-            assert!(!s.agent_write);
+            assert!(!s.agents.access.writes());
         });
         assert!(ledger.queued_text(&key, "queued").unwrap().is_some());
     }

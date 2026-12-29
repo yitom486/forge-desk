@@ -3,7 +3,11 @@ use super::{
     controls::{Catalog, Change, Item, Models, Picker, picker},
     *,
 };
-use crate::profiles::Profile;
+use crate::{
+    agent::NativeAccess,
+    profiles::Profile,
+    session_settings::{ProjectScope, project_scope},
+};
 use gpui_kit::component::{WindowExt as _, checkbox::Checkbox, select::Select};
 
 fn projects(root: &Path, recent: &[PathBuf]) -> Vec<PathBuf> {
@@ -22,10 +26,10 @@ struct Draft {
     profiles: Vec<Profile>,
     selection: Option<(PathBuf, String)>,
     models: Option<Entity<Models>>,
-    write: bool,
+    access: NativeAccess,
+    access_scope: Option<ProjectScope>,
     plan: bool,
     auto: bool,
-    ask: bool,
     local: bool,
     separate: bool,
     error: Option<String>,
@@ -36,10 +40,10 @@ struct Config {
     workspace: Workspace,
     agent: Profile,
     models: Catalog,
-    write: bool,
+    access: NativeAccess,
+    access_scope: Option<ProjectScope>,
     plan: bool,
     auto: bool,
-    ask: bool,
     local: bool,
 }
 
@@ -76,20 +80,20 @@ impl Draft {
                 .agent_defaults(p)
                 .cloned()
         });
+        self.access_scope = profile
+            .as_ref()
+            .filter(|p| p.native())
+            .and_then(|p| project_scope(self.root(cx), "", p, cx));
         if profile.as_ref().is_some_and(Profile::native) {
-            if let Some(policy) = saved.as_ref().and_then(|s| s.native_policy) {
-                self.write = policy.write;
-                self.ask = policy.ask;
-                self.plan = policy.plan;
-            } else {
-                self.write = true;
-                self.ask = false;
-                self.plan = false;
-            }
+            let policy = profile
+                .as_ref()
+                .and_then(|p| crate::session_settings::project_policy(self.root(cx), "", p, cx))
+                .unwrap_or_default();
+            self.access = policy.access();
+            self.plan = policy.plan;
             self.auto = false;
         } else {
-            self.write = true;
-            self.ask = false;
+            self.access = NativeAccess::ReadOnly;
             self.plan = false;
             self.auto = saved.as_ref().and_then(|s| s.remember_auto) == Some(true);
         }
@@ -130,7 +134,16 @@ impl Draft {
             workspace.root == self.root(cx),
             "工作区路径已改变，请重新打开目录"
         );
+        if self.access == NativeAccess::Full {
+            anyhow::ensure!(
+                agent.native()
+                    && self.access_scope.is_some()
+                    && self.access_scope == project_scope(&workspace.root, "", &agent, cx),
+                "项目授权或配置已变化，请重新打开新建会话窗口"
+            );
+        }
         Ok(Config {
+            access_scope: self.access_scope.clone(),
             workspace,
             agent,
             models: self
@@ -138,10 +151,9 @@ impl Draft {
                 .as_ref()
                 .map(|m| m.read(cx).catalog.clone())
                 .unwrap_or_default(),
-            write: self.write,
+            access: self.access,
             plan: self.plan,
             auto: self.auto,
-            ask: self.ask,
             local: self.local,
         })
     }
@@ -196,19 +208,20 @@ impl Render for Draft {
                         .gap_4()
                         .child(
                             Checkbox::new("agent-write")
-                                .checked(self.write)
+                                .checked(self.access.writes())
+                                .disabled(self.access==NativeAccess::Full)
                                 .label("允许修改工作区")
                                 .on_click(cx.listener(|s, v, _, cx| {
-                                    s.write = *v;
+                                    s.access=NativeAccess::restricted(*v,s.access.asks());
                                     cx.notify()
                                 })),
                         )
                         .child(
                             Checkbox::new("ask-permission")
-                                .checked(self.ask)
+                                .checked(self.access.asks()).disabled(self.access==NativeAccess::Full)
                                 .label("额外权限先询问")
                                 .on_click(cx.listener(|s, v, _, cx| {
-                                    s.ask = *v;
+                                    s.access=NativeAccess::restricted(s.access.writes(),*v);
                                     cx.notify()
                                 })),
                         )
@@ -221,7 +234,14 @@ impl Render for Draft {
                                     cx.notify()
                                 })),
                         ),
-                )
+                ).child(Checkbox::new("full-access").checked(self.access==NativeAccess::Full)
+                    .label("完全访问 · 记住此项目")
+                    .on_click(cx.listener(|s,v,_,cx|{
+                        s.access=if *v{NativeAccess::Full}else{NativeAccess::ReadOnly};
+                        cx.notify();
+                    })))
+                .when(self.access==NativeAccess::Full, |el|el.child(div().text_size(px(12.)).text_color(rgb(palette().accent))
+                    .child("Codex 可访问项目外文件、联网和执行 Git 命令，无需逐次审批。仅在可信项目中开启。取消勾选并创建会话会撤销项目授权。")))
             })
             .when(!native && self.profile(cx).is_some(), |el| {
                 el.child(
@@ -248,7 +268,7 @@ impl Render for Draft {
                     div()
                         .text_size(px(12.))
                         .text_color(rgb(palette().muted))
-                        .child("外部程序使用本机权限，仅主动请求会触发审批。"),
+                        .child("仅处理智能体主动上报的审批请求，不改变外部程序的系统权限。"),
                 )
             })
             .when_some(self.error.clone(), |el, e| {
@@ -369,13 +389,11 @@ impl Desk {
                 selection: None,
                 defaults,
                 models: None,
-                // Keep an explicit read-only choice until this dialog closes.
-                // Only native sessions use this flag in install_session.
-                write: true,
+                access_scope: None,
+                access: NativeAccess::ReadOnly,
                 plan: false,
                 local: false,
                 auto: false,
-                ask: false,
                 separate,
                 error: None,
             };
@@ -471,12 +489,21 @@ impl Desk {
             library.save(&self.db);
         });
         self.enter_workspace(c.workspace, Some(topic), w, cx);
-        self.agent_write = c.agent.native() && c.write;
-        self.agents.ask = c.agent.native() && c.ask;
+        self.agents.access = NativeAccess::ReadOnly;
         self.agents.plan = c.agent.native() && c.plan;
         self.write = c.local;
         if c.agent.native() {
-            self.persist_native_policy(cx);
+            let scope = self
+                .workspace
+                .as_ref()
+                .zip(self.profile())
+                .and_then(|(ws, p)| project_scope(&ws.root, &self.selected, p, cx));
+            if c.access == NativeAccess::Full && (scope.is_none() || scope != c.access_scope) {
+                self.notice = Some("项目授权或配置已变化，本会话保持只读。".into());
+                cx.notify();
+                return;
+            }
+            self.set_native_access(c.access, true, cx);
         } else {
             use crate::session_settings::ApprovalMode;
             self.set_approval_mode(
@@ -505,7 +532,7 @@ impl Desk {
         cx.notify();
     }
 
-    fn prepare_new_codex(&self, cx: &mut Context<Self>) {
+    pub(super) fn prepare_new_codex(&self, cx: &mut Context<Self>) {
         let (Some(ws), Some(profile), Some(pool)) = (
             &self.workspace,
             self.profile(),
@@ -534,7 +561,7 @@ impl Desk {
         let work = cx.background_spawn(async move {
             request.apply_project(grant.as_ref()).ok()?;
             let agent = request.agent().ok()?.with_history_parts();
-            let agent = if request.ask {
+            let agent = if request.access.asks() {
                 agent.with_reviewed_interactions(drop)
             } else {
                 agent.with_interactions(drop)
@@ -554,8 +581,7 @@ impl Desk {
                     || s.has_queued()
                     || ws.key(&s.selected) != request.key
                     || !s.native()
-                    || s.agent_write != request.write
-                    || s.agents.ask != request.ask
+                    || s.native_access(cx) != request.access
                     || s.agents.plan != request.plan
                     || s.model_selection(cx) != request.selection
                     || crate::project_env::for_session(cx, &ws.root, &s.selected) != expected_grant

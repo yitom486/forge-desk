@@ -532,7 +532,7 @@ mod tests {
             assert!(
                 restored
                     .iter()
-                    .all(|(_, v)| !v.read(cx).agent_write && v.read(cx).job.is_none())
+                    .all(|(_, v)| !v.read(cx).agents.access.writes() && v.read(cx).job.is_none())
             );
         });
     }

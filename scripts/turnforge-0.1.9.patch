@@ -12,6 +12,15 @@ diff --git a/Cargo.toml b/Cargo.toml
 diff --git a/src/adapters/sqlite/ledger.rs b/src/adapters/sqlite/ledger.rs
 --- a/src/adapters/sqlite/ledger.rs
 +++ b/src/adapters/sqlite/ledger.rs
+@@ -152,7 +152,7 @@
+         output: &str,
+         parts: &crate::TurnParts,
+     ) -> Result<()> {
+-        if parts.items.is_empty() && parts.files.is_none() && !parts.truncated {
++        if parts == &crate::TurnParts::default() {
+             return self.complete(ticket, output);
+         }
+         let body = serde_json::to_string(parts).map_err(|_| Error::Invalid)?;
 @@ -359,6 +359,20 @@
              });
          }
@@ -321,6 +330,166 @@ diff --git a/src/native/connection.rs b/src/native/connection.rs
              Ok(RawConnection::Codex(Box::new(chat), model.is_some()))
          }
      }
+@@ -503,24 +533,66 @@
+             let _ = stop.wait_for(|s| *s).await;
+         };
+         let mut output = String::new();
+-        let emit = |text: &str| {
+-            output.push_str(text);
+-            (self.shared.emit)(text);
+-        };
+         let reason = match self.connection.as_mut().expect("live session") {
+             RawConnection::Codex(chat, verify) => {
+-                if let Some(media) = &self.shared.media {
+-                    let blocks = media.take(input)?;
+-                    self.shared.io.block_on(self.shared.observe(
++                let (blocks, steering) = if let Some(media) = &self.shared.media {
++                    (media.take(input)?, None)
++                } else {
++                    (
++                        vec![input.to_owned().into()],
++                        Some(self.steer.take().ok_or(ClientError::SessionClosed)?),
++                    )
++                };
++                let turn = self.shared.io.block_on(
++                    self.shared.observe(
+                         chat.subscribe(),
+-                        chat.prompt_blocks_until(blocks, cancel, emit),
+-                    ))?;
+-                } else {
+-                    let steering = self.steer.take().ok_or(ClientError::SessionClosed)?;
+-                    self.shared.io.block_on(self.shared.observe(
+-                        chat.subscribe(),
+-                        chat.prompt_steerable(input, steering, cancel, emit),
+-                    ))?;
++                        chat.prompt_with_edits(
++                            blocks,
++                            steering,
++                            cancel,
++                            self.capture
++                                .as_ref()
++                                .is_some_and(|c| c.commentary.is_some()),
++                            |edit| match edit {
++                                codex::TextEdit::Append(text) => {
++                                    output.push_str(text);
++                                    (self.shared.emit)(text);
++                                }
++                                codex::TextEdit::Snapshot { answer, progress } => {
++                                    if let Some(c) = &self.capture {
++                                        c.commentary(progress);
++                                    }
++                                    if let Some(extra) = answer.strip_prefix(&output) {
++                                        if !extra.is_empty() {
++                                            (self.shared.emit)(extra);
++                                            output.push_str(extra);
++                                        }
++                                    } else {
++                                        output.clear();
++                                        output.push_str(answer);
++                                        if let Some(reset) =
++                                            self.capture.as_ref().and_then(|c| c.reset.as_ref())
++                                        {
++                                            reset(answer);
++                                        }
++                                    }
++                                }
++                                codex::TextEdit::Boundaries(messages) => {
++                                    if let Some(c) = &self.capture {
++                                        c.identify(None, messages);
++                                    }
++                                }
++                                codex::TextEdit::Finalizing => {
++                                    if let Some(c) = &self.capture {
++                                        c.notice(DeliveryNotice::Finalizing);
++                                    }
++                                }
++                            },
++                        ),
++                    ),
++                )?;
++                if let Some(c) = &self.capture {
++                    c.identify(Some(&turn), &[]);
+                 }
+                 // A resumed thread has no known starting snapshot. Keep the
+                 // server's cumulative interval explicit instead of treating it
+@@ -549,7 +621,20 @@
+                         },
+                     );
+                 }
+-                if *verify && self.shared.io.block_on(chat.verify_selection()).is_err() {
++                // A best-effort selection check must not hold up a completed
++                // receipt for an entire connection setup timeout.
++                if *verify
++                    && !matches!(
++                        self.shared.io.block_on(async {
++                            tokio::time::timeout(
++                                std::time::Duration::from_millis(1500),
++                                chat.verify_selection(),
++                            )
++                            .await
++                        }),
++                        Ok(Ok(()))
++                    )
++                {
+                     self.shared.verification_failed.set(true);
+                 }
+                 stdio::StopReason::EndTurn
+@@ -560,11 +645,54 @@
+                         Some(media) => media.take(input)?,
+                         None => vec![input.to_owned().into()],
+                     };
++                    let mut last_id: Option<String> = None;
+                     let reason = self
+                         .shared
+                         .observe(
+                             chat.subscribe(),
+-                            chat.prompt_blocks_until(blocks, cancel, emit),
++                            chat.prompt_observed(blocks, cancel, |event| {
++                                use acp_client::adapters::events::Notice;
++                                use stdio::PromptEvent;
++                                match event {
++                                    PromptEvent::Text { message_id, delta } => {
++                                        if message_id.is_none() {
++                                            last_id = None;
++                                        }
++                                        if let Some(id) = message_id
++                                            .filter(|id| !id.is_empty() && id.len() <= 1024)
++                                            && last_id.as_deref() != Some(id)
++                                        {
++                                            if let Some(c) = &self.capture {
++                                                c.identify(None, &[(id, output.len())]);
++                                            }
++                                            last_id = Some(id.to_owned());
++                                        }
++                                        output.push_str(delta);
++                                        (self.shared.emit)(delta);
++                                    }
++                                    PromptEvent::Finalizing => {
++                                        if let Some(c) = &self.capture {
++                                            c.notice(DeliveryNotice::Finalizing);
++                                        }
++                                    }
++                                    PromptEvent::Notice(n) => {
++                                        if let Some(c) = &self.capture {
++                                            c.notice(match n {
++                                                Notice::Retry => DeliveryNotice::Retrying,
++                                                Notice::Compacting => DeliveryNotice::Compacting,
++                                                Notice::Compacted => DeliveryNotice::Compacted,
++                                                Notice::CompactionFailed => {
++                                                    DeliveryNotice::CompactionFailed
++                                                }
++                                                Notice::Quota => DeliveryNotice::Quota,
++                                                Notice::Authentication => {
++                                                    DeliveryNotice::Authentication
++                                                }
++                                            });
++                                        }
++                                    }
++                                }
++                            }),
+                         )
+                         .await?;
+                     self.shared.controls.set(Some(AcpControls::read(chat)));
 diff --git a/src/native/controls.rs b/src/native/controls.rs
 --- a/src/native/controls.rs
 +++ b/src/native/controls.rs
@@ -416,7 +585,7 @@ diff --git a/src/native/controls.rs b/src/native/controls.rs
 diff --git a/src/native/history.rs b/src/native/history.rs
 --- a/src/native/history.rs
 +++ b/src/native/history.rs
-@@ -12,11 +12,21 @@
+@@ -12,11 +12,35 @@
  const MAX_PATHS: usize = 256;
 
  type TitleSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -425,8 +594,20 @@ diff --git a/src/native/history.rs b/src/native/history.rs
 +pub enum DeliveryNotice {
 +    /// A native retry, not another submission by the host.
 +    Retrying,
++    /// Native text is complete, but settlement may still be in progress.
++    Finalizing,
 +    /// Codex could not discover the route for this workspace.
 +    RoutingFailed,
++    /// Context compaction began.
++    Compacting,
++    /// Context compaction finished.
++    Compacted,
++    /// Context compaction failed.
++    CompactionFailed,
++    /// Provider indicated an account or quota constraint.
++    Quota,
++    /// Authentication may need attention.
++    Authentication,
 +}
 +
  type SummarySink = Arc<dyn Fn(&str) + Send + Sync>;
@@ -434,11 +615,13 @@ diff --git a/src/native/history.rs b/src/native/history.rs
  #[derive(Clone, Default)]
  pub(super) struct Capture {
      data: Arc<Mutex<Record>>,
-+    delivery: Option<Arc<dyn Fn(DeliveryNotice) + Send + Sync>>,
++    pub(super) delivery: Option<Arc<dyn Fn(DeliveryNotice) + Send + Sync>>,
++    pub(super) reset: Option<SummarySink>,
++    pub(super) commentary: Option<SummarySink>,
      summary: Option<SummarySink>,
      title: Option<TitleSink>,
  }
-@@ -26,6 +36,7 @@
+@@ -26,6 +50,7 @@
      root: PathBuf,
      parts: TurnParts,
      tools: HashMap<String, usize>,
@@ -446,7 +629,7 @@ diff --git a/src/native/history.rs b/src/native/history.rs
      last_summary: Option<(String, u64)>,
      bytes: usize,
      paths: usize,
-@@ -42,9 +53,18 @@
+@@ -42,9 +67,31 @@
      }
 
      /// Opt in to structured completed history, replacing the native detail handler.
@@ -463,10 +646,69 @@ diff --git a/src/native/history.rs b/src/native/history.rs
 +        send: impl Fn(DeliveryNotice) + Send + Sync + 'static,
 +    ) -> Self {
 +        self.callbacks.capture.get_or_insert_default().delivery = Some(Arc::new(send));
++        self
++    }
++
++    /// Replace the live assistant buffer when a native retry abandons a draft.
++    /// The replacement contains only text that survived the retry.
++    pub fn with_reply_reset(mut self, send: impl Fn(&str) + Send + Sync + 'static) -> Self {
++        self.callbacks.capture.get_or_insert_default().reset = Some(Arc::new(send));
++        self
++    }
++
++    /// Record opaque message boundaries and receive bounded public progress separately.
++    pub fn with_message_history(mut self, send: impl Fn(&str) + Send + Sync + 'static) -> Self {
++        self.callbacks.capture.get_or_insert_default().commentary = Some(Arc::new(send));
          self
      }
 
-@@ -60,8 +80,8 @@
+@@ -55,13 +102,54 @@
+     }
+ }
+
++fn tag(id: &str) -> String {
++    use sha2::{Digest, Sha256};
++    format!("{:x}", Sha256::digest(id.as_bytes()))
++}
++
+ impl Capture {
++    pub(super) fn identify(&self, turn: Option<&str>, messages: &[(&str, usize)]) {
++        if self.commentary.is_none() {
++            return;
++        }
++        let mut record = self.data.lock().unwrap();
++        if let Some(id) = turn {
++            record.parts.turn_tag = Some(tag(id));
++        }
++        for &(id, start) in messages {
++            if id.is_empty() || id.len() > 1024 || record.parts.messages.len() >= MAX_ITEMS {
++                record.parts.truncated = true;
++                break;
++            }
++            record.parts.messages.push((start, tag(id)));
++        }
++    }
++    pub(super) fn commentary(&self, text: &str) {
++        let text = {
++            let mut record = self.data.lock().unwrap();
++            let n = text.floor_char_boundary(MAX_TEXT.min(text.len()));
++            record.parts.truncated |= n != text.len();
++            if record.parts.commentary == text[..n] {
++                return;
++            }
++            record.parts.commentary = text[..n].to_owned();
++            &text[..n]
++        };
++        if let Some(send) = &self.commentary {
++            send(text);
++        }
++    }
++    pub(super) fn notice(&self, notice: DeliveryNotice) {
++        if let Some(send) = &self.delivery {
++            send(notice);
++        }
++    }
+     pub(super) fn prepare(&self, root: &Path, sink: &mut Option<super::interaction::ToolSink>) {
          self.data.lock().unwrap().root = root.to_owned();
          let next = sink.take();
          let data = self.data.clone();
@@ -477,7 +719,7 @@ diff --git a/src/native/history.rs b/src/native/history.rs
              if let Some(next) = &next {
                  next(event);
              }
-@@ -70,6 +90,18 @@
+@@ -70,6 +158,18 @@
 
      pub(super) fn take(&self) -> TurnParts {
          let mut record = std::mem::take(&mut *self.data.lock().unwrap());
@@ -496,7 +738,7 @@ diff --git a/src/native/history.rs b/src/native/history.rs
          if let Some(diff) = record.snapshot {
              record.parts.files = file_headers(&record.root, &diff);
              if record.parts.files.is_none() {
-@@ -127,6 +159,15 @@
+@@ -127,6 +227,15 @@
 
      pub(super) fn codex(&self, event: codex::TurnDetail<'_>) {
          match event.detail {
@@ -512,7 +754,7 @@ diff --git a/src/native/history.rs b/src/native/history.rs
              codex::Detail::Summary {
                  item_id,
                  index,
-@@ -300,16 +341,18 @@
+@@ -300,16 +409,18 @@
          self.parts.items.push(TurnPart::Tool {
              kind: ToolKind::Other,
              outcome: ToolOutcome::Unconfirmed,
@@ -532,7 +774,7 @@ diff --git a/src/native/history.rs b/src/native/history.rs
              changes,
          } = &mut self.parts.items[ix]
          else {
-@@ -330,13 +373,28 @@
+@@ -330,13 +441,28 @@
                  file.change = ChangeKind::Delete;
              }
          }
@@ -561,7 +803,7 @@ diff --git a/src/native/history.rs b/src/native/history.rs
      }
 
      fn replace<'a>(&mut self, id: &str, files: impl Iterator<Item = (&'a Path, ChangeKind)>) {
-@@ -371,6 +429,92 @@
+@@ -371,6 +497,92 @@
  #[cfg(test)]
  mod tests {
      use super::*;
@@ -990,7 +1232,15 @@ diff --git a/src/native/pool.rs b/src/native/pool.rs
          }
      }
  }
-@@ -572,20 +676,29 @@
+@@ -493,6 +597,7 @@
+             let sandbox = match config.sandbox {
+                 codex::Sandbox::ReadOnly => 0u8,
+                 codex::Sandbox::WorkspaceWrite => 1,
++                codex::Sandbox::DangerFullAccess => 2,
+             };
+             let approval = match config.approval {
+                 codex::ApprovalPolicy::OnRequest => 0u8,
+@@ -572,20 +677,29 @@
      FallbackOneShot,
  }
 
@@ -1026,7 +1276,7 @@ diff --git a/src/native/pool.rs b/src/native/pool.rs
          }
      } else {
          let slot_id = state.next_id;
-@@ -600,12 +713,15 @@
+@@ -600,12 +714,15 @@
                  cwd: cwd.to_owned(),
                  tx,
                  keep_alive: keep_alive.clone(),
@@ -1045,7 +1295,7 @@ diff --git a/src/native/pool.rs b/src/native/pool.rs
          DispatchTarget::Spawn {
              slot_id,
              rx,
-@@ -664,6 +780,46 @@
+@@ -664,6 +781,46 @@
  }
 
  impl Agent {
@@ -1092,7 +1342,7 @@ diff --git a/src/native/pool.rs b/src/native/pool.rs
      /// Explicitly open or update an unbound ACP draft. Never prompts, restores,
      /// writes a receipt, consumes queued work, or replaces a bound connection.
      pub async fn prepare_acp(
-@@ -710,7 +866,7 @@
+@@ -710,7 +867,7 @@
              return Err(ClientError::MethodNotFound.into());
          };
          let slot_key = (key, self.profile);
@@ -1101,7 +1351,7 @@ diff --git a/src/native/pool.rs b/src/native/pool.rs
          let (tx, rx) = oneshot::channel();
          dispatch(pool, slot_key, target, |_| {
              Box::new(move |io, warm| {
-@@ -755,7 +911,7 @@
+@@ -755,7 +912,7 @@
 
      let slot_key: SlotKey = (key.clone(), agent.profile.clone());
 
@@ -1110,7 +1360,7 @@ diff --git a/src/native/pool.rs b/src/native/pool.rs
      if matches!(target, DispatchTarget::FallbackOneShot) {
          return agent.start(store, key, request, submission, emit);
      }
-@@ -896,16 +1052,24 @@
+@@ -896,16 +1053,24 @@
          }
 
          let event = io.block_on(async {
@@ -1145,7 +1395,7 @@ diff --git a/src/native/pool.rs b/src/native/pool.rs
              }
          });
 
-@@ -914,10 +1078,10 @@
+@@ -914,10 +1079,10 @@
                  next_work = Some(work);
              }
              IdleEvent::Cmd(WorkerCmd::Disconnect) | IdleEvent::Closed => break,
@@ -1158,7 +1408,7 @@ diff --git a/src/native/pool.rs b/src/native/pool.rs
                  if expired {
                      break;
                  }
-@@ -949,6 +1113,19 @@
+@@ -949,6 +1114,19 @@
  mod tests {
      use super::*;
      use crate::native::{Scope, Setting};
@@ -1178,10 +1428,48 @@ diff --git a/src/native/pool.rs b/src/native/pool.rs
 
      #[test]
      fn codex_fingerprint_distinguishes_runtime_settings() {
+@@ -978,7 +1156,21 @@
+             };
+             fingerprint(&agent.launch, agent.profile(), dir.path(), &cb).unwrap()
+         };
++        let mut cfg = codex::Config::default();
++        cfg.program = prog.clone();
++        cfg.sandbox = codex::Sandbox::DangerFullAccess;
++        cfg.approval = codex::ApprovalPolicy::Never;
++        let agent = Agent::codex(Scope::Account("acct"), cfg).unwrap();
++        let full = fingerprint(
++            &agent.launch,
++            agent.profile(),
++            dir.path(),
++            &Callbacks::default(),
++        )
++        .unwrap();
+         let base = make(false, false, false, None, false);
++        assert_ne!(base, full);
++        assert_ne!(make(true, false, false, None, false), full);
+         assert_eq!(base, make(false, false, false, None, false));
+         assert_ne!(base, make(true, false, false, None, false));
+         assert_ne!(base, make(false, true, false, None, false));
 diff --git a/src/parts.rs b/src/parts.rs
 --- a/src/parts.rs
 +++ b/src/parts.rs
-@@ -21,6 +21,8 @@
+@@ -4,6 +4,15 @@
+
+ #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct TurnParts {
++    /// Public progress, separate from reasoning summaries and assistant Markdown.
++    #[serde(default, skip_serializing_if = "String::is_empty")]
++    pub commentary: String,
++    /// Opaque local comparison tags, never raw native identifiers.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub turn_tag: Option<String>,
++    /// UTF-8 start offset and native message comparison tag in wire order.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub messages: Vec<(usize, String)>,
+     pub items: Vec<TurnPart>,
+     /// Last recognized native whole-turn snapshot. None means no authoritative list.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+@@ -21,6 +30,8 @@
          kind: ToolKind,
          outcome: ToolOutcome,
          changes: Vec<TurnDiff>,
@@ -1190,7 +1478,7 @@ diff --git a/src/parts.rs b/src/parts.rs
      },
  }
 
-@@ -57,3 +59,45 @@
+@@ -57,3 +68,45 @@
      Delete,
      Move { to: String },
  }

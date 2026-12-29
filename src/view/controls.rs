@@ -1,6 +1,8 @@
 //! The draft dialog and the composer use the same model/effort selectors.
 use super::*;
+use crate::agent::NativeAccess;
 use crate::{interaction::Model, report::Selection};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     IndexPath,
     menu::{DropdownMenu, PopupMenuItem},
@@ -228,6 +230,13 @@ impl Models {
 }
 impl Render for Models {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.controls(w, Some(cx))
+    }
+}
+impl Models {
+    // Use the same Select states, dimensions, labels and layout during generation.
+    pub(super) fn controls(&self, w: &Window, owner: Option<&Context<Self>>) -> Div {
+        let locked = owner.is_none();
         let compact = w.viewport_size().width < px(1440.);
         let empty = self.catalog.list.is_empty();
         h_flex()
@@ -249,7 +258,7 @@ impl Render for Models {
                         .menu_max_h(px(280.))
                         .accessibility_label("模型")
                         .search_placeholder("搜索模型名称或 ID")
-                        .disabled(self.loading),
+                        .disabled(self.loading || locked),
                 )
             })
             .when_some(self.effort.as_ref(), |el, state| {
@@ -260,7 +269,7 @@ impl Render for Models {
                         .w(px(if compact { 96. } else { 116. }))
                         .menu_width(px(152.))
                         .accessibility_label("推理强度")
-                        .disabled(self.loading),
+                        .disabled(self.loading || locked),
                 )
             })
             .child(
@@ -280,8 +289,10 @@ impl Render for Models {
                             .clone()
                             .unwrap_or_else(|| "从 Codex 读取模型，不发送消息".into()),
                     )
-                    .disabled(self.loading)
-                    .on_click(cx.listener(|s, _, w, cx| s.load(w, cx))),
+                    .disabled(self.loading || locked)
+                    .when_some(owner, |b, cx| {
+                        b.on_click(cx.listener(|s, _, w, cx| s.load(w, cx)))
+                    }),
             )
             .when_some(self.error.clone(), |el, e| {
                 el.child(
@@ -514,6 +525,40 @@ impl Desk {
         result
     }
 
+    fn change_access(&mut self, access: NativeAccess, cx: &mut Context<Self>) {
+        self.set_native_access(access, true, cx);
+        if self.data.total_turns == 0 {
+            self.prepare_new_codex(cx);
+        }
+        cx.notify();
+    }
+
+    fn confirm_full_access(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let (Some(scope), Some(ws)) = (self.settings_key(cx), self.workspace.as_ref()) else {
+            return;
+        };
+        let root = ws.root.display().to_string();
+        let owner = cx.weak_entity();
+        w.open_dialog(cx, move |dialog,_,_|{
+            let owner=owner.clone();
+            let scope=scope.clone();
+            dialog.title("允许 Codex 完全访问？")
+                .child(div().child(root.clone()))
+                .child(div().child("Codex 可无需逐次审批执行 Git 命令、访问项目外的文件和网络。请仅在信任项目代码及工具时开启。"))
+                .child(div().child("此选择将用于当前会话和本项目新建的 Codex 会话。切回受限模式会撤销此项目的完全访问授权。"))
+                .footer(h_flex().justify_end().gap_2()
+                    .child(Button::new("cancel-full-access").outline().label("取消").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(Button::new("confirm-full-access").primary().label("为此项目开启").on_click(move |_,w,cx|{
+                        w.close_dialog(cx);
+                        let _=owner.update(cx,|s,cx|{
+                            if s.settings_key(cx).as_ref()==Some(&scope) && !s.composer_blocked() && s.job.is_none() && s.data.background.is_none(){
+                                s.change_access(NativeAccess::Full,cx);
+                            }
+                        });
+                    })))
+        });
+    }
+
     pub(super) fn permission_menu(
         &self,
         disabled: bool,
@@ -521,27 +566,22 @@ impl Desk {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let native = self.native();
-        let write = self.agent_write;
+        let access = self.native_access(cx);
         use crate::session_settings::ApprovalMode;
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Permission {
-            Codex { write: bool, ask: bool },
+            Codex(NativeAccess),
             Acp { auto: bool },
         }
         use Permission::{Acp, Codex};
         let policy = self.approval_mode(cx);
         let auto_active = policy != ApprovalMode::Ask;
         let scope = self.settings_key(cx);
-        let ask = self.agents.ask;
+
         let owner = cx.weak_entity();
         let session = self.selected.clone();
         let title = if native {
-            match (write, ask) {
-                (true, true) => "可写 · 询问",
-                (false, true) => "只读 · 询问",
-                (true, false) => "工作区可写",
-                (false, false) => "只读",
-            }
+            access.label()
         } else if auto_active {
             "自动单次"
         } else {
@@ -552,48 +592,46 @@ impl Desk {
             .ghost()
             .disabled(disabled)
             .when(!compact, |b| {
-                b.icon(if native && !write {
+                b.icon(if native && !access.writes() {
                     I::Eye
                 } else {
                     I::FileText
                 })
             })
             .label(title)
+            .when(native && access == NativeAccess::Full, |b| {
+                b.text_color(rgb(palette().accent))
+            })
             .child(icon(I::ChevronDown, palette().muted, 12.))
             .tooltip(if native {
-                "Codex 沙箱与额外权限策略"
+                match access {
+                    NativeAccess::Full => {
+                        "完全访问 · 切回受限模式会撤销本项目授权，已开始的任务不受影响"
+                    }
+                    NativeAccess::Workspace => {
+                        "仅限工作区，.git 受保护。需要提交时可选择按需询问或完全访问"
+                    }
+                    _ => "Codex 权限 · 选择受限模式会撤销本项目完全访问授权",
+                }
             } else {
                 "本会话工具审批策略（提问、表单与安全警告仍会人工确认，永不自动授予永久权限）"
             })
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
                 menu = menu.label(if native {
-                    "Codex 权限模式（自动记住）"
+                    "Codex 权限 · 按项目记住"
                 } else {
-                    "审批策略（自动记住并沿用至新会话）"
+                    "ACP 审批 · 仅适用于智能体上报的请求"
                 });
                 let items: &[(&str, Permission)] = if native {
                     &[
+                        ("只读", Codex(NativeAccess::ReadOnly)),
+                        ("只读 · 按需询问", Codex(NativeAccess::ReadAsk)),
                         (
-                            "只读",
-                            Codex {
-                                write: false,
-                                ask: false,
-                            },
+                            "工作区可写 · 不申请额外权限",
+                            Codex(NativeAccess::Workspace),
                         ),
-                        (
-                            "工作区可写 · 自动放行",
-                            Codex {
-                                write: true,
-                                ask: false,
-                            },
-                        ),
-                        (
-                            "工作区可写 · 按需询问",
-                            Codex {
-                                write: true,
-                                ask: true,
-                            },
-                        ),
+                        ("工作区可写 · 按需询问", Codex(NativeAccess::WorkspaceAsk)),
+                        ("完全访问 · 无沙箱和逐次审批…", Codex(NativeAccess::Full)),
                     ]
                 } else {
                     &[
@@ -602,7 +640,7 @@ impl Desk {
                     ]
                 };
                 let selected = if native {
-                    Codex { write, ask }
+                    Codex(access)
                 } else {
                     Acp { auto: auto_active }
                 };
@@ -611,7 +649,7 @@ impl Desk {
                     let target = session.clone();
                     let scope = scope.clone();
                     menu = menu.item(PopupMenuItem::new(name).checked(selected == mode).on_click(
-                        move |_, _, cx| {
+                        move |_, w, cx| {
                             let _ = desk.update(cx, |s, cx| {
                                 if s.selected != target
                                     || s.settings_key(cx) != scope
@@ -631,13 +669,19 @@ impl Desk {
                                         };
                                         s.set_approval_mode(next, cx);
                                     }
-                                    Codex { write, ask } => {
-                                        if s.job.is_some() {
+                                    Codex(next) => {
+                                        if s.job.is_some()
+                                            || s.data.background.is_some()
+                                            || (next == NativeAccess::Full
+                                                && s.native_access(cx) == next)
+                                        {
                                             return;
                                         }
-                                        s.agent_write = write;
-                                        s.agents.ask = ask;
-                                        s.persist_native_policy(cx);
+                                        if next == NativeAccess::Full {
+                                            s.confirm_full_access(w, cx);
+                                            return;
+                                        }
+                                        s.change_access(next, cx);
                                     }
                                 }
                                 cx.notify();
@@ -686,8 +730,7 @@ mod tests {
                         s.selected.clone(),
                         "从项目名称中识别一个很长的会话标题".repeat(5),
                     )];
-                    s.agent_write = true;
-                    s.agents.ask = true;
+                    s.agents.access = super::NativeAccess::WorkspaceAsk;
                     let catalog = Catalog {
                         list: Arc::new(vec![Model {
                             model: "model".into(),
@@ -910,7 +953,7 @@ mod tests {
                 w.render_frame(cx);
                 assert!(w.find("confirm-create").visible());
                 w.press("escape", cx);
-                assert!(desk.read(cx).agent_write);
+                assert!(desk.read(cx).agents.access.writes());
                 w.render_frame(cx);
                 assert!(w.try_find("confirm-create").is_none());
             })
@@ -956,6 +999,73 @@ mod tests {
             });
         }
     }
+    #[cfg(feature = "ui-tests")]
+    #[gpui_kit::test]
+    fn full_access_confirmation_restore_and_project_revocation(cx: &mut gpui_kit::TestAppContext) {
+        use crate::{
+            Desk, Library, Preferences,
+            agent::NativeAccess,
+            session_settings::{SessionSettings, project_policy},
+            view::Tasks,
+        };
+        use gpui_kit::{AppContext, base::Root, px, size, test::TestWindowExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let db = root.join("db");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Library::load(&db));
+            cx.set_global(Preferences::load(&db));
+            cx.set_global(Tasks::default());
+        });
+        let mut desk = None;
+        let handle = cx.open_window(size(px(1080.), px(720.)), |w, cx| {
+            let view = cx.new(|cx| Desk::new(db.clone(), Some(root.clone()), w, cx));
+            desk = Some(view.clone());
+            Root::new(view, w, cx)
+        });
+        let desk = desk.unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            desk.update(cx, |s, cx| {
+                let profile = s.agents.all.iter_mut().find(|p| p.native()).unwrap();
+                profile.program = Some(root.join("mock"));
+                s.selected = profile.topic();
+                s.confirm_full_access(w, cx);
+            });
+            w.render_frame(cx);
+            w.click("cancel-full-access", cx);
+            assert_eq!(desk.read(cx).native_access(cx), NativeAccess::ReadOnly);
+            desk.update(cx, |s, cx| s.confirm_full_access(w, cx));
+            w.render_frame(cx);
+            w.click("confirm-full-access", cx);
+            assert_eq!(desk.read(cx).native_access(cx), NativeAccess::Full);
+            cx.set_global(SessionSettings::load(&db));
+            desk.update(cx, |s, cx| {
+                let original = s.selected.clone();
+                s.agents.access = NativeAccess::ReadOnly;
+                s.restore_native_policy(cx);
+                assert_eq!(s.native_access(cx), NativeAccess::Full);
+                let mut p = s.profile().unwrap().clone();
+                assert_eq!(
+                    project_policy(&root, "", &p, cx).unwrap().access(),
+                    NativeAccess::Full
+                );
+                assert!(project_policy(&root.join("other"), "", &p, cx).is_none());
+                p.args.push("--other-route".into());
+                assert!(project_policy(&root, "", &p, cx).is_none());
+                s.selected = s.profile().unwrap().topic();
+                assert_eq!(s.native_access(cx), NativeAccess::ReadOnly);
+                s.set_native_access(NativeAccess::WorkspaceAsk, true, cx);
+                s.selected = original;
+                s.restore_native_policy(cx);
+                assert_eq!(s.native_access(cx), NativeAccess::ReadOnly);
+                assert!(!s.write);
+            });
+        })
+        .unwrap();
+    }
+
     #[cfg(feature = "ui-tests")]
     #[gpui_kit::test]
     fn native_model_and_effort_survive_a_cold_reopen(cx: &mut gpui_kit::TestAppContext) {
@@ -1025,7 +1135,21 @@ mod tests {
                     })
                 );
                 assert!(!s.auto_once(cx));
+                cx.notify();
             });
+            w.render_frame(cx);
+            let ids = ["choose-model", "choose-effort", "load-models"];
+            let bounds = ids.map(|id| w.find(id).bounds());
+            desk.update(cx, |s, cx| {
+                s.loading = true;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(bounds, ids.map(|id| w.find(id).bounds()));
+            assert_eq!(
+                desk.read(cx).model_selection(cx).unwrap().effort.as_deref(),
+                Some("high")
+            );
         })
         .unwrap();
     }

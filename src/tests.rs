@@ -154,12 +154,9 @@ fn missing_cli_does_not_leave_a_phantom_receipt() {
 
 // Reproduce native notifications without contacting a service or using credentials.
 #[cfg(target_os = "linux")]
-#[test]
-fn codex_retry_is_scoped_and_routing_failure_does_not_resubmit() {
-    use crate::agent::{Activity, SessionPool};
+fn retry_request(ws: &Workspace, script: &str) -> Request {
     use std::os::unix::fs::PermissionsExt;
-    let tmp = tempdir().unwrap();
-    let program = tmp.path().join("mock-codex");
+    let program = ws.root.join("mock-codex");
     fs::write(&program,r#"#!/usr/bin/env python3
 import json,sys
 def send(**kwargs):
@@ -177,32 +174,45 @@ for line in sys.stdin:
         with open("submissions","a") as f:
             f.write("1")
         send(id=msg["id"],result={"turn":{"id":"current"}})
-        for thread,turn in [("saved","other"),("other","current"),("saved","current"),("saved","current")]:
-            send(method="error",params={"threadId":thread,"turnId":turn,"willRetry":True,"error":{"message":"private error"}})
-        send(method="turn/completed",params={"threadId":"saved","turn":{"id":"current","status":"failed","error":{"message":"workspace routing discovery failed: private"}}})
+__SCENARIO__
         continue
     else:
         result={"data":[]}
     send(id=msg["id"], result=result)
-"#).unwrap();
+"#.replace("__SCENARIO__",script)).unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-    let ws = Workspace::open(tmp.path()).unwrap();
-    let db = tmp.path().join("db");
     let profile = crate::profiles::parse("{}")
         .unwrap()
         .into_iter()
         .find(|p| p.native())
         .unwrap();
     let topic = profile.topic();
-    let req = Request::for_profile(
+    Request::for_profile(
         &profile,
         program,
-        db.clone(),
-        &ws,
+        ws.root.join("db"),
+        ws,
         &topic,
         "one".into(),
         "hello".into(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_retry_is_scoped_and_routing_failure_does_not_resubmit() {
+    use crate::agent::{Activity, SessionPool};
+    let tmp = tempdir().unwrap();
+    let ws = Workspace::open(tmp.path()).unwrap();
+    let req = retry_request(
+        &ws,
+        r#"        for thread,turn in [("saved","other"),("other","current"),("saved","current"),("saved","current")]:
+            send(method="error",params={"threadId":thread,"turnId":turn,"willRetry":True,"error":{"message":"private error"}})
+        send(method="turn/completed",params={"threadId":"saved","turn":{"id":"current","status":"failed","error":{"message":"workspace routing discovery failed: private"}}})
+"#,
     );
+    let db = req.db.clone();
+    let topic = req.key.parts()[3].to_owned();
     let pool = SessionPool::new();
     let (job, _) = Job::start_pooled(req, &pool).unwrap();
     wait_for(|| job.done());
@@ -216,6 +226,82 @@ for line in sys.stdin:
         "1"
     );
     assert!(ws.load(&db, &topic).unwrap().pending);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_retry_replaces_a_partly_consumed_long_draft_and_persists_one_answer() {
+    use crate::agent::{Activity, SessionPool};
+    let tmp = tempdir().unwrap();
+    let ws = Workspace::open(tmp.path()).unwrap();
+    let req = retry_request(
+        &ws,
+        r#"        def event(method, **data):
+            send(method=method,params=dict(threadId="saved",turnId="current",**data))
+        def complete(key,text):
+            event("item/completed",item=dict(id=key,type="agentMessage",text=text,phase="commentary" if key=="note" else "final_answer"))
+        complete("note","已检查。")
+        event("item/agentMessage/delta",itemId="draft",delta="旧稿🙂"*7500)
+        import time,os
+        for _ in range(500):
+            if os.path.exists("resume"): break
+            time.sleep(.01)
+        event("error",willRetry=True,error={"message":"transient"})
+        event("item/agentMessage/delta",itemId="draft",delta="新答复")
+        complete("draft","新答复"+"表格🙂"*5000)
+        complete("draft","新答复"+"表格🙂"*5000)
+        send(method="turn/completed",params={"threadId":"saved","turn":{"id":"current","status":"completed"}})
+"#,
+    );
+    let db = req.db.clone();
+    let topic = req.key.parts()[3].to_owned();
+    let pool = SessionPool::new();
+    let (job, _) = Job::start_pooled(req, &pool).unwrap();
+    let mut live = String::new();
+    wait_for(|| {
+        let (slice, _) = job.take_progress_bounded(true, Some(1024));
+        live.push_str(&slice.text);
+        live.contains("旧稿")
+    });
+    fs::write(tmp.path().join("resume"), "").unwrap();
+    wait_for(|| job.done());
+    let mut resets = 0;
+    loop {
+        let (slice, more) = job.take_progress_bounded(true, Some(1024));
+        if slice.replace_text {
+            live.clear();
+            resets += 1;
+        }
+        live.push_str(&slice.text);
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(resets, 1);
+    assert_eq!(*job.activity.borrow(), Activity::Finalizing);
+    let expected = format!("新答复{}", "表格🙂".repeat(5000));
+    assert_eq!(live.len(), expected.len());
+    assert_eq!(live, expected);
+    assert_eq!(job.finish().unwrap(), expected);
+    drop(pool);
+    let snapshot = ws.load(&db, &topic).unwrap();
+    assert!(!snapshot.pending);
+    assert_eq!(snapshot.turns.len(), 1);
+    assert_eq!(snapshot.turns[0].output, expected);
+    let parts = turnforge::Harness::open(&db)
+        .unwrap()
+        .turn_parts(&ws.key(&topic), &["one"])
+        .unwrap();
+    let part = &parts["one"];
+    assert_eq!(part.commentary, "已检查。");
+    assert_eq!(part.messages.len(), 1);
+    assert_eq!(part.messages[0].0, 0);
+    assert_eq!(part.turn_tag.as_deref().unwrap().len(), 64);
+    assert!(!serde_json::to_string(part).unwrap().contains("draft"));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("submissions")).unwrap(),
+        "1"
+    );
 }
 
 #[test]
@@ -243,8 +329,7 @@ fn app_server_resume_replay_cancel_and_crash() {
             environment: Default::default(),
             attachment: None,
             plan: false,
-            write,
-            ask: false,
+            access: crate::agent::NativeAccess::restricted(write, false),
             selection: None,
             input: prompt.into(),
             id: request.into(),
@@ -311,8 +396,7 @@ fn codex_approval_requires_opt_in_and_a_fresh_decision_on_resume() {
             environment: Default::default(),
             attachment: None,
             plan: false,
-            write: false,
-            ask,
+            access: crate::agent::NativeAccess::restricted(false, ask),
             input: "approval".into(),
             id: id.into(),
             selection: None,
@@ -364,8 +448,7 @@ fn unconfirmed_interrupt_keeps_receipt_pending() {
         environment: Default::default(),
         attachment: None,
         plan: false,
-        write: false,
-        ask: false,
+        access: Default::default(),
         selection: None,
         input: "hold".into(),
         id: "stall".into(),
@@ -398,8 +481,7 @@ fn stream_request(workspace: &Workspace) -> Request {
         environment: Default::default(),
         attachment: None,
         plan: false,
-        write: false,
-        ask: false,
+        access: Default::default(),
         selection: None,
         input: "stream".into(),
         id: "same-request".into(),
@@ -445,6 +527,10 @@ fn streaming_actions_move_with_follow_mode(cx: &mut gpui_kit::TestAppContext) {
             s.report_id = "same-request".into();
             s.status = "正在连接 Codex".into();
             s.start_reply(false);
+            assert_eq!(s.progress_label(), "正在收尾");
+            // Replay earlier UI states with this already settled fixture.
+            s.job.as_mut().unwrap().activity =
+                tokio::sync::watch::channel(crate::agent::Activity::Waiting).1;
             assert_eq!(s.progress_label(), "正在连接 Codex");
             cx.notify();
         });
@@ -545,6 +631,20 @@ fn streaming_actions_move_with_follow_mode(cx: &mut gpui_kit::TestAppContext) {
         w.render_frame(cx);
         assert_eq!(list.logical_scroll_top(), anchor);
         assert_eq!(w.find("latest").bounds(), before);
+        desk.update(cx, |s, cx| {
+            s.append_reply(&"旧稿🙂\n\n".repeat(3000), cx);
+            s.flush_revealed(cx);
+            assert!(s.transcript_list.item_count() > 1);
+            s.reset_retry_answer(cx);
+            assert_eq!(s.transcript_list.item_count(), 1);
+            assert_eq!(s.displayed_partial(), "");
+            s.append_reply(&"新稿🙂\n\n".repeat(1000), cx);
+            s.flush_revealed(cx);
+            assert_eq!(s.displayed_partial(), "新稿🙂\n\n".repeat(1000));
+            s.notify_timeline(cx);
+        });
+        w.render_frame(cx);
+        assert!(!desk.read(cx).follows_reply());
         cx.set_reduce_motion(true);
         w.click("latest", cx);
         w.render_frame(cx);
@@ -622,6 +722,9 @@ fn adaptive_drip_paces_markdown_safely_and_flushes_for_handoff(cx: &mut gpui_kit
             s.job = Some(job);
             s.question = "stream".into();
             s.report_id = "drip-request".into();
+            // The mock has already exited. Replay the two phases separately.
+            s.job.as_mut().unwrap().activity =
+                tokio::sync::watch::channel(crate::agent::Activity::Replying).1;
             s.start_reply(false);
             cx.notify();
         });
@@ -638,12 +741,13 @@ fn adaptive_drip_paces_markdown_safely_and_flushes_for_handoff(cx: &mut gpui_kit
         // Copy always returns full arrived Markdown even while drip is still pacing.
         w.click(("copy", 0usize), cx);
         assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), burst);
-        // Closing the table row and flushing commits the complete byte-identical reply.
+        // A terminal receipt reveals the tail immediately without an extra frame.
         let tail = " |\n| --- | --- |\n";
         let full = format!("{burst}{tail}");
         desk.update(cx, |s, cx| {
+            s.job.as_mut().unwrap().activity =
+                tokio::sync::watch::channel(crate::agent::Activity::Finalizing).1;
             s.append_reply(tail, cx);
-            s.flush_revealed(cx);
             assert_eq!(s.displayed_partial(), full);
             let saved = [turnforge::Turn {
                 request: "drip-request".into(),
@@ -822,8 +926,7 @@ fn catalog_and_dispatch_respect_selection_and_usage() {
         environment: Default::default(),
         attachment: None,
         plan: false,
-        write: false,
-        ask: false,
+        access: Default::default(),
         input: "inspect".into(),
         id: id.to_string(),
         selection: Some(Selection {
@@ -1046,6 +1149,7 @@ fn explicit_codex_session_opens_before_any_prompt_and_reuses_the_thread(
     let key = cx
         .update_window(handle.into(), |_, w, cx| {
             w.render_frame(cx);
+            w.click("agent-write", cx);
             w.click("confirm-create", cx);
             let s = desk.read(cx);
             s.workspace.as_ref().unwrap().key(&s.selected)
@@ -1131,8 +1235,7 @@ fn desk_reuses_global_agent_pool_across_turns_and_updates_status(
         environment: Default::default(),
         attachment: None,
         plan: false,
-        write: false,
-        ask: false,
+        access: Default::default(),
         selection: None,
         input: input.into(),
         id: id.into(),
@@ -1626,7 +1729,7 @@ fn detached_and_foreground_locks_isolate_sessions_without_blocking_parallel_topi
         let mut r = stream_request(&ws);
         r.key = ws.key(topic);
         r.db = root.root.join("state");
-        r.write = write;
+        r.access = crate::agent::NativeAccess::restricted(write, false);
         r
     };
     let guard = crate::worker::reserve(&request("project", "topic-a", true)).unwrap();
@@ -1951,7 +2054,7 @@ fn closing_desk_hands_off_live_turn_without_resubmitting(cx: &mut gpui_kit::Test
             s.watch_turn(s.current_session_key().unwrap(), s.task_serial, rx, cx);
             s.input
                 .update(cx, |i, cx| i.set_value("draft for live", w, cx));
-            s.agent_write = true;
+            s.agents.access = crate::agent::NativeAccess::Workspace;
         });
         w.render_frame(cx);
     })
@@ -1979,7 +2082,7 @@ fn closing_desk_hands_off_live_turn_without_resubmitting(cx: &mut gpui_kit::Test
             s.select("live".into(), w, cx);
             assert_eq!(s.report_id, "same-request");
             assert_eq!(s.input.read(cx).value().as_ref(), "draft for live");
-            assert!(!s.agent_write && !s.write && s.queue.paused);
+            assert!(!s.agents.access.writes() && !s.write && s.queue.paused);
             assert!(!s.job.as_ref().unwrap().done());
             assert_eq!(s.partial, "ready");
             // Closing the last window automatically hands off the live turn to BackgroundHost
@@ -2088,4 +2191,130 @@ fn native_approval_preview() {
             })
         }).detach();
     });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_checks_only_the_unresolved_turn_and_never_resubmits() {
+    for mode in ["inline", "scoped", "foreign"] {
+        let tmp = tempdir().unwrap();
+        let ws = Workspace::open(tmp.path()).unwrap();
+        let req=retry_request(&ws,&r#"        def event(method,**data):
+            send(method=method,params=dict(threadId="saved",turnId="current",**data))
+        event("error",willRetry=True,error={"message":"retrying"})
+        event("item/agentMessage/delta",itemId="a",delta="临时文本")
+        final=dict(id="a",type="agentMessage",text="已校正",phase="final_answer")
+        turn=dict(id="current",status="completed")
+        if "MODE"=="inline": turn.update(itemsView="full",items=[final])
+        send(method="turn/completed",params=dict(threadId="saved",turn=turn))
+        continue
+    elif method=="thread/items/list":
+        assert msg["params"]["turnId"]=="current" and msg["params"]["threadId"]=="saved"
+        with open("reads","a") as f: f.write("1")
+        send(id=msg["id"],result=dict(data=[dict(turnId="other" if "MODE"=="foreign" else "current",item=final)]))
+"#.replace("MODE",mode));
+        let db = req.db.clone();
+        let topic = req.key.parts()[3].to_owned();
+        let job = Job::start(req).unwrap().0;
+        wait_for(|| job.done());
+        let result = job.finish();
+        let snapshot = ws.load(&db, &topic).unwrap();
+        if mode == "foreign" {
+            assert!(result.is_err());
+            assert!(snapshot.pending);
+        } else {
+            assert_eq!(result.unwrap_or_else(|e| panic!("{mode}: {e}")), "已校正");
+            assert_eq!(snapshot.turns[0].output, "已校正");
+            assert!(!snapshot.pending);
+        }
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("reads")).unwrap_or_default(),
+            if mode == "inline" { "" } else { "1" }
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("submissions")).unwrap(),
+            "1"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_access_follows_foreground_and_background_requests() {
+    use crate::agent::{NativeAccess, SessionPool};
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempdir().unwrap();
+    let ws = Workspace::open(tmp.path()).unwrap();
+    let program = tmp.path().join("fake-permissions");
+    fs::write(&program,r#"#!/usr/bin/env python3
+import json,sys
+def send(**data):
+    print(json.dumps(data),flush=True)
+for line in sys.stdin:
+    m=json.loads(line)
+    if "id" not in m: continue
+    method=m["method"]
+    p=m["params"]
+    if method=="initialize":
+        result={"userAgent":"mock"}
+    elif method in ["thread/start","thread/resume"]:
+        sandbox=p["sandbox"]
+        kind={"read-only":"readOnly","workspace-write":"workspaceWrite","danger-full-access":"dangerFullAccess"}[sandbox]
+        policy=p["approvalPolicy"]
+        result=dict(thread=dict(id="native"),sandbox=dict(type=kind),model="mock",approvalPolicy=policy)
+    elif method=="turn/start":
+        assert p["effort"]=="xhigh"
+        with open(__file__+".log","a") as log: print(sandbox,policy,file=log)
+        send(id=m["id"],result=dict(turn=dict(id="turn")))
+        send(method="item/completed",params=dict(threadId="native",turnId="turn",item=dict(type="agentMessage",id="answer",text="ok")))
+        send(method="turn/completed",params=dict(threadId="native",turn=dict(id="turn",status="completed")))
+        continue
+    elif method=="thread/read":result=dict(thread=dict(id="native",model="mock",reasoningEffort="xhigh"))
+    elif method=="model/list":
+        result=dict(data=[dict(model="mock",supportedReasoningEfforts=[dict(reasoningEffort="xhigh")])])
+    else: result=dict(data=[])
+    send(id=m["id"],result=result)
+"#).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = crate::profiles::parse("{}")
+        .unwrap()
+        .into_iter()
+        .find(|p| p.native())
+        .unwrap();
+    let topic = profile.topic();
+    let make = |access| {
+        let mut r = Request::for_profile(
+            &profile,
+            program.clone(),
+            tmp.path().join("db"),
+            &ws,
+            &topic,
+            uuid::Uuid::new_v4().to_string(),
+            "hello".into(),
+        );
+        r.access = access;
+        r.selection = Some(crate::report::Selection {
+            model: "mock".into(),
+            effort: Some("xhigh".into()),
+        });
+        r
+    };
+    let pool = SessionPool::new();
+    for access in [
+        NativeAccess::Workspace,
+        NativeAccess::Full,
+        NativeAccess::WorkspaceAsk,
+        NativeAccess::ReadOnly,
+    ] {
+        let (job, _) = Job::start_pooled(make(access), &pool).unwrap();
+        wait_for(|| job.done());
+        assert_eq!(job.finish().unwrap(), "ok");
+    }
+    drop(pool);
+    let active = crate::worker::launch(make(NativeAccess::Full)).unwrap();
+    wait_for(|| !active.running());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("fake-permissions.log")).unwrap(),
+        "workspace-write never\ndanger-full-access never\nworkspace-write on-request\nread-only never\ndanger-full-access never\n"
+    );
 }

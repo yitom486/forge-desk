@@ -14,6 +14,8 @@ pub(crate) struct Summary {
     pub agent: String,
     pub write: bool,
     pub ask: bool,
+    #[serde(default)]
+    pub full_access: bool,
     pub started: u64,
     pub status: Status,
     #[serde(default)]
@@ -49,7 +51,11 @@ enum Query {
     Read {
         offset: usize,
         #[serde(default)]
+        revision: u64,
+        #[serde(default)]
         thought_offset: usize,
+        #[serde(default)]
+        commentary_revision: u64,
         initial: bool,
         shown: Option<Uuid>,
     },
@@ -58,6 +64,14 @@ enum Query {
 
 #[derive(Deserialize)]
 pub(crate) struct Update {
+    #[serde(default)]
+    pub activity: crate::agent::Activity,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub commentary_revision: u64,
+    #[serde(default)]
+    pub commentary: Option<String>,
     pub question: Option<String>,
     pub text: String,
     #[serde(default)]
@@ -71,6 +85,10 @@ pub(crate) struct Update {
 }
 #[derive(Serialize)]
 struct Slice<'a> {
+    activity: crate::agent::Activity,
+    revision: u64,
+    commentary_revision: u64,
+    commentary: Option<&'a str>,
     question: Option<&'a str>,
     text: &'a str,
     thought: &'a str,
@@ -81,7 +99,10 @@ struct Slice<'a> {
 }
 
 pub(super) struct State {
+    pub revision: u64,
     pub(super) meta: Summary,
+    pub commentary_revision: u64,
+    pub commentary: String,
     pub question: String,
     pub text: String,
     pub thought: String,
@@ -98,9 +119,12 @@ impl State {
             .map(|a| a.receipt(&request.input))
             .unwrap_or_else(|| request.input.clone());
         Self {
+            revision: 0,
             meta: Summary::new(request, id),
             question,
             text: String::new(),
+            commentary_revision: 0,
+            commentary: String::new(),
             thought: String::new(),
             title: None,
             tools: Vec::new(),
@@ -146,14 +170,22 @@ impl State {
             }
             Query::Read {
                 offset,
+                revision,
                 thought_offset,
+                commentary_revision,
                 initial,
                 shown,
             } => {
+                let offset = if revision == self.revision { offset } else { 0 };
                 let text = self.text.get(offset..).context("无效偏移")?;
                 let thought = self.thought.get(thought_offset..).unwrap_or("");
                 let current = self.pending.as_ref().map(Card::id);
                 Ok(serde_json::to_vec(&Slice {
+                    activity: self.meta.activity,
+                    revision: self.revision,
+                    commentary_revision: self.commentary_revision,
+                    commentary: (initial || self.commentary_revision != commentary_revision)
+                        .then_some(self.commentary.as_str()),
                     question: initial.then_some(self.question.as_str()),
                     text: &text[..text.floor_char_boundary(64 * 1024)],
                     thought: &thought[..thought.floor_char_boundary(16 * 1024)],
@@ -208,12 +240,14 @@ impl Active {
     }
     #[cfg(test)]
     pub(crate) fn read(&self, offset: usize, initial: bool, shown: Option<Uuid>) -> Result<Update> {
-        self.read_with_thought(offset, 0, initial, shown)
+        self.read_with_thought(offset, 0, 0, 0, initial, shown)
     }
     pub(crate) fn read_with_thought(
         &self,
         offset: usize,
+        revision: u64,
         thought_offset: usize,
+        commentary_revision: u64,
         initial: bool,
         shown: Option<Uuid>,
     ) -> Result<Update> {
@@ -221,7 +255,9 @@ impl Active {
             self.endpoint()?,
             Query::Read {
                 offset,
+                revision,
                 thought_offset,
+                commentary_revision,
                 initial,
                 shown,
             },
@@ -271,8 +307,10 @@ impl Summary {
                 .acp
                 .as_ref()
                 .map_or_else(|| "Codex".into(), |a| a.agent.clone()),
-            write: request.write || request.acp.is_some(),
-            ask: request.ask,
+            write: request.access.writes() || request.acp.is_some(),
+            ask: request.access.asks(),
+            full_access: request.access == crate::agent::NativeAccess::Full
+                && request.acp.is_none(),
             started: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -300,5 +338,60 @@ impl Summary {
                 _ => Observed::CheckReceipt,
             },
         )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retry_invalidates_stale_offsets_even_for_equal_length_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = crate::store::Workspace::open(tmp.path()).unwrap();
+    let profile = crate::profiles::parse("{}")
+        .unwrap()
+        .into_iter()
+        .find(|p| p.native())
+        .unwrap();
+    let request = Request::for_profile(
+        &profile,
+        "mock".into(),
+        tmp.path().join("db"),
+        &ws,
+        &profile.topic(),
+        "one".into(),
+        "hello".into(),
+    );
+    let mut state = State::new(&request, Uuid::new_v4());
+    state.text = "新稿".into();
+    state.thought = "进度".into();
+    state.revision = 1;
+    state.commentary_revision = 2;
+    state.commentary = "公开说明".into();
+    state.meta.activity = crate::agent::Activity::Finalizing;
+    let mut read = |offset, revision, commentary_revision| {
+        let body = state
+            .respond(Query::Read {
+                offset,
+                revision,
+                thought_offset: "进度".len(),
+                commentary_revision,
+                initial: false,
+                shown: None,
+            })
+            .unwrap();
+        serde_json::from_slice::<Update>(&body).unwrap()
+    };
+    for offset in ["旧稿".len(), 99999] {
+        let revised = read(offset, 0, 1);
+        assert_eq!(revised.commentary.as_deref(), Some("公开说明"));
+        assert_eq!(revised.text, "新稿");
+        assert_eq!(revised.revision, 1);
+        assert_eq!(revised.activity, crate::agent::Activity::Finalizing);
+        assert!(revised.thought.is_empty());
+        let tail = read(
+            revised.text.len(),
+            revised.revision,
+            revised.commentary_revision,
+        );
+        assert!(tail.text.is_empty() && tail.commentary.is_none());
     }
 }

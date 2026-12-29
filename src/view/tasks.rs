@@ -75,6 +75,7 @@ struct Info {
     request: String,
     write: bool,
     ask: bool,
+    full_access: bool,
     started: Instant,
 }
 impl Info {
@@ -86,6 +87,9 @@ impl Info {
             .into_owned()
     }
     fn access(&self) -> &'static str {
+        if self.full_access {
+            return "完全访问";
+        }
         match (self.write, self.ask) {
             (true, true) => "可写 · 按需询问",
             (false, true) => "只读 · 按需询问",
@@ -224,6 +228,7 @@ impl Tasks {
                     request,
                     write: m.write,
                     ask: m.ask,
+                    full_access: m.full_access,
                     started: Instant::now()
                         .checked_sub(Duration::from_secs(age))
                         .unwrap_or_else(Instant::now),
@@ -377,7 +382,8 @@ impl Desk {
             return None;
         };
         let agent = self.agent_name();
-        let write = self.agent_write || !self.native();
+        let access = self.native_access(cx);
+        let write = access.writes() || !self.native();
         let mut assigned = 0;
         let owner = cx.weak_entity();
         cx.update_global::<Tasks, _>(|tasks, _| {
@@ -389,7 +395,8 @@ impl Desk {
                     number: tasks.serial,
                     agent,
                     write,
-                    ask: self.agents.ask,
+                    ask: access.asks(),
+                    full_access: access == crate::agent::NativeAccess::Full,
                     root: ws.root.clone(),
                     topic: self.selected.clone(),
                     request: self.report_id.clone(),

@@ -87,13 +87,14 @@ impl Desk {
     // Keep the prepared session's runtime fingerprint identical to the submission.
     pub(crate) fn configure_turn(&self, request: &mut Request, cx: &App) {
         request.plan = self.agents.plan;
-        request.write = self.agent_write;
-        request.ask = self.native() && self.agents.ask;
+        request.access = self.native_access(cx);
         request.selection = self.model_selection(cx);
     }
 
     pub(crate) fn cancel_turn(&mut self, cx: &mut Context<Self>) {
-        if let Some(job) = &self.job {
+        if let Some(job) = &self.job
+            && !self.finalizing()
+        {
             self.cancelling = true;
             self.queue.paused = true;
             job.cancel();
@@ -135,7 +136,7 @@ impl Desk {
         if let Err(e) = cx.global::<view::Tasks>().check(
             &ws.root,
             &self.selected,
-            self.agent_write || !self.native(),
+            self.native_access(cx) != agent::NativeAccess::ReadOnly || !self.native(),
         ) {
             self.notice = Some(e.into());
             cx.notify();
@@ -223,6 +224,9 @@ impl Desk {
     }
 
     pub(crate) fn stop_background(&mut self, cx: &mut Context<Self>) {
+        if self.finalizing() {
+            return;
+        }
         let Some(task) = &self.data.background else {
             return;
         };
@@ -243,6 +247,8 @@ impl Desk {
         };
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
+            let mut revision = 0;
+            let mut commentary_revision = 0;
             let mut thought_offset = 0usize;
             loop {
                 // Off-screen sessions need only the lease. Resuming the UI pulls
@@ -272,7 +278,15 @@ impl Desk {
                             return (false, None, task.outcome());
                         }
                         let update = cursor.and_then(|(offset, t_off, initial, shown)| {
-                            task.read_with_thought(offset, t_off, initial, shown).ok()
+                            task.read_with_thought(
+                                offset,
+                                revision,
+                                t_off,
+                                commentary_revision,
+                                initial,
+                                shown,
+                            )
+                            .ok()
                         });
                         (true, update, None)
                     })
@@ -287,7 +301,6 @@ impl Desk {
                     (update, cursor)
                 {
                     let more = update.text.len() >= 65533;
-                    thought_offset += update.thought.len();
                     let _ = this.update(cx, |s, cx| {
                         if !s.is_current_session(&key)
                             || s.data.background.as_ref() != Some(&active)
@@ -297,6 +310,8 @@ impl Desk {
                         }
                         if let Some(question) = update.question {
                             s.question = question;
+                            s.reading.live_summary.clear();
+                            s.reading.live_commentary.clear();
                             s.partial.clear();
                             s.report = report::Report::default();
                             s.report_id = active.request_id();
@@ -306,7 +321,19 @@ impl Desk {
                             s.start_reply(true);
                             cx.notify();
                         }
-                        let mut changed = false;
+                        thought_offset += update.thought.len();
+                        let mut changed = revision != update.revision;
+                        if changed && !initial {
+                            s.reset_retry_answer(cx);
+                        }
+                        revision = update.revision;
+                        commentary_revision = update.commentary_revision;
+                        if let Some(text) = update.commentary {
+                            s.reading.live_commentary = text;
+                            changed = true;
+                        }
+                        changed |= s.turn_bar.remote_activity != update.activity;
+                        s.turn_bar.remote_activity = update.activity;
                         if !update.thought.is_empty() {
                             s.reading.live_summary.push_str(&update.thought);
                             changed = true;
@@ -339,6 +366,10 @@ impl Desk {
                             if s.append_reply(&update.text, cx) {
                                 changed = true;
                             }
+                        }
+                        if s.finalizing() && s.reading.has_uncommitted(s.partial.len()) {
+                            s.flush_revealed(cx);
+                            changed = true;
                         }
                         if changed {
                             s.notify_stream_progress(false, cx);
@@ -549,7 +580,7 @@ impl Desk {
         if let Err(message) = cx.global::<view::Tasks>().check(
             &ws.root,
             &self.selected,
-            self.agent_write || self.agents.ask || !self.native(),
+            self.native_access(cx) != agent::NativeAccess::ReadOnly || !self.native(),
         ) {
             self.notice = Some(message.to_owned());
             cx.notify();
@@ -632,6 +663,7 @@ impl Desk {
         self.status = launch_status(&label, *job.activity.borrow());
         self.job = Some(job);
         self.reading.live_summary.clear();
+        self.reading.live_commentary.clear();
         self.report_id = id;
 
         self.set_reply(cx.new(|cx| TextViewState::markdown("", cx)), cx);
@@ -792,7 +824,7 @@ impl Desk {
         let Some(parked) = self.sessions.get_mut(key) else {
             return false;
         };
-        drain_parked_progress(parked, &key.1, bounded, auto_approve, cx)
+        drain_parked_progress(parked, &self.db, key, bounded, auto_approve, cx)
     }
 
     pub(crate) fn apply_progress_slice(&mut self, bounded: bool, cx: &mut Context<Self>) -> bool {
@@ -821,6 +853,7 @@ impl Desk {
         // Once a reply spans several rows, ordinary text no longer changes
         // the height of the question, status and tool summary at the top.
         if update.text.is_empty()
+            || update.commentary.is_some()
             || !update.summary.is_empty()
             || update.report.is_some()
             || update.claimed.is_some()
@@ -842,7 +875,8 @@ impl Desk {
         self.reading.live_summary.push_str(&update.summary);
         let claimed_changed = update.claimed.is_some();
         let controls_changed = update.controls.is_some();
-        let non_text_changed = !update.summary.is_empty()
+        let non_text_changed = update.commentary.is_some()
+            || !update.summary.is_empty()
             || update.title.is_some()
             || update.form.is_some()
             || update.approval.is_some()
@@ -850,6 +884,9 @@ impl Desk {
             || update.stop_note.is_some()
             || update.report.is_some()
             || !update.status.is_empty();
+        if let Some(text) = update.commentary {
+            self.reading.live_commentary = text;
+        }
         if let Some(input) = update.claimed {
             self.question = input;
         }
@@ -888,12 +925,19 @@ impl Desk {
         if !update.status.is_empty() {
             self.status = update.status;
         }
-        let mut reveal_needs_timeline = false;
+        if update.replace_text {
+            self.reset_retry_answer(cx);
+        }
+        let mut reveal_needs_timeline = update.replace_text;
         if !update.text.is_empty() {
             self.turn_bar.last_delta = Some(Instant::now());
-            reveal_needs_timeline = self.append_reply(&update.text, cx);
+            reveal_needs_timeline |= self.append_reply(&update.text, cx);
         }
-        self.maybe_save_live_checkpoint(cx);
+        if self.finalizing() && self.reading.has_uncommitted(self.partial.len()) {
+            self.flush_revealed(cx);
+            reveal_needs_timeline = true;
+        }
+        self.maybe_save_live_checkpoint(update.replace_text, cx);
         if claimed_changed {
             cx.notify();
         } else if non_text_changed || reveal_needs_timeline || update.text.is_empty() {
@@ -902,7 +946,7 @@ impl Desk {
         more
     }
 
-    fn maybe_save_live_checkpoint(&mut self, cx: &mut Context<Self>) {
+    fn maybe_save_live_checkpoint(&mut self, replaced: bool, cx: &mut Context<Self>) {
         let Some(ws) = &self.workspace else { return };
         if self.report_id.is_empty() {
             return;
@@ -915,7 +959,7 @@ impl Desk {
             .count()
             + self.report.omitted;
         let cur_len = self.partial.len() + self.reading.live_summary.len() + completed_tools;
-        if cur_len == 0 || cur_len == self.last_checkpoint_len {
+        if !replaced && (cur_len == 0 || cur_len == self.last_checkpoint_len) {
             return;
         }
         if self
@@ -963,7 +1007,7 @@ impl Desk {
             }
             return;
         };
-        let _ = drain_parked_progress(parked, &key.1, false, auto_approve, cx);
+        let _ = drain_parked_progress(parked, &self.db, key, false, auto_approve, cx);
         let Some(job) = parked.job.take() else {
             return;
         };
@@ -1058,7 +1102,8 @@ impl Desk {
 
 pub(crate) fn drain_parked_progress(
     parked: &mut view::ParkedSession,
-    topic: &str,
+    db: &std::path::Path,
+    key: &view::SessionKey,
     bounded: bool,
     auto_approve: bool,
     cx: &mut App,
@@ -1085,12 +1130,15 @@ pub(crate) fn drain_parked_progress(
         parked.form.is_none() && parked.agent.approval.is_none(),
         max_bytes,
     );
+    if let Some(text) = update.commentary {
+        parked.reading.live_commentary = text;
+    }
     parked.reading.live_summary.push_str(&update.summary);
     if let Some(input) = update.claimed {
         parked.question = input;
     }
     if let Some(title) = update.title {
-        parked.data.set_title(topic, &title, &parked.question);
+        parked.data.set_title(&key.1, &title, &parked.question);
     }
     if let Some(form) = update.form {
         view::Tasks::alert(parked.task_serial, agent::Phase::WaitingForInput, cx);
@@ -1118,9 +1166,36 @@ pub(crate) fn drain_parked_progress(
     if !update.status.is_empty() {
         parked.status = update.status;
     }
+    if update.replace_text {
+        parked.partial.clear();
+        parked.reading.reset_live_answer();
+        parked.reply = cx.new(|cx| TextViewState::markdown("", cx));
+        parked.turn_bar.last_delta = None;
+    }
     if !update.text.is_empty() {
         parked.turn_bar.last_delta = Some(Instant::now());
         parked.partial.push_str(&update.text);
+    }
+    if update.replace_text && !parked.report_id.is_empty() {
+        let (db, key) = (db.to_owned(), key.clone());
+        let cp = crate::checkpoint::LiveCheckpoint {
+            request_id: parked.report_id.clone(),
+            question: parked.question.clone(),
+            partial: parked.partial.clone(),
+            thought: parked.reading.live_summary.clone(),
+            completed_tools: parked
+                .report
+                .steps
+                .iter()
+                .filter(|s| s.state == report::State::Done)
+                .count()
+                + parked.report.omitted,
+            updated_ms: store::now_ms(),
+        };
+        cx.background_spawn(async move {
+            crate::checkpoint::save(&db, &key.0, &key.1, cp);
+        })
+        .detach();
     }
     more
 }

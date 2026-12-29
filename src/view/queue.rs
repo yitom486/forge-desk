@@ -660,7 +660,11 @@ impl Desk {
     }
 
     pub(crate) fn interrupt_send_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.job.is_none() || self.submit_blocked() || !self.active_surface().is_transcript() {
+        if self.job.is_none()
+            || self.finalizing()
+            || self.submit_blocked()
+            || !self.active_surface().is_transcript()
+        {
             return;
         }
         let text = self.input.read(cx).value().to_string();
@@ -701,7 +705,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.job.is_none() || self.submit_blocked() {
+        if self.job.is_none() || self.finalizing() || self.submit_blocked() {
             return;
         }
         let sql_len = self.data.queued.len();
@@ -788,7 +792,7 @@ impl Desk {
     }
 
     pub(crate) fn stop_and_edit_active(&mut self, cx: &mut Context<Self>) {
-        if self.job.is_none() || self.cancelling || self.queue.editing {
+        if self.job.is_none() || self.finalizing() || self.cancelling || self.queue.editing {
             return;
         }
         let (body, attachments) = media_cache::parse_question_attachments(&self.question);
@@ -1043,7 +1047,7 @@ impl Desk {
         };
         let disabled = self.queue.editing || self.loading || self.cancelling || self.picking;
         let expanded = self.queue.expanded;
-        let busy = self.job.is_some();
+        let busy = self.job.is_some() && !self.finalizing();
         let sql_len = self.data.queued.len();
 
         v_flex()
@@ -1300,6 +1304,9 @@ impl Desk {
     }
 
     pub(crate) fn steer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.finalizing() {
+            return;
+        }
         let Some(steer) = self.job.as_ref().and_then(|job| job.steering.clone()) else {
             return;
         };

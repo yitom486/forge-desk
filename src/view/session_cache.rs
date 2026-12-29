@@ -66,9 +66,9 @@ pub(crate) enum Storage {
 impl ParkedSession {
     pub(super) fn change_window(&mut self) {
         self.agent.auto = false;
-        self.agent.agent_write = false;
+        self.agent.access = Default::default();
         self.agent.write = false;
-        self.agent.ask = false;
+
         self.queue.pause_all();
         self.queue.interrupt = Default::default();
         // Packing callbacks belong to the old window. The hot data is still intact.
@@ -464,10 +464,10 @@ impl SessionCache {
             if Profile::for_topic(old, topic) != Profile::for_topic(new, topic) {
                 let a = &mut session.agent;
                 a.auto = false;
-                a.agent_write = false;
+                a.access = Default::default();
                 a.write = false;
                 a.plan = false;
-                a.ask = false;
+
                 a.choices.clear();
                 a.controls = Default::default();
                 a.draft_options = Default::default();

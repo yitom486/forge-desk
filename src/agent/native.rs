@@ -17,12 +17,14 @@ pub(super) fn agent(request: &Request) -> Result<Agent, Error> {
     config.limits.setup = Duration::from_secs(20);
     config.limits.turn = Duration::from_secs(3600);
     config.limits.idle = Some(Duration::from_secs(300));
-    config.sandbox = if request.write {
+    config.sandbox = if request.access == super::NativeAccess::Full {
+        codex::Sandbox::DangerFullAccess
+    } else if request.access.writes() {
         codex::Sandbox::WorkspaceWrite
     } else {
         codex::Sandbox::ReadOnly
     };
-    config.approval = if request.ask {
+    config.approval = if request.access.asks() {
         codex::ApprovalPolicy::OnRequest
     } else {
         codex::ApprovalPolicy::Never

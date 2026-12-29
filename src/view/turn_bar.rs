@@ -6,6 +6,7 @@ use crate::agent::Phase;
 pub(crate) struct TurnBar {
     pub(crate) last_delta: Option<std::time::Instant>,
     pub(crate) phase: Option<Phase>,
+    pub(crate) remote_activity: crate::agent::Activity,
     direct_text: bool,
     receipt: Option<&'static str>,
     lookup: Option<Task<()>>,
@@ -34,7 +35,7 @@ impl TurnBar {
 
 fn waiting_label(seconds: u64, retry: Option<u32>) -> String {
     match retry {
-        Some(n) => format!("Codex 正在重试 · 第 {n} 次 · 本轮 {seconds} 秒"),
+        Some(n) => format!("智能体正在重试 · 第 {n} 次 · 本轮 {seconds} 秒"),
         None if seconds >= 30 => {
             format!("等待首条回复 · 本轮 {seconds} 秒 · 尚未收到内容，可检查网络或代理")
         }
@@ -44,6 +45,18 @@ fn waiting_label(seconds: u64, retry: Option<u32>) -> String {
 }
 
 impl Desk {
+    /// A completed native turn cannot accept more edits or an interrupt.
+    /// Keep its workspace claim until the durable receipt has settled.
+    pub(crate) fn finalizing(&self) -> bool {
+        let activity = self.job.as_ref().map(|j| *j.activity.borrow()).or_else(|| {
+            self.data
+                .background
+                .as_ref()
+                .map(|_| self.turn_bar.remote_activity)
+        });
+        activity == Some(crate::agent::Activity::Finalizing)
+    }
+
     fn check_current_receipt(&mut self, cx: &mut Context<Self>) {
         let Some(ws) = &self.workspace else { return };
         let root = ws.root.clone();
@@ -86,6 +99,7 @@ impl Desk {
         self.partial.is_empty()
             && self.report.steps.is_empty()
             && self.reading.live_summary.is_empty()
+            && self.reading.live_commentary.is_empty()
     }
 
     pub(crate) fn refresh_wait_clock(&mut self, cx: &mut Context<Self>) {
@@ -122,6 +136,8 @@ impl Desk {
             "等待审批".into()
         } else if self.form.is_some() {
             "等待回答".into()
+        } else if self.finalizing() {
+            "正在收尾".into()
         } else if let Some(job) = &self.job
             && job.phase() == Phase::Executing
             && let crate::agent::Activity::Retrying(n) = *job.activity.borrow()
@@ -139,7 +155,7 @@ impl Desk {
             match *job.activity.borrow() {
                 crate::agent::Activity::Thinking => "正在思考".into(),
                 crate::agent::Activity::Replying => "正在回复".into(),
-                _ if self.before_first_content() => {
+                crate::agent::Activity::Waiting if self.before_first_content() => {
                     waiting_label(job.started.elapsed().as_secs(), None)
                 }
                 activity => activity
@@ -147,6 +163,14 @@ impl Desk {
                     .unwrap_or("等待回复")
                     .into(),
             }
+        } else if self.data.background.is_some()
+            && self.turn_bar.remote_activity != crate::agent::Activity::Waiting
+        {
+            self.turn_bar
+                .remote_activity
+                .label(Phase::Executing)
+                .unwrap_or("后台执行中")
+                .into()
         } else if self.partial.is_empty() {
             if self.status.is_empty() {
                 "等待回复".into()

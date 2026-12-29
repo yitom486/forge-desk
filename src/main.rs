@@ -124,7 +124,7 @@ struct Desk {
     turn_bar: view::TurnBar,
     models: Option<Entity<view::Models>>,
     session_models: std::collections::HashMap<(PathBuf, String), view::Catalog>,
-    agent_write: bool,
+
     report: report::Report,
     report_id: String,
     tool_view: view::ToolView,
@@ -377,7 +377,7 @@ impl Desk {
             turn_bar: Default::default(),
             models: None,
             session_models: Default::default(),
-            agent_write: false,
+
             report: Default::default(),
             report_id: String::new(),
             tool_view: Default::default(),
@@ -904,8 +904,8 @@ impl Desk {
         // and armed interrupt-sends never auto-fire off-screen.
         self.queue.pause_all();
         self.queue.interrupt = Default::default();
-        let agent = self.agents.take_session(self.agent_write, self.write);
-        self.agent_write = false;
+        let agent = self.agents.take_session(self.write);
+        self.agents.access = Default::default();
         self.write = false;
         self.pending_action = view::PendingAction::Idle;
         self.loading = false;
@@ -1083,9 +1083,7 @@ impl Desk {
             self.tool_view = parked.tool_view;
             self.form = parked.form;
             self.queue = parked.queue;
-            let (agent_write, write) = self.agents.restore_session(parked.agent);
-            self.agent_write = agent_write;
-            self.write = write;
+            self.write = self.agents.restore_session(parked.agent);
             self.notice = switch_notice.or(parked.notice);
             self.loading = false;
             self.loading_older = false;
@@ -1114,7 +1112,7 @@ impl Desk {
             self.queue = Default::default();
             self.agents.reset();
             self.write = false;
-            self.agent_write = false;
+            self.agents.access = Default::default();
             self.restore_native_policy(cx);
             self.report = report::Report::default();
             self.report_id = String::new();

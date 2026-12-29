@@ -66,14 +66,22 @@ fn write_store(db: &Path, store: &Store) {
 }
 
 pub(crate) fn save(db: &Path, root: &Path, topic: &str, cp: LiveCheckpoint) {
-    if cp.request_id.is_empty()
-        || (cp.partial.is_empty() && cp.thought.is_empty() && cp.completed_tools == 0)
-    {
+    if cp.request_id.is_empty() {
         return;
     }
     let _guard = lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut store = read_store(db);
-    store.entries.insert(key(root, topic), cp);
+    let k = key(root, topic);
+    // Background saves can finish out of order. Keep an empty revision as
+    // a tombstone until the corresponding turn settles.
+    if store
+        .entries
+        .get(&k)
+        .is_some_and(|old| old.updated_ms > cp.updated_ms)
+    {
+        return;
+    }
+    store.entries.insert(k, cp);
     write_store(db, &store);
 }
 
@@ -105,13 +113,43 @@ pub(crate) fn load(
     store
         .entries
         .get(&key(root, topic))
-        .filter(|cp| cp.request_id == request_id)
+        .filter(|cp| {
+            cp.request_id == request_id
+                && (!cp.partial.is_empty() || !cp.thought.is_empty() || cp.completed_tools > 0)
+        })
         .cloned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_save_cannot_restore_withdrawn_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let db = root.join("db");
+        let save_text = |text: &str, updated_ms| {
+            save(
+                &db,
+                root,
+                "topic",
+                LiveCheckpoint {
+                    request_id: "one".into(),
+                    partial: text.into(),
+                    updated_ms,
+                    ..Default::default()
+                },
+            )
+        };
+        save_text("旧稿", 1);
+        save_text("", 2);
+        save_text("旧稿", 1);
+        assert!(load(&db, root, "topic", "one").is_none());
+        save_text("新稿", 3);
+        save_text("旧稿", 1);
+        assert_eq!(load(&db, root, "topic", "one").unwrap().partial, "新稿");
+    }
 
     #[test]
     fn checkpoint_roundtrips_matches_request_and_clears_file_when_empty() {

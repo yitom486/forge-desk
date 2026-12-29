@@ -608,6 +608,7 @@ mod tests {
                 request: "same-request".into(),
                 write: false,
                 ask: false,
+                full_access: false,
                 started: now,
                 agent: "Codex".into(),
             },

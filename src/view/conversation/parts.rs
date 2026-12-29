@@ -295,6 +295,14 @@ impl Transcript {
 }
 
 impl Reading {
+    pub(crate) fn reset_live_answer(&mut self) {
+        self.reset_drip_after_reload();
+        self.rows.live = AnswerParts {
+            first_row: self.rows.live.first_row,
+            ..Default::default()
+        };
+    }
+
     // A receipt may have been reconciled, or the stored text may have
     // changed under the same request ID. Only reuse byte-identical rows.
     pub(crate) fn unchanged_prefix(old: &[turnforge::Turn], new: &[turnforge::Turn]) -> usize {
@@ -319,6 +327,25 @@ impl Desk {
         } else {
             estimate::DEFAULT_ROW_HINT
         }
+    }
+
+    /// A retry revises only the live answer, without starting a new question,
+    /// reattaching the reader to the tail or dropping the tool history.
+    pub(crate) fn reset_retry_answer(&mut self, cx: &mut Context<Self>) {
+        let start = self.reading.rows.live.first_row;
+        self.partial.clear();
+        self.reading.reset_live_answer();
+        self.set_reply(cx.new(|cx| TextViewState::markdown("", cx)), cx);
+        self.reading.navigation.splice(
+            &self.transcript_list,
+            start..self.transcript_list.item_count(),
+            1,
+            self.current_row_hint(),
+        );
+        self.transcript_list.remeasure_items(start..start + 1);
+        self.turn_bar.last_delta = None;
+        self.last_checkpoint = None;
+        self.last_checkpoint_len = 0;
     }
 
     pub(crate) fn start_reply(&mut self, queued: bool) {
@@ -361,6 +388,7 @@ impl Desk {
 
     fn should_pace_stream(&self, cx: &App) -> bool {
         !cx.reduce_motion()
+            && !self.finalizing()
             && !self.cancelling
             && self.reading.window_active
             && self.follows_reply()

@@ -1,5 +1,6 @@
 //! Per-session and per-agent default choices.
 //! No prompts, answers, commands, raw paths or approval payloads.
+use crate::agent::NativeAccess;
 use crate::{
     Desk,
     interaction::{Choice, Controls, Role},
@@ -24,6 +25,72 @@ pub(crate) struct NativePolicy {
     pub write: bool,
     pub ask: bool,
     pub plan: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full: Option<uuid::Uuid>,
+}
+impl NativePolicy {
+    fn new(access: NativeAccess, plan: bool, grant: Option<uuid::Uuid>) -> Self {
+        Self {
+            write: access.writes() && access != NativeAccess::Full,
+            ask: access.asks(),
+            plan,
+            full: grant,
+        }
+    }
+    pub(crate) fn access(self) -> NativeAccess {
+        if self.full.is_some() {
+            NativeAccess::Full
+        } else {
+            NativeAccess::restricted(self.write, self.ask)
+        }
+    }
+}
+
+// Never inherit a sandbox exception from another root, launch profile or
+// project environment. Session-specific muted servers get their own scope.
+fn project_key(root: &Path, topic: &str, profile: &Profile, cx: &App) -> Option<String> {
+    let bytes = serde_json::to_vec(&(
+        "native-project-v1",
+        root.as_os_str().as_encoded_bytes(),
+        agent_key(profile)?,
+        crate::project_env::for_session(cx, root, topic),
+    ))
+    .ok()?;
+    Some(format!("{:x}", Sha256::digest(bytes)))
+}
+
+// Snapshot the grant as well as its scope. A dialog opened before revocation
+// cannot silently recreate an authorization that another window removed.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ProjectScope(String, Option<uuid::Uuid>);
+
+pub(crate) fn project_scope(
+    root: &Path,
+    topic: &str,
+    profile: &Profile,
+    cx: &App,
+) -> Option<ProjectScope> {
+    let key = project_key(root, topic, profile, cx)?;
+    let grant = cx
+        .try_global::<SessionSettings>()?
+        .agents
+        .get(&key)
+        .and_then(|s| s.native_policy)
+        .and_then(|p| p.full);
+    Some(ProjectScope(key, grant))
+}
+
+pub(crate) fn project_policy(
+    root: &Path,
+    topic: &str,
+    profile: &Profile,
+    cx: &App,
+) -> Option<NativePolicy> {
+    let key = project_key(root, topic, profile, cx)?;
+    cx.try_global::<SessionSettings>()?
+        .agents
+        .get(&key)?
+        .native_policy
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -397,20 +464,122 @@ impl Desk {
         }
     }
 
-    pub(crate) fn persist_native_policy(&mut self, cx: &mut Context<Self>) {
+    fn project_policy(&self, cx: &App) -> Option<NativePolicy> {
+        project_policy(
+            &self.workspace.as_ref()?.root,
+            &self.selected,
+            self.profile()?,
+            cx,
+        )
+    }
+
+    pub(crate) fn native_access(&self, cx: &App) -> NativeAccess {
         if !self.native() {
+            return NativeAccess::ReadOnly;
+        }
+        if self.agents.access == NativeAccess::Full {
+            let saved = self
+                .saved_settings(cx)
+                .and_then(|s| s.native_policy)
+                .and_then(|p| p.full);
+            if saved.is_none() || saved != self.project_policy(cx).and_then(|p| p.full) {
+                return NativeAccess::ReadOnly;
+            }
+        }
+        self.agents.access
+    }
+
+    pub(crate) fn persist_native_policy(&mut self, cx: &mut Context<Self>) {
+        self.set_native_access(self.native_access(cx), false, cx);
+    }
+
+    pub(crate) fn set_native_access(
+        &mut self,
+        access: NativeAccess,
+        explicit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.native() || self.job.is_some() || self.data.background.is_some() {
             return;
         }
-        let policy = NativePolicy {
-            write: self.agent_write,
-            ask: self.agents.ask,
-            plan: self.agents.plan,
+        let Some(root) = self.workspace.as_ref().map(|w| w.root.clone()) else {
+            return;
         };
-        self.edit_settings_with_defaults(
-            cx,
-            move |saved| saved.native_policy = Some(policy),
-            Some(move |defaults: &mut Saved| defaults.native_policy = Some(policy)),
-        );
+        let Some(profile) = self.profile() else {
+            return;
+        };
+        let (Some(session), Some(project)) = (
+            self.settings_key(cx),
+            project_key(&root, &self.selected, profile, cx),
+        ) else {
+            self.notice = Some("无法确定授权范围，请检查智能体配置。".into());
+            return;
+        };
+        let before = self.project_policy(cx);
+        let grant = if access == NativeAccess::Full {
+            let previous = before.and_then(|p| p.full);
+            if previous.is_none() && !explicit {
+                return;
+            }
+            Some(previous.unwrap_or_else(uuid::Uuid::new_v4))
+        } else {
+            None
+        };
+        let policy = NativePolicy::new(access, self.agents.plan, grant);
+        let project_policy = if !explicit && let Some(previous) = before {
+            NativePolicy {
+                plan: self.agents.plan,
+                ..previous
+            }
+        } else {
+            policy
+        };
+        let changed = self.agents.access != access;
+        let persist = cx.update_global::<SessionSettings, _>(|store, _| {
+            let old = store.entries.get(&session).cloned();
+            let old_project = store.agents.get(&project).cloned();
+            store
+                .entries
+                .entry(session.clone())
+                .or_default()
+                .native_policy = Some(policy);
+            store
+                .agents
+                .entry(project.clone())
+                .or_default()
+                .native_policy = Some(project_policy);
+            if store.save(&self.db).is_ok() {
+                return true;
+            }
+            if grant.is_some() {
+                for (map, id, prior) in [
+                    (&mut store.entries, session, old),
+                    (&mut store.agents, project, old_project),
+                ] {
+                    if let Some(value) = prior {
+                        map.insert(id, value);
+                    } else {
+                        map.remove(&id);
+                    }
+                }
+            }
+            false
+        });
+        if !persist {
+            if grant.is_some() {
+                self.notice = Some("无法保存项目授权，未开启新的完全访问权限。".into());
+                return;
+            }
+            self.notice = Some("权限调整仅本次运行生效，重启后请检查项目授权。".into());
+        }
+        self.agents.access = access;
+        if let Some(pool) = cx.try_global::<crate::AgentPool>() {
+            if before.and_then(|p| p.full).is_some() && project_policy.full.is_none() {
+                pool.0.evict_workspace(&root);
+            } else if changed && let Some(ws) = &self.workspace {
+                pool.0.evict_key(&ws.key(&self.selected));
+            }
+        }
     }
 
     pub(crate) fn restore_native_policy(&mut self, cx: &App) {
@@ -418,8 +587,8 @@ impl Desk {
             return;
         }
         if let Some(policy) = self.saved_settings(cx).and_then(|s| s.native_policy) {
-            self.agent_write = policy.write;
-            self.agents.ask = policy.ask;
+            self.agents.access = policy.access();
+            self.agents.access = self.native_access(cx);
             self.agents.plan = policy.plan;
         }
     }
@@ -434,13 +603,9 @@ impl Desk {
             if self
                 .saved_settings(cx)
                 .is_none_or(|s| s.native_policy.is_none())
-                && (self.agent_write || self.agents.ask || self.agents.plan)
+                && (self.native_access(cx) != NativeAccess::ReadOnly || self.agents.plan)
             {
-                let policy = NativePolicy {
-                    write: self.agent_write,
-                    ask: self.agents.ask,
-                    plan: self.agents.plan,
-                };
+                let policy = NativePolicy::new(self.native_access(cx), self.agents.plan, None);
                 self.edit_settings(cx, |saved| saved.native_policy = Some(policy));
             }
         } else if self

@@ -233,11 +233,96 @@ diff --git a/src/adapters/codex/events.rs b/src/adapters/codex/events.rs
 diff --git a/src/adapters/codex/turn.rs b/src/adapters/codex/turn.rs
 --- a/src/adapters/codex/turn.rs
 +++ b/src/adapters/codex/turn.rs
-@@ -215,7 +215,15 @@
+@@ -4,10 +4,27 @@
+ use futures_util::FutureExt;
+ use serde_json::{Value, json};
+ use std::{
+-    collections::{HashMap, VecDeque},
++    collections::VecDeque,
+     future::{Future, pending},
+ };
+ use tokio::time::{Instant, timeout_at};
++
++/// Edits to the assistant text of a single native turn.
++pub enum TextEdit<'a> {
++    /// Streamed text, including any missing suffix on item completion.
++    Append(&'a str),
++    /// Replace the visible answer and the separate progress transcript together.
++    Snapshot {
++        /// Current answer, including stable partial answers.
++        answer: &'a str,
++        /// Confirmed public commentary only.
++        progress: &'a str,
++    },
++    /// Native IDs and UTF-8 start offsets for this settled answer, in order.
++    Boundaries(&'a [(&'a str, usize)]),
++    /// The matching turn completed. The connection may still be settling.
++    Finalizing,
++}
+
+ impl Conversation {
+     /// Stream assistant text in order. Returns the completed native turn ID.
+@@ -74,6 +91,36 @@
+         receiver: Option<super::SteeringReceiver>,
+         cancel: impl Future<Output = ()>,
+         mut emit: impl FnMut(&str),
++    ) -> Result<String, Error> {
++        self.run_stream(blocks, receiver, cancel, false, false, |edit| {
++            if let TextEdit::Append(text) = edit {
++                emit(text);
++            }
++        })
++        .await
++    }
++
++    /// Like prompt_blocks_until, with optional steering and retry-aware text edits.
++    pub async fn prompt_with_edits(
++        &mut self,
++        blocks: Vec<ContentBlock>,
++        receiver: Option<super::SteeringReceiver>,
++        cancel: impl Future<Output = ()>,
++        separate_progress: bool,
++        emit: impl FnMut(TextEdit<'_>),
++    ) -> Result<String, Error> {
++        self.run_stream(blocks, receiver, cancel, true, separate_progress, emit)
++            .await
++    }
++
++    async fn run_stream(
++        &mut self,
++        blocks: Vec<ContentBlock>,
++        receiver: Option<super::SteeringReceiver>,
++        cancel: impl Future<Output = ()>,
++        structured: bool,
++        separate_progress: bool,
++        mut emit: impl FnMut(TextEdit<'_>),
+     ) -> Result<String, Error> {
+         crate::prompt::validate(&blocks)?;
+         let mut cancel = std::pin::pin!(cancel);
+@@ -174,10 +221,7 @@
+             s.accepted = true;
+         });
+         self.usage.begin();
+-        let mut output = Output {
+-            remaining: limits.text_bytes,
+-            items: HashMap::new(),
+-        };
++        let mut output = Output::new(limits.text_bytes, structured, separate_progress);
+         let mut requests = Requests::default();
+         let mut inbox = super::steer::Inbox::new(receiver, caps);
+         while stop.is_none() {
+@@ -215,7 +259,22 @@
              let method = string(&msg["method"])?;
              let params = &msg["params"];
              let matches = params["threadId"] == *thread && params["turnId"] == turn;
 -            if matches {
++            if matches
++                && params["item"]["type"] == "agentMessage"
++                && (params["item"].get("threadId").is_some_and(|v| v != thread)
++                    || params["item"].get("turnId").is_some_and(|v| v != &turn))
++            {
++                return Err(Error::SessionMismatch);
++            }
 +            // Terminal notifications carry their ID inside turn, not turnId.
 +            // Match the same scope as the retry and settlement branches below.
 +            if matches
@@ -250,3 +335,658 @@ diff --git a/src/adapters/codex/turn.rs b/src/adapters/codex/turn.rs
                  self.config
                      .detail(&self.events, thread, &turn, method, &msg);
              }
+@@ -234,12 +293,43 @@
+                         _ => Outcome::Unknown,
+                     }
+                 });
++                if status == "completed" {
++                    emit(TextEdit::Finalizing);
++                }
+                 drop(requests);
+                 let until = deadline.min(Instant::now() + limits.cancel_grace);
+                 timeout_at(until, inbox.drain(&mut wire, &turn))
+                     .await
+                     .map_err(|_| Error::TimedOut)??;
+                 self.wire = Some(wire);
++                if status == "completed" && structured {
++                    let finished = &params["turn"];
++                    let mut verified = false;
++                    if finished["itemsView"] == "full"
++                        && let Some(items) = finished["items"].as_array()
++                    {
++                        if items.iter().any(|item| {
++                            item.get("threadId").is_some_and(|v| v != thread)
++                                || item.get("turnId").is_some_and(|v| v != &turn)
++                        }) {
++                            return Err(Error::SessionMismatch);
++                        }
++                        verified = output.reconcile(items, limits.text_bytes, &mut emit)?;
++                    }
++                    if !verified && output.ambiguous() {
++                        // A terminal notification is not proof that a partial
++                        // stream survived a retry. Read only this exact turn.
++                        let end =
++                            deadline.min(Instant::now() + std::time::Duration::from_millis(1500));
++                        let items = timeout_at(end, self.saved_messages(&turn, limits.text_bytes))
++                            .await
++                            .map_err(|_| Error::TimedOut)??;
++                        if !output.reconcile(&items, limits.text_bytes, &mut emit)? {
++                            return Err(Error::InvalidResponse);
++                        }
++                    }
++                    output.boundaries(&mut emit);
++                }
+                 if status != "completed" {
+                     self.usage = super::usage::Meter::default();
+                 }
+@@ -256,7 +346,7 @@
+                 && params["willRetry"] == true
+                 && (matches || (params["threadId"] == *thread && params["turnId"].is_null()))
+             {
+-                output.items.clear();
++                output.retry(matches, &mut emit);
+                 self.events
+                     .publish(SessionEvent::Notice(crate::adapters::events::Notice::Retry));
+             } else if matches {
+@@ -331,9 +421,11 @@
+                         sink(event);
+                     }
+                 }
+-                match output.push(method, params, &mut |text: &str| {
+-                    emit(text);
+-                    self.events.text(text);
++                match output.push(method, params, &mut |edit| {
++                    if let TextEdit::Append(text) = &edit {
++                        self.events.text(text);
++                    }
++                    emit(edit);
+                 }) {
+                     Ok(()) => (),
+                     Err(Error::OutputLimit) => stop = Some(stopping(Error::OutputLimit)),
+@@ -462,46 +554,9 @@
+     Ok(())
+ }
+
+-struct Output {
+-    remaining: usize,
+-    items: HashMap<String, String>,
+-}
+-
+-impl Output {
+-    fn push(
+-        &mut self,
+-        method: &str,
+-        params: &Value,
+-        emit: &mut impl FnMut(&str),
+-    ) -> Result<(), Error> {
+-        let item = &params["item"];
+-        let (id, text, complete) = match method {
+-            "item/agentMessage/delta" => (string(&params["itemId"])?, &params["delta"], false),
+-            "item/completed" if item["type"] == "agentMessage" => {
+-                (string(&item["id"])?, &item["text"], true)
+-            }
+-            _ => return Ok(()),
+-        };
+-        let mut part = text.as_str().ok_or(Error::InvalidResponse)?;
+-        if complete && let Some(seen) = self.items.remove(id) {
+-            part = part.strip_prefix(&seen).ok_or(Error::InvalidResponse)?;
+-        }
+-        if !part.is_empty() {
+-            self.remaining = self
+-                .remaining
+-                .checked_sub(part.len())
+-                .ok_or(Error::OutputLimit)?;
+-            if !complete {
+-                if id.len() > 1024 || (self.items.len() >= 256 && !self.items.contains_key(id)) {
+-                    return Err(Error::OutputLimit);
+-                }
+-                self.items.entry(id.to_owned()).or_default().push_str(part);
+-            }
+-            emit(part);
+-        }
+-        Ok(())
+-    }
+-}
++#[path = "messages.rs"]
++mod messages;
++use messages::Output;
+
+ fn plan_update(params: &serde_json::Value) -> Option<agent_client_protocol::v1::schema::Plan> {
+     use agent_client_protocol::v1::schema::{Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus};
+diff --git a/src/adapters/codex/mod.rs b/src/adapters/codex/mod.rs
+--- a/src/adapters/codex/mod.rs
++++ b/src/adapters/codex/mod.rs
+@@ -29,6 +29,7 @@
+ mod steer;
+ mod turn;
+ pub use steer::{Steering, SteeringReceiver, steering};
++pub use turn::TextEdit;
+ mod wire;
+
+ pub use super::limits::Limits;
+@@ -346,10 +347,11 @@
+     Ok(identity.to_owned())
+ }
+ fn verify_settings(params: &Value, result: &Value) -> Result<(), Error> {
+-    let sandbox = if params["sandbox"] == "read-only" {
+-        "readOnly"
+-    } else {
+-        "workspaceWrite"
++    let sandbox = match params["sandbox"].as_str() {
++        Some("read-only") => "readOnly",
++        Some("workspace-write") => "workspaceWrite",
++        Some("danger-full-access") => "dangerFullAccess",
++        _ => return Err(Error::Configuration),
+     };
+     if result["sandbox"]["type"] != sandbox
+         || result["approvalPolicy"] != params["approvalPolicy"]
+@@ -361,3 +363,24 @@
+     }
+     Ok(())
+ }
++
++#[test]
++fn verify_explicit_sandbox_on_open_and_resume() {
++    let modes = [
++        (Sandbox::ReadOnly, "readOnly"),
++        (Sandbox::WorkspaceWrite, "workspaceWrite"),
++        (Sandbox::DangerFullAccess, "dangerFullAccess"),
++    ];
++    for (sandbox, expected) in modes {
++        let mut cfg = Config::default();
++        cfg.sandbox = sandbox;
++        cfg.approval = ApprovalPolicy::Never;
++        let p = cfg
++            .thread_params(&std::env::current_dir().unwrap())
++            .unwrap();
++        for (_, actual) in modes {
++            let reply = json!({"sandbox":{"type":actual},"approvalPolicy":"never"});
++            assert_eq!(verify_settings(&p, &reply).is_ok(), expected == actual);
++        }
++    }
++}
+diff --git a/src/adapters/codex/history.rs b/src/adapters/codex/history.rs
+--- a/src/adapters/codex/history.rs
++++ b/src/adapters/codex/history.rs
+@@ -93,6 +93,40 @@
+ }
+
+ impl Conversation {
++    /// Bounded, exact-turn recovery. Do not fall back to reading an entire thread.
++    pub(super) async fn saved_messages(
++        &mut self,
++        turn_id: &str,
++        mut budget: usize,
++    ) -> Result<Vec<Value>, Error> {
++        let mut pages = Pages::new(
++            self,
++            "thread/items/list",
++            64,
++            json!({"sortDirection":"asc","turnId":turn_id}),
++            |entry| {
++                let i = &entry["item"];
++                Ok((i["type"]=="agentMessage").then(|| json!({"type":"agentMessage","id":i["id"],"text":i["text"],"phase":i["phase"]})))
++            },
++        )?;
++        let mut all = Vec::new();
++        for _ in 0..64 {
++            let Some(page) = pages.next_page().await? else {
++                return Ok(all);
++            };
++            for item in page {
++                if string(&item["id"])?.len() > 1024 || all.len() >= 4096 {
++                    return Err(Error::OutputLimit);
++                }
++                budget = budget
++                    .checked_sub(item["text"].as_str().ok_or(Error::InvalidResponse)?.len())
++                    .ok_or(Error::OutputLimit)?;
++                all.push(item);
++            }
++        }
++        Err(Error::OutputLimit)
++    }
++
+     /// Read newest turns first, without loading individual items.
+     pub fn turns(&mut self, limit: u32) -> Result<Pages<'_, TurnSummary>, Error> {
+         Pages::new(
+@@ -213,6 +247,15 @@
+             {
+                 return Err(Error::InvalidResponse);
+             }
++            if entry["item"]
++                .get("threadId")
++                .is_some_and(|v| *v != self.params["threadId"])
++                || entry["item"]
++                    .get("turnId")
++                    .is_some_and(|v| *v != entry["turnId"])
++            {
++                return Err(Error::SessionMismatch);
++            }
+             if let Some(decoded) = (self.decode)(entry)? {
+                 visible.push(decoded);
+             }
+diff --git a/src/adapters/codex/messages.rs b/src/adapters/codex/messages.rs
+new file mode 100644
+--- /dev/null
++++ b/src/adapters/codex/messages.rs
+@@ -0,0 +1,294 @@
++//! One turn-local transcript. Deltas are provisional; completed items are authoritative.
++use super::{Error, TextEdit, Value, string};
++use std::collections::HashMap;
++
++#[derive(Default)]
++struct Message {
++    text: String,
++    commentary: bool,
++    done: bool,
++}
++
++pub(super) struct Output {
++    remaining: usize,
++    ids: HashMap<String, usize>,
++    ordered: Vec<Message>,
++    structured: bool,
++    retried: bool,
++    separate: bool,
++    dirty: bool,
++}
++
++impl Output {
++    pub(super) fn new(limit: usize, structured: bool, separate: bool) -> Self {
++        Self {
++            remaining: limit,
++            ids: HashMap::new(),
++            ordered: Vec::new(),
++            structured,
++            retried: false,
++            separate,
++            dirty: false,
++        }
++    }
++
++    fn slot(&mut self, id: &str) -> Result<usize, Error> {
++        if let Some(&ix) = self.ids.get(id) {
++            return Ok(ix);
++        }
++        if id.len() > 1024 || self.ids.len() >= 4096 {
++            return Err(Error::OutputLimit);
++        }
++        let ix = self.ordered.len();
++        self.ids.insert(id.to_owned(), ix);
++        self.ordered.push(Message::default());
++        Ok(ix)
++    }
++
++    // This path runs on revisions, never on ordinary streaming deltas.
++    fn snapshot(&mut self, emit: &mut impl FnMut(TextEdit<'_>)) {
++        self.dirty = false;
++        let mut answer = String::new();
++        let mut progress = String::new();
++        for m in &self.ordered {
++            if m.commentary {
++                if m.done && !m.text.is_empty() {
++                    if !progress.is_empty() {
++                        progress.push_str("\n\n");
++                    }
++                    progress.push_str(&m.text);
++                }
++            } else {
++                answer.push_str(&m.text);
++            }
++        }
++        emit(TextEdit::Snapshot {
++            answer: &answer,
++            progress: &progress,
++        });
++    }
++
++    pub(super) fn retry(&mut self, scoped: bool, emit: &mut impl FnMut(TextEdit<'_>)) {
++        self.retried = true;
++        // A thread-wide notice alone cannot invalidate a specific item.
++        if !scoped {
++            return;
++        }
++        let mut changed = false;
++        // Preserve confirmed messages and their order. An abandoned ID can be
++        // reused by the next attempt. Do not refund the transport byte budget.
++        let mut next = 0;
++        let mut remap = vec![None; self.ordered.len()];
++        for (i, m) in self.ordered.iter().enumerate() {
++            if m.done {
++                remap[i] = Some(next);
++                next += 1;
++            } else {
++                changed |= !m.commentary && !m.text.is_empty();
++            }
++        }
++        self.ids.retain(|_, i| {
++            if let Some(n) = remap[*i] {
++                *i = n;
++                true
++            } else {
++                false
++            }
++        });
++        self.ordered.retain(|m| m.done);
++        if (changed || self.dirty) && self.structured {
++            self.snapshot(emit);
++        }
++    }
++
++    pub(super) fn push(
++        &mut self,
++        method: &str,
++        p: &Value,
++        emit: &mut impl FnMut(TextEdit<'_>),
++    ) -> Result<(), Error> {
++        let item = &p["item"];
++        let (id, text, done) = match method {
++            "item/agentMessage/delta" => (string(&p["itemId"])?, &p["delta"], false),
++            "item/started" if self.structured && item["type"] == "agentMessage" => {
++                let ix = self.slot(string(&item["id"])?)?;
++                if !self.ordered[ix].done && self.ordered[ix].text.is_empty() {
++                    self.ordered[ix].commentary = self.separate && item["phase"] == "commentary";
++                }
++                return Ok(());
++            }
++            "item/completed" if item["type"] == "agentMessage" => {
++                (string(&item["id"])?, &item["text"], true)
++            }
++            _ => return Ok(()),
++        };
++        let text = text.as_str().ok_or(Error::InvalidResponse)?;
++        let ix = self.slot(id)?;
++        let last = ix + 1 == self.ordered.len();
++        let m = &mut self.ordered[ix];
++        if m.done {
++            return Ok(());
++        }
++        let commentary = self.separate
++            && match item["phase"].as_str() {
++                Some("commentary") => true,
++                Some("partial_answer" | "final_answer") => false,
++                _ => m.commentary,
++            };
++        let suffix = if done {
++            text.strip_prefix(&m.text)
++        } else {
++            Some(text)
++        };
++        if !self.structured && suffix.is_none() {
++            return Err(Error::InvalidResponse);
++        }
++        let charge = suffix.unwrap_or(text).len();
++        self.remaining = self
++            .remaining
++            .checked_sub(charge)
++            .ok_or(Error::OutputLimit)?;
++        let revise = commentary != m.commentary || suffix.is_none();
++        m.commentary = commentary;
++        m.done = done;
++        if done && suffix.is_none() {
++            m.text.clear();
++        }
++        m.text.push_str(suffix.unwrap_or(text));
++        // Do not rebuild the transcript on every interleaved token. Flush
++        // earlier-item edits on the next completed item or terminal receipt.
++        if self.structured && !last && !commentary && charge != 0 {
++            self.dirty = true;
++        }
++        if self.structured && done && (revise || commentary || self.dirty) {
++            self.snapshot(emit);
++        } else if self.dirty {
++            return Ok(());
++        } else if !commentary
++            && let Some(delta) = suffix
++            && !delta.is_empty()
++        {
++            emit(TextEdit::Append(delta));
++        }
++        Ok(())
++    }
++
++    pub(super) fn boundaries(&mut self, emit: &mut impl FnMut(TextEdit<'_>)) {
++        if self.dirty {
++            self.snapshot(emit);
++        }
++        let mut ids = vec![""; self.ordered.len()];
++        for (id, &ix) in &self.ids {
++            ids[ix] = id;
++        }
++        let mut offset = 0;
++        let mut entries = Vec::new();
++        for (id, m) in ids.into_iter().zip(&self.ordered) {
++            if !m.commentary && !m.text.is_empty() {
++                entries.push((id, offset));
++                offset += m.text.len();
++            }
++        }
++        emit(TextEdit::Boundaries(&entries));
++    }
++
++    pub(super) fn ambiguous(&self) -> bool {
++        let pending = self.ordered.iter().any(|m| !m.done && !m.text.is_empty());
++        let confirmed = self
++            .ordered
++            .iter()
++            .any(|m| m.done && !m.commentary && !m.text.is_empty());
++        // Legacy streams with only deltas have no competing final item.
++        self.structured
++            && ((self.retried && !confirmed) || (pending && (self.retried || confirmed)))
++    }
++
++    /// Accept a complete authoritative set atomically, never a display summary.
++    pub(super) fn reconcile(
++        &mut self,
++        items: &[Value],
++        limit: usize,
++        emit: &mut impl FnMut(TextEdit<'_>),
++    ) -> Result<bool, Error> {
++        if !self.structured || items.is_empty() {
++            return Ok(false);
++        }
++        let mut next = Self::new(limit, true, self.separate);
++        for item in items.iter().filter(|i| i["type"] == "agentMessage") {
++            let id = string(&item["id"])?;
++            let text = item["text"].as_str().ok_or(Error::InvalidResponse)?;
++            let ix = next.slot(id)?;
++            if next.ordered[ix].done {
++                return Err(Error::InvalidResponse);
++            }
++            next.remaining = next
++                .remaining
++                .checked_sub(text.len())
++                .ok_or(Error::OutputLimit)?;
++            let commentary = self.separate
++                && match item["phase"].as_str() {
++                    Some("commentary") => true,
++                    Some("partial_answer" | "final_answer") => false,
++                    _ => self
++                        .ids
++                        .get(id)
++                        .is_some_and(|&i| self.ordered[i].commentary),
++                };
++            next.ordered[ix] = Message {
++                text: text.to_owned(),
++                commentary,
++                done: true,
++            };
++        }
++        if next.ordered.is_empty() {
++            return Ok(false);
++        }
++        *self = next;
++        self.snapshot(emit);
++        Ok(true)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use serde_json::json;
++    #[test]
++    fn interleaved_edits_retry_late_phase_and_duplicate_end() {
++        let mut out = Output::new(1024, true, true);
++        let mut answer = String::new();
++        let mut progress = String::new();
++        let mut receive = |edit: TextEdit<'_>| match edit {
++            TextEdit::Append(t) => answer.push_str(t),
++            TextEdit::Snapshot {
++                answer: a,
++                progress: p,
++            } => {
++                answer = a.into();
++                progress = p.into()
++            }
++            _ => {}
++        };
++        for (id, text) in [("a", "初"), ("b", "中"), ("a", "稿")] {
++            out.push(
++                "item/agentMessage/delta",
++                &json!({"itemId":id,"delta":text}),
++                &mut receive,
++            )
++            .unwrap();
++        }
++        out.push("item/completed",&json!({"item":{"id":"b","type":"agentMessage","phase":"commentary","text":"检查完毕"}}),&mut receive).unwrap();
++        out.retry(true, &mut receive);
++        out.retry(true, &mut receive);
++        for _ in 0..2 {
++            out.push(
++                "item/completed",
++                &json!({"item":{"id":"a","type":"agentMessage","text":"正文"}}),
++                &mut receive,
++            )
++            .unwrap();
++        }
++        assert_eq!(answer, "正文");
++        assert_eq!(progress, "检查完毕");
++    }
++}
+diff --git a/src/adapters/stdio/mod.rs b/src/adapters/stdio/mod.rs
+--- a/src/adapters/stdio/mod.rs
++++ b/src/adapters/stdio/mod.rs
+@@ -33,6 +33,7 @@
+ pub use recovery::{McpConnection, McpMonitor};
+ mod permissions;
+ mod turn;
++pub use turn::PromptEvent;
+
+ pub use super::limits::Limits;
+ use crate::{
+diff --git a/src/adapters/stdio/turn.rs b/src/adapters/stdio/turn.rs
+--- a/src/adapters/stdio/turn.rs
++++ b/src/adapters/stdio/turn.rs
+@@ -22,6 +22,22 @@
+ use futures_util::{FutureExt, StreamExt};
+ use std::future::{Future, pending};
+
++/// Ordered, scoped notifications delivered directly by the live prompt loop.
++/// The observer never receives restored history, private thoughts or child output.
++pub enum PromptEvent<'a> {
++    /// An incremental text chunk, including legal repetitions.
++    Text {
++        /// Optional ACP message identity. Equal IDs do not imply equal chunks.
++        message_id: Option<&'a str>,
++        /// Text in wire order.
++        delta: &'a str,
++    },
++    /// A recognized notice from the explicitly selected dialect.
++    Notice(crate::adapters::events::Notice),
++    /// A non-cancelled prompt response, before control and usage collection.
++    Finalizing,
++}
++
+ impl Conversation {
+     /// Await the first command announcement without sending a prompt. A timeout
+     /// leaves the session open. Agents need not advertise any commands.
+@@ -109,6 +125,21 @@
+         blocks: Vec<ContentBlock>,
+         cancel: impl Future<Output = ()>,
+         mut emit: impl FnMut(&str),
++    ) -> Result<StopReason, Error> {
++        self.prompt_observed(blocks, cancel, |event| {
++            if let PromptEvent::Text { delta, .. } = event {
++                emit(delta);
++            }
++        })
++        .await
++    }
++
++    /// A prompt with native message boundaries, dialect notices and terminal acknowledgement.
++    pub async fn prompt_observed(
++        &mut self,
++        blocks: Vec<ContentBlock>,
++        cancel: impl Future<Output = ()>,
++        mut emit: impl FnMut(PromptEvent<'_>),
+     ) -> Result<StopReason, Error> {
+         crate::prompt::validate(&blocks)?;
+         self.check_capabilities(&blocks)?;
+@@ -248,7 +279,10 @@
+                             s.message_id = Some(id.to_string());
+                         }
+                     });
+-                    emit(&text.text);
++                    emit(PromptEvent::Text {
++                        message_id: chunk.message_id.as_ref().map(|id| id.0.as_ref()),
++                        delta: &text.text,
++                    });
+                     self.host
+                         .state
+                         .events
+@@ -262,6 +296,10 @@
+                     idle.reset();
+                     self.host.state.update(*update);
+                 }
++                Event::Vendor(notice) => {
++                    idle.reset();
++                    emit(PromptEvent::Notice(notice));
++                }
+                 Event::Activity => idle.reset(),
+                 Event::Other => {}
+                 Event::Done(reason) => {
+@@ -270,6 +308,7 @@
+                     return if reason == StopReason::Cancelled {
+                         Err(Error::Cancelled)
+                     } else {
++                        emit(PromptEvent::Finalizing);
+                         Ok(reason)
+                     };
+                 }
+@@ -333,6 +372,7 @@
+ enum Event {
+     Request(Box<agent_client_protocol::Dispatch>),
+     Text(Box<ContentChunk>),
++    Vendor(crate::adapters::events::Notice),
+     Done(StopReason),
+     Snapshot(Box<SessionUpdate>),
+     Activity,
+@@ -432,6 +472,7 @@
+                 && let Some(notice) = s.dialect.notice(&note.update)
+             {
+                 s.vendor_notice(notice);
++                event = Event::Vendor(notice);
+                 return Ok(());
+             }
+             if let SessionUpdate::AgentMessageChunk(chunk) = note.update {
+diff --git a/src/adapters/codex/config.rs b/src/adapters/codex/config.rs
+--- a/src/adapters/codex/config.rs
++++ b/src/adapters/codex/config.rs
+@@ -19,6 +19,8 @@
+     ReadOnly,
+     /// Permit writes under Codex's workspace policy.
+     WorkspaceWrite,
++    /// Explicit opt-in to running without the Codex filesystem and network sandbox.
++    DangerFullAccess,
+ }
+
+ /// A single native request, scoped to the running thread and turn.
+@@ -204,6 +206,7 @@
+         let sandbox = match self.sandbox {
+             Sandbox::ReadOnly => "read-only",
+             Sandbox::WorkspaceWrite => "workspace-write",
++            Sandbox::DangerFullAccess => "danger-full-access",
+         };
+         let policy = self.approval.as_str();
+         let mut params = json!({"cwd":cwd,"sandbox":sandbox,"approvalPolicy":policy});

@@ -26,8 +26,7 @@ pub(super) fn request(path: &Path, id: &str, input: &str, mode: &str) -> Request
         environment: Default::default(),
         attachment: None,
         plan: false,
-        write: false,
-        ask: false,
+        access: Default::default(),
         selection: None,
         input: input.into(),
         id: id.into(),
@@ -531,7 +530,7 @@ fn reopening_acp_history_populates_the_composer_without_sending(cx: &mut gpui_ki
         w.render_frame(cx);
         let s = desk.read(cx);
         assert_eq!(s.data.total_turns, 1);
-        assert!(!s.agents.auto && !s.agent_write && !s.write);
+        assert!(!s.agents.auto && !s.agents.access.writes() && !s.write);
         assert!(w.find(("acp-option", 0usize)).visible());
         assert!(w.try_find("acp-load").is_none());
         assert!(w.find("permissions").visible());
@@ -563,7 +562,7 @@ fn reopening_acp_history_populates_the_composer_without_sending(cx: &mut gpui_ki
                 s.agents.auto = false;
                 assert_eq!(s.approval_mode(cx), after_reload);
                 assert_eq!(s.auto_once(cx), after_reload != ApprovalMode::Ask);
-                assert!(!s.agent_write && !s.write);
+                assert!(!s.agents.access.writes() && !s.write);
             });
         })
         .unwrap();
@@ -1148,7 +1147,7 @@ fn pooled_codex_and_acp_skip_cold_start_and_preserve_safety() {
         let mut r = request(cp, id, input, "ok");
         r.acp = None;
         r.program = fixture();
-        r.write = write;
+        r.access = crate::agent::NativeAccess::restricted(write, false);
         r
     };
     assert_eq!(
@@ -1464,4 +1463,111 @@ fn project_background_mcp_survives_worker_handoff() {
     assert!(task.outcome().is_none(), "{:?}", task.outcome());
     let log = fs::read_to_string(root.join("events")).unwrap();
     assert_eq!(log.matches("session/prompt").count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires local test peers"]
+fn acp_dialects_only_interpret_their_own_notices_and_keep_equal_deltas() {
+    use crate::agent::Activity;
+    use std::os::unix::fs::PermissionsExt;
+    for (dialect, reason, note) in [
+        ("standard", "end_turn", ""),
+        ("opencode", "end_turn", ""),
+        ("antigravity-cli", "end_turn", ""),
+        ("cursor-cli", "end_turn", ""),
+        ("deepseek", "end_turn", ""),
+        ("copilot", "end_turn", ""),
+        ("standard", "max_tokens", "令牌上限"),
+        ("opencode", "max_turn_requests", "调用上限"),
+        ("copilot", "refusal", "拒绝"),
+        ("cursor-cli", "cancelled", "已停止"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = request(dir.path(), "one", "question", "unused");
+        let program = dir.path().join("mock-acp");
+        fs::write(
+            &program,
+            r#"#!/usr/bin/env python3
+import json,sys
+def send(**msg):
+    print(json.dumps(dict(jsonrpc="2.0",**msg)),flush=True)
+def chunk(mid,text,meta=None,session="native"):
+    u=dict(sessionUpdate="agent_message_chunk",messageId=mid,content=dict(type="text",text=text))
+    if meta is not None: u["_meta"]=meta
+    send(method="session/update",params=dict(sessionId=session,update=u))
+for line in sys.stdin:
+    m=json.loads(line)
+    if "id" not in m: continue
+    result={}
+    if m["method"]=="initialize":
+        result=dict(protocolVersion=1,agentCapabilities=dict(loadSession=True))
+    elif m["method"]=="session/new": result=dict(sessionId="native")
+    elif m["method"]=="session/prompt":
+        with open(__file__+".sent","a") as f: f.write("1")
+        chunk("a","ignore",session="foreign")
+        chunk("a","哈")
+        chunk("a","哈")
+        chunk("b","R",{"opencode/retry":{}})
+        chunk("b","C",{"opencode/compaction":{"status":"started"}})
+        chunk("b","⚠ Model produced invalid output.")
+        chunk("b","Upgrade your plan to continue")
+        chunk("b","完")
+        result=dict(stopReason="REASON")
+    send(id=m["id"],result=result)
+"#
+            .replace("REASON", reason),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        req.program = program;
+        if dialect != "standard" {
+            req.account = Some("fixture".into());
+            req.acp.as_mut().unwrap().builtin = Some(dialect.into());
+        }
+        let key = req.key.clone();
+        let db = req.db.clone();
+        let job = start(req);
+        wait_for(|| job.done());
+        let mut expected = String::from("哈哈");
+        if dialect != "opencode" {
+            expected.push_str("RC");
+        }
+        if dialect != "antigravity-cli" {
+            expected.push_str("⚠ Model produced invalid output.");
+        }
+        if dialect != "cursor-cli" {
+            expected.push_str("Upgrade your plan to continue");
+        }
+        expected.push('完');
+        let live = job.progress();
+        let last = *job.activity.borrow();
+        let outcome = job.finish();
+        assert_eq!(live.text, expected, "{dialect}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("mock-acp.sent")).unwrap(),
+            "1"
+        );
+        if reason == "cancelled" {
+            assert_ne!(last, Activity::Finalizing);
+            assert!(outcome.unwrap_err().contains(note));
+            continue;
+        }
+        let stored = outcome.unwrap();
+        if note.is_empty() {
+            assert_eq!(stored, expected, "{dialect}");
+        } else {
+            assert!(stored.starts_with(&expected) && stored.contains(note));
+            assert!(live.stop_note.unwrap().contains(note));
+        }
+        assert_eq!(last, Activity::Finalizing);
+        let parts = turnforge::Harness::open(&db)
+            .unwrap()
+            .turn_parts(&key, &["one"])
+            .unwrap();
+        let entries = &parts["one"].messages;
+        assert_eq!(entries.len(), 2, "{dialect}");
+        assert_eq!(entries[1].0, "哈哈".len());
+        assert_ne!(entries[0].1, entries[1].1);
+    }
 }

@@ -33,7 +33,10 @@ pub struct Progress {
     pub title: Option<String>,
     pub status: String,
     pub text: String,
+    /// First slice of a replacement after a native retry, even if empty.
+    pub replace_text: bool,
     pub summary: String,
+    pub commentary: Option<String>,
     consumed: usize,
     report_dirty: bool,
     pub report: Option<Report>,
@@ -70,6 +73,42 @@ impl Feed {
     }
 }
 
+/// The permission requested for one Codex session. ACP negotiates independently.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum NativeAccess {
+    #[default]
+    ReadOnly,
+    ReadAsk,
+    Workspace,
+    WorkspaceAsk,
+    Full,
+}
+impl NativeAccess {
+    pub(crate) fn restricted(write: bool, ask: bool) -> Self {
+        match (write, ask) {
+            (false, false) => Self::ReadOnly,
+            (false, true) => Self::ReadAsk,
+            (true, false) => Self::Workspace,
+            (true, true) => Self::WorkspaceAsk,
+        }
+    }
+    pub(crate) fn writes(self) -> bool {
+        matches!(self, Self::Workspace | Self::WorkspaceAsk | Self::Full)
+    }
+    pub(crate) fn asks(self) -> bool {
+        matches!(self, Self::ReadAsk | Self::WorkspaceAsk)
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "只读",
+            Self::ReadAsk => "只读 · 询问",
+            Self::Workspace => "工作区可写",
+            Self::WorkspaceAsk => "可写 · 询问",
+            Self::Full => "完全访问",
+        }
+    }
+}
+
 pub struct Request {
     pub attachment: Option<crate::attachment::Attachments>,
     pub db: PathBuf,
@@ -80,8 +119,7 @@ pub struct Request {
     pub acp: Option<acp::Launch>,
     pub servers: Vec<McpServer>,
     pub environment: crate::project_env::Env,
-    pub write: bool,
-    pub ask: bool,
+    pub(crate) access: NativeAccess,
     pub plan: bool,
     pub selection: Option<Selection>,
     pub input: String,
@@ -115,8 +153,7 @@ impl Request {
             input,
             attachment: None,
             plan: false,
-            write: false,
-            ask: false,
+            access: NativeAccess::ReadOnly,
             selection: None,
         }
     }
@@ -246,6 +283,7 @@ impl Job {
         let started = std::time::Instant::now();
         let retry_activity = activity_tx.clone();
         let delivery = feed.clone();
+        let reset = feed.clone();
         let retries = std::sync::atomic::AtomicU32::new(0);
         let routing_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let routing = routing_failed.clone();
@@ -254,6 +292,8 @@ impl Job {
         let claim = feed.clone();
         let context = feed.clone();
         let tools = feed.clone();
+        let commentary = feed.clone();
+        let progress_activity = activity_tx.clone();
         let summary = feed.clone();
         let interactions = feed.clone();
         let text = feed.clone();
@@ -267,13 +307,49 @@ impl Job {
         let agent = request
             .agent()?
             .with_stop_note(note)
+            .with_reply_reset(move |kept| {
+                reset.update(|p| {
+                    p.consumed = 0;
+                    p.replace_text = true;
+                    p.text.clear();
+                    p.text.push_str(kept);
+                });
+            })
+            .with_message_history(move |text| {
+                commentary.update(|p| {
+                    p.commentary = Some(text.to_owned());
+                    Activity::publish(&progress_activity, Activity::Progress);
+                });
+            })
             .with_delivery_notice(move |notice| {
                 use std::sync::atomic::Ordering;
+                use turnforge::native::DeliveryNotice as N;
                 match notice {
                     turnforge::native::DeliveryNotice::Retrying => {
                         let n = retries.fetch_add(1, Ordering::Relaxed) + 1;
                         Activity::publish(&retry_activity, Activity::Retrying(n));
-                        delivery.update(|p| p.status = format!("Codex 正在重试 · 第 {n} 次"));
+                        delivery.update(|p| p.status = format!("智能体正在重试 · 第 {n} 次"));
+                    }
+                    turnforge::native::DeliveryNotice::Finalizing => {
+                        Activity::publish(&retry_activity, Activity::Finalizing);
+                        delivery.update(|p| p.status = "正在收尾".into());
+                    }
+                    N::Compacting
+                    | N::Compacted
+                    | N::CompactionFailed
+                    | N::Quota
+                    | N::Authentication => {
+                        let activity = match notice {
+                            N::Compacting => Activity::Compacting,
+                            N::CompactionFailed => Activity::CompactionFailed,
+                            N::Quota => Activity::Quota,
+                            N::Authentication => Activity::Authentication,
+                            _ => Activity::Waiting,
+                        };
+                        Activity::publish(&retry_activity, activity);
+                        delivery.update(|p| {
+                            p.status = activity.label(Phase::Executing).unwrap_or_default().into()
+                        });
                     }
                     turnforge::native::DeliveryNotice::RoutingFailed => {
                         routing.store(true, Ordering::Relaxed)
@@ -299,7 +375,7 @@ impl Job {
                 })
             });
         let present = move |card| forms::present(&interactions, card);
-        let agent = if request.ask && request.acp.is_none() {
+        let agent = if request.access.asks() && request.acp.is_none() {
             agent.with_reviewed_interactions(present)
         } else {
             agent.with_interactions(present)
@@ -424,7 +500,9 @@ impl Job {
         self.phases.clone()
     }
     pub fn cancel(&self) {
-        self.stop.cancel();
+        if *self.activity.borrow() != Activity::Finalizing {
+            self.stop.cancel();
+        }
     }
     /// Drains coalesced progress updates while bounding the text chunk taken in one frame.
     /// Returns `(progress, has_more)` so the UI can resume remaining text on the next frame
@@ -442,6 +520,8 @@ impl Job {
                 title: pending.title.take(),
                 status: std::mem::take(&mut pending.status),
                 text: String::new(),
+                replace_text: std::mem::take(&mut pending.replace_text),
+                commentary: pending.commentary.take(),
                 summary: std::mem::take(&mut pending.summary),
                 consumed: 0,
                 report_dirty: false,

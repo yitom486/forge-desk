@@ -89,12 +89,19 @@ fn plus_targets_the_clicked_project_and_cancel_keeps_the_original(cx: &mut TestA
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
         assert!(w.has_active_dialog(cx));
+        w.click("agent-write", cx);
         w.click("ask-permission", cx);
         w.click("confirm-create", cx);
         let s = desk.read(cx);
         assert_ne!(s.selected, original);
         assert_eq!(s.workspace.as_ref().unwrap().root, b);
-        assert!(s.native() && s.agent_write && s.agents.ask && !s.write && s.job.is_none());
+        assert!(
+            s.native()
+                && s.agents.access.writes()
+                && s.agents.access.asks()
+                && !s.write
+                && s.job.is_none()
+        );
         assert!(Library::load(&db).labels(&b).unwrap()[&s.selected].created);
         assert!(s.data.turns.is_empty());
         assert_eq!(s.drafts.get(&a, &original), "draft");
@@ -115,7 +122,7 @@ fn plus_targets_the_clicked_project_and_cancel_keeps_the_original(cx: &mut TestA
         w.click("confirm-create", cx);
         let s = desk.read(cx);
         assert_eq!(s.workspace.as_ref().unwrap().root, b);
-        assert!(!s.agent_write && !s.write && !s.agents.ask);
+        assert!(!s.agents.access.writes() && !s.write && !s.agents.access.asks());
     })
     .unwrap();
     cx.run_until_parked();
@@ -263,19 +270,18 @@ fn agent_defaults_inherit_into_new_sessions_and_isolate_existing_ones(cx: &mut T
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, w, cx| {
         w.render_frame(cx);
-        w.click("agent-write", cx);
         w.click("ask-permission", cx);
         w.click("plan-mode", cx);
         w.click("confirm-create", cx);
         let s = desk.read(cx);
-        assert!(s.native() && !s.agent_write && s.agents.ask && s.agents.plan);
+        assert!(s.native() && !s.agents.access.writes() && s.agents.access.asks() && s.agents.plan);
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, w, cx| {
         cx.set_global(SessionSettings::load(&db));
         desk.update(cx, |s, cx| {
-            s.new_session(b.clone(), Some("codex".into()), false, w, cx)
+            s.new_session(a.clone(), Some("codex".into()), false, w, cx)
         });
     })
     .unwrap();
@@ -284,9 +290,46 @@ fn agent_defaults_inherit_into_new_sessions_and_isolate_existing_ones(cx: &mut T
         w.render_frame(cx);
         w.click("confirm-create", cx);
         let s = desk.read(cx);
-        assert!(s.native() && !s.agent_write && s.agents.ask && s.agents.plan);
+        assert!(s.native() && !s.agents.access.writes() && s.agents.access.asks() && s.agents.plan);
     })
     .unwrap();
+
+    // A second new-session dialog must not restore a grant revoked after it opened.
+    use crate::agent::NativeAccess;
+    for (root, enable, revoke, expected) in [
+        (&a, true, false, NativeAccess::Full),
+        (&b, false, false, NativeAccess::ReadOnly),
+        (&a, false, false, NativeAccess::Full),
+        (&a, false, true, NativeAccess::ReadOnly),
+    ] {
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            cx.set_global(SessionSettings::load(&db));
+            desk.update(cx, |s, cx| {
+                s.new_session(root.clone(), Some("codex".into()), false, w, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            if enable {
+                w.click("full-access", cx);
+                w.render_frame(cx);
+            }
+            let original = desk.read(cx).selected.clone();
+            if revoke {
+                desk.update(cx, |s, cx| {
+                    s.set_native_access(NativeAccess::ReadOnly, true, cx)
+                });
+            }
+            w.click("confirm-create", cx);
+            let s = desk.read(cx);
+            assert_eq!(s.selected == original, revoke);
+            assert_eq!(s.native_access(cx), expected);
+        })
+        .unwrap();
+    }
 }
 
 #[gpui_kit::test]

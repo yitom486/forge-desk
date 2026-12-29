@@ -193,6 +193,7 @@ struct ComposerDigest {
     turn_status_visible: bool,
     turn_status_label: String,
     has_stop_note: bool,
+    finalizing: bool,
     cancelling: bool,
     busy: bool,
     queued_count: usize,
@@ -208,6 +209,7 @@ impl Default for ComposerDigest {
             turn_status_visible: false,
             turn_status_label: String::new(),
             has_stop_note: false,
+            finalizing: false,
             cancelling: false,
             busy: false,
             queued_count: 0,
@@ -284,6 +286,7 @@ impl Desk {
                 String::new()
             },
             has_stop_note: self.agents.stop_note.is_some(),
+            finalizing: self.finalizing(),
             cancelling: self.cancelling,
             busy: self.job.is_some(),
             queued_count: self.total_queued(),

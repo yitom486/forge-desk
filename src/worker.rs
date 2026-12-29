@@ -37,10 +37,9 @@ struct Input {
     acp: Option<acp::Launch>,
     selection: Option<Selection>,
     #[serde(default)]
-    ask: bool,
+    access: crate::agent::NativeAccess,
     #[serde(default)]
     plan: bool,
-    write: bool,
     text: String,
     id: String,
     #[serde(default)]
@@ -187,8 +186,7 @@ pub(crate) fn launch(r: Request) -> Result<Active> {
         account: r.account,
         acp: r.acp,
         selection: r.selection,
-        write: r.write,
-        ask: r.ask,
+        access: r.access,
         plan: r.plan,
         text: r.input,
         id: r.id,
@@ -277,13 +275,13 @@ pub(crate) fn run() -> Result<()> {
         account: input.account,
         acp: input.acp,
         selection: input.selection,
-        write: input.write,
+        access: input.access,
         input: input.text,
         id: input.id,
         attachment,
         servers: input.servers,
         environment: input.environment,
-        ask: input.ask,
+
         plan: input.plan,
     };
     let _locks = reserve(&request)?;
@@ -329,7 +327,7 @@ fn execute(request: Request, task: &Active, record: &Record) -> Result<Phase> {
         loop {
             tokio::select! {
                 event = events.recv() => if event.is_none() {break},
-                _ = tick.tick() => if phase==Phase::Running && stop.exists(){
+                _ = tick.tick() => if phase==Phase::Running && stop.exists() && *job.activity.borrow()!=crate::agent::Activity::Finalizing{
                     phase=Phase::Cancelled;
                     let mut shared=state.lock().unwrap();
                     shared.stopping=true;
@@ -341,8 +339,16 @@ fn execute(request: Request, task: &Active, record: &Record) -> Result<Phase> {
                 let mut shared = state.lock().unwrap();
                 let (update, _) = job.take_progress_bounded(shared.available(), None);
                 shared.meta.activity = *job.activity.borrow();
+                if update.replace_text {
+                    shared.revision += 1;
+                    shared.text.clear();
+                }
                 shared.text.push_str(&update.text);
                 shared.thought.push_str(&update.summary);
+                if let Some(text) = update.commentary {
+                    shared.commentary_revision += 1;
+                    shared.commentary = text;
+                }
                 if let Some(title) = update.title {
                     shared.title = Some(title);
                 }
@@ -360,7 +366,7 @@ fn execute(request: Request, task: &Active, record: &Record) -> Result<Phase> {
                     shared.pending = Some(crate::agent::Card::Form(form));
                 }
                 let cur_len = shared.text.len() + shared.thought.len() + shared.tools.len();
-                if cur_len != last_cp_len && last_cp.elapsed() >= Duration::from_millis(400) {
+                if update.replace_text || (cur_len != last_cp_len && last_cp.elapsed() >= Duration::from_millis(400)) {
                     last_cp = Instant::now();
                     last_cp_len = cur_len;
                     Some(checkpoint::LiveCheckpoint {

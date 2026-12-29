@@ -90,7 +90,14 @@ impl BackgroundHost {
             };
             let had_interaction =
                 entry.parked.agent.approval.is_some() || entry.parked.form.is_some();
-            let _ = drain_parked_progress(&mut entry.parked, &key.1, false, entry.auto_approve, cx);
+            let _ = drain_parked_progress(
+                &mut entry.parked,
+                &entry.db,
+                key,
+                false,
+                entry.auto_approve,
+                cx,
+            );
             let now_interaction =
                 entry.parked.agent.approval.is_some() || entry.parked.form.is_some();
             if !had_interaction && now_interaction && cx.windows().is_empty() {
@@ -153,7 +160,14 @@ impl BackgroundHost {
         let Some(mut entry) = entry else {
             return false;
         };
-        let _ = drain_parked_progress(&mut entry.parked, &key.1, false, entry.auto_approve, cx);
+        let _ = drain_parked_progress(
+            &mut entry.parked,
+            &entry.db,
+            key,
+            false,
+            entry.auto_approve,
+            cx,
+        );
         let serial = entry.parked.task_serial.take().or(serial);
         let request_id = entry.parked.report_id.clone();
         let (phase, failed, completed) = if let Some(job) = entry.parked.job.take() {

@@ -64,6 +64,7 @@ pub(crate) struct Reading {
     flight: Option<flight::Flight>,
     pub(super) composer_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     pub(crate) live_summary: String,
+    pub(crate) live_commentary: String,
     trace_open: HashSet<(String, &'static str)>,
     pub(super) navigation: scroll::Navigation,
     pub(crate) rows: parts::Transcript,
@@ -1100,7 +1101,7 @@ impl Desk {
                                 }),
                         )
                     })
-                    .when(active && self.job.is_some(), |bar| {
+                    .when(active && self.job.is_some() && !self.finalizing(), |bar| {
                         let handle = desk.clone();
                         bar.child(
                             Button::new("stop-and-edit")
@@ -1490,7 +1491,14 @@ impl Desk {
             .items_stretch()
             .gap_2()
             .when(
-                trace.is_some() || (active && !self.reading.live_summary.is_empty()),
+                trace.is_some_and(|p| {
+                    !p.items.is_empty()
+                        || p.files.is_some()
+                        || !p.commentary.is_empty()
+                        || p.truncated
+                }) || (active
+                    && (!self.reading.live_summary.is_empty()
+                        || !self.reading.live_commentary.is_empty())),
                 |el| el.child(self.turn_trace(ix, request, trace, desk.clone())),
             )
             .when(show_tools, |el| {

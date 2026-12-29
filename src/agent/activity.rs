@@ -13,6 +13,12 @@ pub(crate) enum Activity {
     Retrying(u32),
     Thinking,
     Replying,
+    Progress,
+    Compacting,
+    CompactionFailed,
+    Quota,
+    Authentication,
+    Finalizing,
     Tool(Tool),
 }
 
@@ -41,7 +47,8 @@ impl Activity {
 
     fn step(self, event: Self) -> Self {
         match (self, event) {
-            (Self::Tool(_), Self::Thinking | Self::Replying) => self,
+            (Self::Finalizing, _) => self,
+            (Self::Tool(_), Self::Thinking | Self::Replying | Self::Progress) => self,
             _ => event,
         }
     }
@@ -66,6 +73,12 @@ impl Activity {
             (Phase::Connecting, Self::Reconnecting) => "重连中",
             (Phase::Executing, Self::Retrying(_)) => "重试中",
             (Phase::Executing, Self::Thinking) => "思考中",
+            (Phase::Executing, Self::Progress) => "执行中",
+            (Phase::Executing, Self::Compacting) => "压缩上下文中",
+            (Phase::Executing, Self::CompactionFailed) => "上下文压缩失败",
+            (Phase::Executing, Self::Quota) => "额度提醒",
+            (Phase::Executing, Self::Authentication) => "登录提醒",
+            (Phase::Executing, Self::Finalizing) => "收尾中",
             (Phase::Executing, Self::Replying) => "回复中",
             (Phase::Executing, Self::Tool(tool)) => match tool {
                 Tool::Read => "读取中",
@@ -119,6 +132,18 @@ mod tests {
         assert_eq!(retry.label(Phase::Executing), Some("重试中"));
         assert_eq!(retry.label(Phase::WaitingForApproval), None);
         assert_eq!(retry.step(Activity::Replying), Activity::Replying);
+        for event in [
+            retry,
+            Activity::Thinking,
+            Activity::Progress,
+            Activity::Replying,
+            Activity::Tool(Tool::Read),
+            Activity::Compacting,
+            Activity::Quota,
+            Activity::Authentication,
+        ] {
+            assert_eq!(Activity::Finalizing.step(event), Activity::Finalizing);
+        }
         assert_eq!(
             retry.step(Activity::Tool(Tool::Read)),
             Activity::Tool(Tool::Read)

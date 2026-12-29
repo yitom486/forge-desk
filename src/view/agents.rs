@@ -59,11 +59,11 @@ pub(crate) struct SessionAgentState {
     pub choices: Vec<Choice>,
     pub auto: bool,
     pub auto_grant: Option<crate::project_env::Grant>,
-    pub ask: bool,
+    pub access: crate::agent::NativeAccess,
     pub plan: bool,
     pub approval: Option<Approval>,
     pub stop_note: Option<String>,
-    pub agent_write: bool,
+
     pub write: bool,
 }
 
@@ -77,7 +77,7 @@ pub(crate) struct Agents {
     pub choices: Vec<Choice>,
     pub auto: bool,
     pub auto_grant: Option<crate::project_env::Grant>,
-    pub ask: bool,
+    pub access: crate::agent::NativeAccess,
     pub plan: bool,
     pub approval: Option<Approval>,
     pub stop_note: Option<String>,
@@ -135,12 +135,12 @@ impl Agents {
         self.choices.clear();
         self.auto = false;
         self.auto_grant = None;
-        self.ask = false;
+        self.access = Default::default();
         self.plan = false;
         self.approval = None;
         self.stop_note = None;
     }
-    pub(crate) fn take_session(&mut self, agent_write: bool, write: bool) -> SessionAgentState {
+    pub(crate) fn take_session(&mut self, write: bool) -> SessionAgentState {
         self.probe = None;
         self.panel = None;
         SessionAgentState {
@@ -149,15 +149,15 @@ impl Agents {
             choices: std::mem::take(&mut self.choices),
             auto: std::mem::take(&mut self.auto),
             auto_grant: self.auto_grant.take(),
-            ask: std::mem::take(&mut self.ask),
+            access: std::mem::take(&mut self.access),
             plan: std::mem::take(&mut self.plan),
             approval: self.approval.take(),
             stop_note: self.stop_note.take(),
-            agent_write,
+
             write,
         }
     }
-    pub(crate) fn restore_session(&mut self, state: SessionAgentState) -> (bool, bool) {
+    pub(crate) fn restore_session(&mut self, state: SessionAgentState) -> bool {
         self.probe = None;
         self.panel = None;
         self.draft_options = state.draft_options;
@@ -165,11 +165,11 @@ impl Agents {
         self.choices = state.choices;
         self.auto = state.auto;
         self.auto_grant = state.auto_grant;
-        self.ask = state.ask;
+        self.access = state.access;
         self.plan = state.plan;
         self.approval = state.approval;
         self.stop_note = state.stop_note;
-        (state.agent_write, state.write)
+        state.write
     }
 }
 
@@ -757,7 +757,7 @@ impl Desk {
                                     if s.agents.refresh(&s.selected, next) {
                                         s.session_models.clear();
                                         s.reset_models(w, cx);
-                                        s.agent_write = false;
+                                        s.agents.access = Default::default();
                                         s.write = false;
                                     }
                                     cx.notify()

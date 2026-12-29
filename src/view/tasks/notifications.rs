@@ -290,6 +290,7 @@ mod tests {
                         agent: "Codex".into(),
                         write: false,
                         ask: false,
+                        full_access: false,
                         started: 0,
                         activity: Default::default(),
                         status: worker::Status::Running,
@@ -366,6 +367,7 @@ mod tests {
                     agent: "Codex".into(),
                     write: false,
                     ask: true,
+                    full_access: false,
                     started: 0,
                     activity: Default::default(),
                     status: worker::Status::Approval,
@@ -382,7 +384,7 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| {
             assert_eq!(desk.read(cx).selected, topic);
-            assert!(!desk.read(cx).agent_write && !desk.read(cx).agents.auto);
+            assert!(!desk.read(cx).agents.access.writes() && !desk.read(cx).agents.auto);
             assert_eq!(
                 cx.global::<Tasks>().remote[0].phase,
                 Phase::WaitingForApproval

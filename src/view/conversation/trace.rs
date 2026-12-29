@@ -66,6 +66,9 @@ impl Desk {
                 )
             })
             .count();
+        let commentary = parts.map_or(self.reading.live_commentary.as_str(), |p| {
+            p.commentary.as_str()
+        });
         let summary = if parts.is_some() {
             items.iter().any(|p| matches!(p, TurnPart::Summary { .. }))
         } else {
@@ -80,6 +83,7 @@ impl Desk {
             .text_size(px(13.))
             .text_color(rgb(palette().muted));
         for (key, label, count) in [
+            ("progress", "执行进度", usize::from(!commentary.is_empty())),
             ("summary", "思考摘要", usize::from(summary)),
             ("tools", "工具", tools),
             ("changes", "文件变更", files.len()),
@@ -92,7 +96,7 @@ impl Desk {
             let animation = disclosure::DisclosureKey::Trace(id.clone(), key);
             let frame = self.reading.disclosures.frame(&animation);
             let owner = desk.clone();
-            let mut title = if key == "summary" {
+            let mut title = if matches!(key, "summary" | "progress") {
                 label.into()
             } else {
                 format!("{label} {count}")
@@ -143,7 +147,7 @@ impl Desk {
                                 true
                             };
                             if s.should_animate_disclosure(cx) {
-                                let height = if key == "summary" {
+                                let height = if matches!(key, "summary" | "progress") {
                                     132.
                                 } else {
                                     (count as f32 * 30. + 24.).min(220.)
@@ -179,6 +183,7 @@ impl Desk {
                 .py_2()
                 .when(key != "tools", |el| el.max_h(px(220.)).overflow_y_scroll());
             match key {
+                "progress" => panel = panel.child(div().child(commentary.to_owned())),
                 "summary" => {
                     if parts.is_none() {
                         panel = panel.child(div().child(self.reading.live_summary.clone()));
@@ -358,6 +363,7 @@ mod tests {
         };
         h.bind(&ticket, "native").unwrap();
         let mut parts = turnforge::TurnParts {
+            commentary: "检查项目结构".into(),
             items: vec![
                 turnforge::TurnPart::Summary {
                     text: "已检查检索入口和索引更新逻辑，准备验证中文关键词匹配。".into(),
@@ -423,7 +429,7 @@ mod tests {
         });
         let desk = desk.unwrap();
         cx.run_until_parked();
-        for key in ["summary", "tools", "changes"] {
+        for key in ["progress", "summary", "tools", "changes"] {
             cx.update_window(handle.into(), |_, w, cx| {
                 w.render_frame(cx);
                 w.click((key, 0usize), cx);
@@ -437,7 +443,8 @@ mod tests {
             w.render_frame(cx);
             let s = desk.read(cx);
             assert_eq!(s.data.timeline["r"], parts);
-            assert_eq!(s.reading.trace_open.len(), 3);
+            assert_eq!(s.reading.trace_open.len(), 4);
+            assert!(s.reading.trace_open.contains(&("r".into(), "progress")));
             let files = changed_files(&s.data.timeline["r"]);
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].path, "src/view/history.rs");

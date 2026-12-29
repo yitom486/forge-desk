@@ -56,8 +56,10 @@ impl Desk {
         let compact =
             self.active_pane().is_some() || window.viewport_size().width - left < px(838.);
         let busy = self.job.is_some();
+        let finalizing = self.finalizing();
         let draft_blocked = self.composer_blocked();
         let blocked = self.submit_blocked();
+        let config_locked = busy || blocked || self.data.background.is_some();
         let has_queued = self.has_queued();
         let editing = self.queue.in_editor();
         let can_steer = self.profile().is_some_and(|p| p.steer)
@@ -154,9 +156,9 @@ impl Desk {
             .when(self.data.background.is_some(),|el|{
                 el.child(h_flex().w_full().gap_2()
                     .child(div().flex_1().min_w_0().text_color(rgb(palette().accent))
-                        .child("后台执行中"))
-                    .child(Button::new("stop-background").small().outline().label("停止后台任务")
-                        .on_click(cx.listener(|s,_,_,cx|s.stop_background(cx)))))
+                        .child(if finalizing { "后台收尾中" } else { "后台执行中" }))
+                    .when(!finalizing, |el| el.child(Button::new("stop-background").small().outline().label("停止后台任务")
+                        .on_click(cx.listener(|s,_,_,cx|s.stop_background(cx))))))
             })
             .when(self.data.pending && self.data.background.is_none(), |el| {
                 el.child(self.pending_banner(cx))
@@ -174,7 +176,7 @@ impl Desk {
                     .rounded_xl()
                     .bg(rgb(palette().surface))
                     .border_1()
-                    .border_color(rgb(if self.agent_write {
+                    .border_color(rgb(if self.native_access(cx).writes() {
                         palette().accent
                     } else {
                         palette().border
@@ -212,14 +214,14 @@ impl Desk {
                                     })),
                             )
                             .when(!self.native() && setup.is_none(), |el| {
-                                el.children(self.acp_menus(busy || blocked, compact, cx)).child(
+                                el.children(self.acp_menus(config_locked, compact, cx)).child(
                                     Button::new("acp-settings")
                                         .small()
                                         .ghost()
                                         .icon(I::Cpu)
                                         .when(self.agents.controls.groups.is_empty(), |b| b.label("设置与命令"))
                                         .tooltip("设置与命令")
-                                        .disabled(busy || blocked)
+                                        .disabled(config_locked)
                                         .on_click(cx.listener(|s, _, _, cx| {
                                             s.agents.panel = Some(Panel::Settings);
                                             cx.notify()
@@ -228,24 +230,15 @@ impl Desk {
                             })
                             .when(self.native(), |el| {
                                 el.when_some(self.models.as_ref(), |el, m| {
-                                    if busy || blocked {
-                                        el.child(
-                                            div()
-                                                .max_w(px(180.))
-                                                .truncate()
-                                                .text_color(rgb(palette().muted))
-                                                .child(self.model_selection(cx).map_or_else(
-                                                    || "默认模型".into(),
-                                                    |m| m.model,
-                                                )),
-                                        )
+                                    if config_locked {
+                                        el.child(m.read(cx).controls(window, None))
                                     } else {
                                         el.child(m.clone())
                                     }
                                 })
                             })
                             .child(self.permission_menu(
-                                (self.native() && busy)
+                                (self.native() && config_locked)
                                     || draft_blocked
                                     || self.agents.draft_options.loading(),
                                 compact,
@@ -256,7 +249,7 @@ impl Desk {
                                     Button::new("plan")
                                         .small()
                                         .ghost()
-                                        .disabled(busy || blocked)
+                                        .disabled(config_locked)
                                         .label(if self.agents.plan { "计划" } else { "常规" })
                                         .tooltip("计划模式允许智能体提问，不改变权限")
                                         .on_click(cx.listener(|s, _, _, cx| {
@@ -312,7 +305,7 @@ impl Desk {
                                         .on_click(cx.listener(|s, _, w, cx| s.send(w, cx))),
                                 )
                             })
-                            .when(can_steer && !editing, |el| {
+                            .when(can_steer && !finalizing && !editing, |el| {
                                 el.child(
                                     Button::new("steer")
                                         .outline()
@@ -323,7 +316,7 @@ impl Desk {
                                         .on_click(cx.listener(|s, _, w, cx| s.steer(w, cx))),
                                 )
                             })
-                            .when(busy && !can_steer && !editing, |el| {
+                            .when(busy && !finalizing && !can_steer && !editing, |el| {
                                 el.child(
                                     Button::new("interrupt-send")
                                         .outline()
@@ -347,7 +340,8 @@ impl Desk {
                                         .on_click(cx.listener(|s, _, w, cx| s.send(w, cx))),
                                 )
                             })
-                            .when(busy, |el| {
+                            .when(busy && finalizing, |el| el.child(div().text_color(rgb(palette().muted)).child("收尾中")))
+                            .when(busy && !finalizing, |el| {
                                 el.child(
                                     Button::new("stop")
                                         .danger()
