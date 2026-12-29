@@ -946,6 +946,8 @@ fn explicit_codex_session_opens_before_any_prompt_and_reuses_the_thread(
     let root = tmp.path().canonicalize().unwrap();
     let db = root.join("sessions.sqlite");
     fs::write(root.join("mode"), "desk-write").unwrap();
+    // Pool state changes wake the GPUI test executor from a real worker thread.
+    cx.executor().allow_parking();
     let pool = AgentPool::default();
     let sessions = pool.0.clone();
     cx.update(|cx| {
@@ -1026,6 +1028,8 @@ fn desk_reuses_global_agent_pool_across_turns_and_updates_status(
     fs::write(tmp.path().join("mode"), "desk-read").unwrap();
     let workspace = Workspace::open(tmp.path()).unwrap();
     let db = tmp.path().join("sessions.sqlite");
+    // Pool state changes wake the GPUI test executor from a real worker thread.
+    cx.executor().allow_parking();
     let pool = AgentPool::default();
     let pool_handle = pool.0.clone();
 
